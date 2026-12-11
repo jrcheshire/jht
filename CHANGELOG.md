@@ -6,6 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Native CPU kernels for the off-grid stencil** (`native/`, through the XLA FFI): the
+  per-point read and spread of `synthesis_general`, `adjoint_synthesis_general`,
+  `grid_to_points`, `points_to_grid` and their real-DOF wrappers. 8x (read) to 25x
+  (spread) the JAX implementation per point on CPU, on a par with ducc0; no
+  `(Npts, W, W)` intermediates. Differentiable (first order in the points), batched under
+  `vmap`, deterministic. Results agree with the JAX implementation to ~1e-14.
+- `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; native on CPU when
+  installed and applicable), `"jax"`, `"native"`. Off CPU the JAX implementation runs.
+- The kernels ship as the optional package `jaxht-native` (`pip install "jaxht[native]"`,
+  pinned to jaxht's version): wheels for Linux x86-64 (AVX2 + FMA), Linux aarch64 and
+  macOS arm64, built and published by `.github/workflows/native-wheels.yml` on a version
+  tag.
+
+### Fixed
+- Pointing derivatives of the off-grid transforms next to the ES kernel's support edge
+  (points within ~1e-8 grid cells of a node of the NUFFT grid): the kernel's `1 - z^2` is
+  now formed without cancellation, so the derivative, singular there, is accurate (it
+  was off by up to ~7%). Values and other points are unchanged to rounding.
+
 ## [0.6.0] - 2026-12-10
 
 ### Changed

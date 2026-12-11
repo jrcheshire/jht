@@ -116,13 +116,49 @@ on-grid weighted ~1e-13. Do not conflate the tiers.
 The dominant intermediates scale with the number of points, not with the oversampled
 DFS grid (`nk·nm` complex, ~0.26 GB at lmax=1000, σ=2):
 
-- the forward stencil gather (`synthesis_general`, `grid_to_points`) and the per-point
-  spread of `adjoint_synthesis_general` hold `(Npts, W, W)` arrays, ≈ `Npts·W²·16 B`
+- in the JAX implementation, the forward stencil gather (`synthesis_general`,
+  `grid_to_points`) and the per-point spread of `adjoint_synthesis_general` hold
+  `(Npts, W, W)` arrays (the native kernels do not; see below), ≈ `Npts·W²·16 B`
   (complex; half for the real spin-0 spread): ~3.1 GB at N=1e6, W=14 (ε=1e-10).
   Quadratic in `W`, so a looser ε is the memory lever: ε=1e-8 (W=10) halves it.
 - the grouped spread of `points_to_grid` holds one `(W, W)` block per group, so its
   footprint falls with the points per cell: 1.4 GB peak process RSS for 1M points
   in a dense patch (lmax 256, ε=1e-10, spin 2).
+
+## Native CPU kernels
+
+The stencil read and its transpose, the per-point half of every off-grid transform, also
+have a compiled CPU implementation (`native/src/offgrid.cc`, through the XLA FFI).
+`jht.set_backend` chooses between it and the JAX implementation:
+
+- `"auto"` (default): the native kernels on CPU when they are installed and cover the
+  call, the JAX implementation otherwise; `"jax"`: always JAX; `"native"`: the native
+  kernels, raising where they do not apply.
+- Covered: `synthesis_general`, `adjoint_synthesis_general`, `grid_to_points`,
+  `points_to_grid` and their real-DOF wrappers, every spin, float64 / complex128 data
+  and float64 points. Not covered, so JAX under `"auto"`: float32 data, prepared points
+  called without `loc` (stored weights), second derivatives with respect to the points.
+- Off CPU the JAX implementation always runs (`jax.lax.platform_dependent`, chosen when
+  the program is lowered); a program holding the native calls lowers on every platform.
+- Same stencil (base `ceil(x n / 2π) − W/2`, ES kernel, support edge excluded); the
+  kernel is evaluated as polynomials fitted to it within ~2e-15 (interior taps in the
+  fractional offset, edge taps in the square root of the distance to the support edge,
+  where the kernel has a square-root singularity); for derivatives in the points, the
+  interior taps' derivative is fitted the same way and the edge taps' is exact. Results agree with the JAX
+  implementation to ~1e-14 relative.
+- Differentiable in the grid / point values (linear) and to first order in the points,
+  forward and reverse; `vmap` over grids or values at fixed points is one kernel call,
+  with the weights computed once per point. Pointing derivatives are accurate to
+  rounding up to the support edge, where the kernel's derivative is singular.
+- Points are ordered by grid tile inside each call (a stable counting sort, ~24 B per
+  point while the call runs); the spread is deterministic (bitwise repeatable). No
+  `(Npts, W, W)` arrays are formed.
+- Install: `pip install "jaxht[native]"` (the `jaxht-native` package, at jaxht's
+  version; wheels for Linux x86-64, Linux aarch64, macOS arm64). jht loads it unless
+  its version differs or, on x86-64, the CPU lacks AVX2 / FMA (the wheel's baseline);
+  then it warns and uses the JAX implementation. Development: `pixi run build-native`
+  (`native/build/`), or `JHT_NATIVE_LIB` pointing at a built library. Threads: XLA's
+  CPU pool, capped by `JHT_NATIVE_THREADS`.
 
 ## Differentiability — alm **and** pointing
 
@@ -168,6 +204,10 @@ Both gradients are exact under JAX's **native autodiff** (no custom rule):
 | stage adjoint identities | `Re⟨Pg,v⟩=Re⟨g,Pᵀv⟩`, `Re⟨Sa,g⟩=⟨a,Sᵀg⟩_G` | ~3e-14 |
 | stages, forward | ducc0 `synthesis_general` | ~3e-11 |
 | prepared-path pointing grad | through `synthesis_general` / its adjoint | ~5e-16 |
+| native read / spread (`tests/test_native.py`) | JAX implementation, ε tiers 1e-4–1e-12 | ≤1e-13 (gate; ~4e-15 measured) |
+| native pointing derivatives | JAX implementation | ≤1e-12 (gate; ~1e-13 measured) |
+| pointing derivatives near the support edge, JAX and native | exact kernel derivative (`tests/_es_reference.py`) | ≤1e-12 (gate) |
+| native batched (`vmap`) | loop of single calls | bitwise |
 
 ## References
 

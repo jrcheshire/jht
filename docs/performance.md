@@ -193,6 +193,25 @@ fp64), same settings, ns per point:
 There the Legendre half (68 ms forward, 79 ms transposed) dominates either way.
 Datacenter GPUs were not measured.
 
+### Native CPU kernels
+
+With the native kernels (`jht.set_backend`, `docs/offgrid.md`), ns per point, 2^22
+points, 16 threads (same machine, lmax 256, ε = 1e-10; `pixi run python
+scripts/bench_native.py`):
+
+| | JAX implementation | native | ducc0 whole transform (16 threads) |
+|---|---:|---:|---:|
+| read, real grid | 35 | 4.5 | 4.8 (synthesis) |
+| read, complex grid | 42 | 6.0 | |
+| spread, real | 180 | 7.2 | 5.0 (adjoint) |
+| spread, complex | 300 | 11 | |
+
+Uniform points; time-ordered scan points are as fast. One thread: read 49, spread 64.
+On a mapmaking block (1.65M sky points, 13.2M beam-node points in 1e6-point pieces,
+spin 0 through beam tables and spin 2): forward 0.66 → 0.26 s, transposed 4.2 → 0.96 s,
+the prepared spin-0 read 0.21 → 0.009 s; process peak 8.1 → 2.4 GB. What remains there is
+mostly the harmonic stage, repeated per piece.
+
 ## GPU performance
 
 Full method and numbers in `docs/gpu.md`. A100 / V100, fp64: synthesis 14–60× an 8-core

@@ -25,3 +25,6 @@ scripts/exploratory/*.npz
 # OS / editor
 .DS_Store
 *.swp
+
+# native kernels: development build output
+native/build/

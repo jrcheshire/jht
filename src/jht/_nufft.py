@@ -25,6 +25,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import _backend
+
 TWO_PI = 2.0 * np.pi
 
 # requested epsilon -> (W, sigma).  Keyed by *achievable* accuracy; the cheapest
@@ -75,10 +77,16 @@ def _es_kernel(t, beta: float, W: int):
     loc-gradient came back ``inf`` there.  Excluding it changes the value by at
     most ``psi(W/2) = e^-beta`` (4.6e-15 at W=14; 7.2e-7 at W=6), below every
     kernel tier in ``_KERNEL_DB``, and keeps native AD finite and exact.
+
+    ``1 - z^2`` is formed as ``(W/2 - t)(W/2 + t) / (W/2)^2``: near either edge the
+    vanishing factor is an exact subtraction, so the derivative, singular there, keeps
+    its accuracy (``1 - z^2`` from a rounded ``z`` loses its digits within ~1e-8 of the
+    edge); smooth in ``t``, so higher derivatives hold at ``t = 0`` too.
     """
-    z2 = (2.0 * t / W) ** 2
-    inside = z2 < 1.0
-    val = jnp.exp(beta * (jnp.sqrt(jnp.where(inside, 1.0 - z2, 1.0)) - 1.0))
+    h = 0.5 * W
+    q = (h - t) * (h + t) / (h * h)
+    inside = q > 0.0
+    val = jnp.exp(beta * (jnp.sqrt(jnp.where(inside, q, 1.0)) - 1.0))
     return jnp.where(inside, val, 0.0)
 
 
@@ -200,7 +208,38 @@ def _stencil_sum(wk, wm, gg):
 
 
 def _interp_points(plan: NufftPlan, g, x, y):
-    """Stencil interpolation of the grid ``g`` at the points: ``sum_ab wk_a wm_b g[a, b]``."""
+    """Stencil interpolation of the grid ``g`` at the points: ``sum_ab wk_a wm_b g[a, b]``.
+
+    On CPU the native kernel when :mod:`jht._backend` selects it, else
+    :func:`_interp_points_jax`; the platform is chosen when the program is lowered."""
+    if _backend.use_native("the off-grid read", plan, g, x, y):
+        from . import _native
+
+        return jax.lax.platform_dependent(
+            g, x, y,
+            cpu=lambda g, x, y: _native.read(plan, g, x, y),
+            default=lambda g, x, y: _interp_points_jax(plan, g, x, y),
+        )
+    return _interp_points_jax(plan, g, x, y)
+
+
+def _interp_points_real(plan: NufftPlan, g, x, y):
+    """The real part of :func:`_interp_points` of the complex grid ``g``. The native
+    kernel reads the real part of the grid (the weights are real); the JAX path reads
+    the complex grid, its faster gather."""
+    if _backend.use_native("the off-grid read", plan, g, x, y):
+        from . import _native
+
+        return jax.lax.platform_dependent(
+            g, x, y,
+            cpu=lambda g, x, y: _native.read(plan, jnp.real(g), x, y),
+            default=lambda g, x, y: jnp.real(_interp_points_jax(plan, g, x, y)),
+        )
+    return jnp.real(_interp_points_jax(plan, g, x, y))
+
+
+def _interp_points_jax(plan: NufftPlan, g, x, y):
+    """:func:`_interp_points` in JAX."""
     lk, wk = _stencil(x, plan.nk, plan.W, plan.beta_k)
     lm, wm = _stencil(y, plan.nm, plan.W, plan.beta_m)
     gg = g[lk[:, :, None], lm[:, None, :]]  # (Npts, W, W)
@@ -251,12 +290,27 @@ def _scatter_cells(plan: NufftPlan, blocks, lk, lm):
 
 
 def _spread_points(plan: NufftPlan, vals, x, y):
-    """Transpose of :func:`_interp_points`: spread point values onto the grid.
+    """Transpose of :func:`_interp_points`: spread point values onto the grid. Real
+    ``vals`` give a real grid.
 
-    On CPU one ``(W, W)`` window write per point (:func:`_spread_blocks`); on other
-    platforms the per-cell scatter-add (:func:`_scatter_cells`).  The platform is chosen
-    when the program is lowered; the two agree to roundoff.  Real ``vals`` give a real
-    grid.
+    On CPU the native kernel when :mod:`jht._backend` selects it, else
+    :func:`_spread_points_jax`; the platform is chosen when the program is lowered."""
+    if _backend.use_native("the off-grid spread", plan, vals, x, y):
+        from . import _native
+
+        return jax.lax.platform_dependent(
+            vals, x, y,
+            cpu=lambda v, x, y: _native.spread(plan, v, x, y),
+            default=lambda v, x, y: _spread_points_jax(plan, v, x, y),
+        )
+    return _spread_points_jax(plan, vals, x, y)
+
+
+def _spread_points_jax(plan: NufftPlan, vals, x, y):
+    """:func:`_spread_points` in JAX: on CPU one ``(W, W)`` window write per point
+    (:func:`_spread_blocks`); on other platforms the per-cell scatter-add
+    (:func:`_scatter_cells`), the platform chosen when the program is lowered (the two
+    agree to roundoff).
     """
     lk, wk = _stencil(x, plan.nk, plan.W, plan.beta_k)
     lm, wm = _stencil(y, plan.nm, plan.W, plan.beta_m)

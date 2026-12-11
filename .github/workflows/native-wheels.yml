@@ -1,0 +1,73 @@
+name: native-wheels
+
+# Build, test and publish jaxht-native (native/: the native CPU kernels) on a version
+# tag, alongside release.yml's jaxht. A manual run (workflow_dispatch) builds and tests
+# the wheels without publishing. Three wheel jobs (Linux x86-64, Linux aarch64 on an ARM
+# runner, macOS arm64) and an sdist; nothing runs on ordinary pushes.
+#
+# ONE-TIME PyPI SETUP before the first tag: on https://pypi.org -> your account ->
+# Publishing, add a pending trusted publisher with:
+#     PyPI project name: jaxht-native
+#     Owner:             jrcheshire
+#     Repository name:   jht
+#     Workflow name:     native-wheels.yml
+#     Environment name:  pypi
+# native/jht_native/__init__.py's __version__ must equal jaxht's (tests/test_api.py).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  wheels:
+    name: Wheel (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v4.4.0
+        with:
+          package-dir: native
+          output-dir: wheelhouse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  sdist:
+    name: Build sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade build twine
+      - run: python -m build --sdist --outdir dist native
+      - run: python -m twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-sdist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: [wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/jaxht-native/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

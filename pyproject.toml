@@ -44,6 +44,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+native = ["jaxht-native==0.6.0"]   # native CPU kernels; pinned to this version (tests/test_api.py)
 validation = ["ducc0", "healpy"]   # oracles for parity tests only
 dev = ["pytest", "ruff", "mypy"]
 
@@ -88,8 +89,13 @@ pytest-xdist = ">=3.8.0,<4"
 # `-n auto` (pytest-xdist) parallelizes across cores; `OMP_NUM_THREADS=1` pins one thread
 # per worker -- JAX-CPU otherwise grabs every core per process and oversubscribes. Measured
 # ~5x on the fast subset locally (~180s -> ~37s). env is per-task (does not leak).
-test = { cmd = "pytest -n auto", env = { OMP_NUM_THREADS = "1" } }                      # full suite
-test-fast = { cmd = "pytest -m 'not slow' -n auto", env = { OMP_NUM_THREADS = "1" } }   # fast subset (no slow sweeps)
+# JHT_NATIVE_THREADS=2 bounds the native kernels' threads per worker (they use XLA's pool,
+# which OMP_NUM_THREADS does not limit) while still running their multi-threaded path.
+test = { cmd = "pytest -n auto", env = { OMP_NUM_THREADS = "1", JHT_NATIVE_THREADS = "2" } }                      # full suite
+test-fast = { cmd = "pytest -m 'not slow' -n auto", env = { OMP_NUM_THREADS = "1", JHT_NATIVE_THREADS = "2" } }   # fast subset (no slow sweeps)
+# the fast subset on the JAX implementation only (JHT_TEST_BACKEND, tests/conftest.py)
+test-fast-jax = { cmd = "pytest -m 'not slow' -n auto", env = { OMP_NUM_THREADS = "1", JHT_TEST_BACKEND = "jax" } }
+build-native = "bash native/build.sh"  # native CPU kernels, development build
 lint = "ruff check"
 format = "ruff format"
 typecheck = "mypy src/jht"
