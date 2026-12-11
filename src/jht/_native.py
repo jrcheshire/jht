@@ -21,7 +21,8 @@ import numpy as np
 from ._nufft import TWO_PI, NufftPlan
 
 _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128")
-_state: dict[str, object] = {}
+_state: dict[str, bool] = {}
+_lib: ctypes.CDLL | None = None
 
 
 def _library_path() -> Path | None:
@@ -34,18 +35,16 @@ def _library_path() -> Path | None:
 
 def available() -> bool:
     """Load and register the kernels once; True if they are usable."""
+    global _lib
     if "ok" not in _state:
         path = _library_path()
-        ok = False
         if path is not None:
-            lib = ctypes.cdll.LoadLibrary(str(path))
+            _lib = ctypes.cdll.LoadLibrary(str(path))
             for name in _TARGETS:
-                jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(getattr(lib, name)),
+                jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(getattr(_lib, name)),
                                             platform="cpu")
-            _state["lib"] = lib
-            ok = True
-        _state["ok"] = ok
-    return bool(_state["ok"])
+        _state["ok"] = _lib is not None
+    return _state["ok"]
 
 
 def _es(t, beta: float, W: int):
@@ -58,42 +57,84 @@ def _es(t, beta: float, W: int):
     return np.where(inside, np.exp(-beta * z2 / (1.0 + root)), 0.0)
 
 
-@lru_cache(maxsize=None)
-def _kernel_poly(W: int, beta: float) -> np.ndarray:
-    """Per-tap polynomial coefficients ``(D + 1, W)`` of the ES kernel's interior taps.
+def _horner(coef: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """``sum_d coef[d] x^d`` (``coef`` ``(D + 1, ...)``, broadcast against ``x``)."""
+    p = np.zeros(np.broadcast_shapes(coef.shape[1:], x.shape))
+    for c in coef[::-1]:
+        p = p * x + c
+    return p
 
-    Tap ``j`` at fractional offset ``u = 2 (xi - ceil(xi)) + 1`` in ``(-1, 1]`` sits at
-    ``t = (u - 1) / 2 + W/2 - j``. Taps ``1 .. W-2`` are analytic on their intervals and
-    are fitted (Chebyshev, converted to monomials for Horner evaluation); the degree is
-    the lowest within ``max(1.5 x floor, 1e-15)`` of the kernel on a dense grid, the
-    floor being the best any degree reaches. The edge taps ``0`` and ``W-1`` hold the
-    support edge's square-root singularity; the kernel evaluates them exactly, and their
-    columns here are zero.
+
+def _chebfit_mono(nodes: np.ndarray, f: np.ndarray, D: int) -> np.ndarray:
+    """Degree-``D`` Chebyshev fit of ``f`` at ``nodes``, as ``D + 1`` monomial coefficients."""
+    mono = np.polynomial.chebyshev.cheb2poly(np.polynomial.chebyshev.chebfit(nodes, f, D))
+    out = np.zeros(D + 1)
+    out[: mono.size] = mono  # cheb2poly drops trailing zeros
+    return out
+
+
+def _degrees(W: int) -> tuple[int, int]:
+    """The library's polynomial degrees (interior, edge) at stencil width ``W``."""
+    _require()
+    assert _lib is not None
+    D, De = ctypes.c_int64(), ctypes.c_int64()
+    if _lib.jht_kernel_degrees(ctypes.c_int64(W), ctypes.byref(D), ctypes.byref(De)):
+        raise ValueError(f"native kernels do not support stencil width {W}")
+    return D.value, De.value
+
+
+@lru_cache(maxsize=None)
+def _kernel_poly(W: int, beta: float, D: int) -> np.ndarray:
+    """Coefficients ``(D + 1, W - 2)`` of the ES kernel's interior taps, degree ``D``.
+
+    Tap ``j = 1 .. W-2`` at fractional offset ``u = 2 (xi - ceil(xi)) + 1`` in ``(-1, 1]``
+    sits at ``t = (u - 1) / 2 + W/2 - j``, where the kernel is analytic: a Chebyshev fit,
+    as monomials for Horner evaluation. Raises unless the fit is within
+    ``max(1.5 x floor, 1e-15)`` of the kernel on a dense grid, the floor being the best
+    of degrees ``D .. D + 8`` (rounding).
     """
     nodes = np.cos(np.pi * (np.arange(64) + 0.5) / 64)
     check = np.linspace(-1.0, 1.0, 4001)
-    inner = np.arange(1, W - 1)
-    target = _es((check[None, :] - 1.0) / 2.0 + W / 2 - inner[:, None], beta, W)
-    samples = [_es((nodes - 1.0) / 2.0 + W / 2 - j, beta, W) for j in inner]
-    fits, errors = {}, {}
-    for D in range(2, 2 * W + 4):
-        coef = np.zeros((D + 1, W))
-        for k, f in zip(inner, samples, strict=True):
-            mono = np.polynomial.chebyshev.cheb2poly(np.polynomial.chebyshev.chebfit(nodes, f, D))
-            coef[: mono.size, k] = mono
-        p = np.zeros((inner.size, check.size))
-        for c in coef[::-1, inner]:
-            p = p * check[None, :] + c[:, None]
-        fits[D], errors[D] = coef, float(np.abs(p - target).max())
-    bound = max(1.5 * min(errors.values()), 1e-15)
-    D = min(d for d, e in errors.items() if e <= bound)
-    return np.ascontiguousarray(fits[D])
+    taps = np.arange(1, W - 1)
+    target = _es((check[:, None] - 1.0) / 2.0 + W / 2 - taps[None, :], beta, W)
+    samples = _es((nodes[:, None] - 1.0) / 2.0 + W / 2 - taps[None, :], beta, W)
+
+    def fit(d):
+        coef = np.stack([_chebfit_mono(nodes, samples[:, k], d) for k in range(taps.size)], 1)
+        return coef, float(np.abs(_horner(coef[:, None, :], check[:, None]) - target).max())
+
+    coef, err = fit(D)
+    floor = min(fit(d)[1] for d in range(D, D + 9))
+    if err > max(1.5 * floor, 1e-15):
+        raise RuntimeError(f"degree {D} misses the ES kernel at W={W}: {err:.1e}")
+    return np.ascontiguousarray(coef)
 
 
-def _coef(plan: NufftPlan):
+@lru_cache(maxsize=None)
+def _edge_poly(W: int, beta: float, De: int) -> np.ndarray:
+    """Coefficients ``(De + 1,)`` of the ES kernel's edge taps, degree ``De``.
+
+    An edge tap at distance ``delta`` in ``[0, 1]`` from the support end, ``t = W/2 -
+    delta``, has a square-root singularity in ``delta`` and is analytic in
+    ``sqrt(delta)``: fitted in ``s = 2 sqrt(delta) - 1``. Raises unless within ``1e-16``
+    of the kernel on a dense grid (``delta > 0``: the support edge itself is excluded, as
+    in the kernel).
+    """
+    nodes = np.cos(np.pi * (np.arange(96) + 0.5) / 96)
+    coef = _chebfit_mono(nodes, _es(W / 2 - ((nodes + 1.0) / 2.0) ** 2, beta, W), De)
+    check = np.linspace(-1.0, 1.0, 4001)[1:]
+    err = float(np.abs(_horner(coef, check) - _es(W / 2 - ((check + 1.0) / 2.0) ** 2, beta, W)).max())
+    if err > 1e-16:
+        raise RuntimeError(f"degree {De} misses the ES kernel's edge taps at W={W}: {err:.1e}")
+    return coef
+
+
+def _coefs(plan: NufftPlan):
     if plan.beta_k != plan.beta_m:
         raise ValueError("native kernels assume one kernel shape on both axes")
-    return jnp.asarray(_kernel_poly(plan.W, plan.beta_k))
+    D, De = _degrees(plan.W)
+    return (jnp.asarray(_kernel_poly(plan.W, plan.beta_k, D)),
+            jnp.asarray(_edge_poly(plan.W, plan.beta_k, De)))
 
 
 def _attrs(plan: NufftPlan) -> dict:
@@ -101,8 +142,6 @@ def _attrs(plan: NufftPlan) -> dict:
         W=np.int64(plan.W),
         scale_k=np.float64(plan.nk / TWO_PI),
         scale_m=np.float64(plan.nm / TWO_PI),
-        beta_k=np.float64(plan.beta_k),
-        beta_m=np.float64(plan.beta_m),
     )
 
 
@@ -118,7 +157,8 @@ def read(plan: NufftPlan, g, x, y):
     name = "jht_read_c128" if jnp.iscomplexobj(g) else "jht_read_f64"
     out = jax.ShapeDtypeStruct(jnp.shape(x), g.dtype)
     return jax.ffi.ffi_call(name, out, vmap_method="sequential")(
-        g, jnp.asarray(x, jnp.float64), jnp.asarray(y, jnp.float64), _coef(plan), **_attrs(plan)
+        g, jnp.asarray(x, jnp.float64), jnp.asarray(y, jnp.float64), *_coefs(plan),
+        **_attrs(plan)
     )
 
 
@@ -129,6 +169,6 @@ def spread(plan: NufftPlan, vals, x, y):
     name = "jht_spread_c128" if jnp.iscomplexobj(vals) else "jht_spread_f64"
     out = jax.ShapeDtypeStruct((plan.nk, plan.nm), vals.dtype)
     return jax.ffi.ffi_call(name, out, vmap_method="sequential")(
-        vals, jnp.asarray(x, jnp.float64), jnp.asarray(y, jnp.float64), _coef(plan),
+        vals, jnp.asarray(x, jnp.float64), jnp.asarray(y, jnp.float64), *_coefs(plan),
         **_attrs(plan)
     )

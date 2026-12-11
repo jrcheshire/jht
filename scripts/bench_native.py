@@ -3,8 +3,8 @@
     pixi run bash native/build.sh
     pixi run python scripts/bench_native.py [--lmax 256] [--eps 1e-10]
 
-Per point set (uniform on the torus; a band in x, as a small-patch scan; points on grid
-nodes): native vs JAX read and spread (max |difference| / max |JAX|), the transpose
+Per point set (uniform on the torus; random in a band in x, as a small patch; a
+time-ordered scan; points on grid nodes): native vs JAX read and spread (max |difference| / max |JAX|), the transpose
 identity <read(g), v> = <g, spread(v)>, bitwise repeatability of the spread, and best-of
 steady-state times. ducc0's whole off-grid transform at the same points is the reference.
 """
@@ -40,6 +40,10 @@ def points(kind, n, plan, rng):
         return rng.uniform(0, 2 * np.pi, n), rng.uniform(0, 2 * np.pi, n)
     if kind == "band":
         return rng.uniform(2.3, 2.9, n), rng.uniform(0, 2 * np.pi, n)
+    if kind == "scan":  # time-ordered sweeps: 1 rad back and forth, slow drift across
+        i = np.arange(n)
+        sweep = np.abs((i / 4000.0) % 2.0 - 1.0)
+        return 2.3 + 0.6 * i / n, 2.0 + sweep
     i, j = rng.integers(0, plan.nk, n), rng.integers(0, plan.nm, n)
     return i * (2 * np.pi / plan.nk), j * (2 * np.pi / plan.nm)
 
@@ -69,7 +73,7 @@ def main():
     failed = []
     print(f"{'points':<8} {'grid':<8} {'N':>8} | {'read':>8} {'spread':>8} {'adjoint':>8} "
           f"{'repeat':>6} | {'JAX rd':>8} {'nat rd':>8} {'JAX sp':>8} {'nat sp':>8}  (s)")
-    for kind in ("uniform", "band", "nodes"):
+    for kind in ("uniform", "band", "scan", "nodes"):
         for n in (1 << 20, 1 << 22):
             x, y = (jnp.asarray(c) for c in points(kind, n, plan, rng))
             for label, g in (("real", g_r), ("complex", g_c)):

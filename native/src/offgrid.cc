@@ -2,13 +2,15 @@
 // oversampled grid at points) and its exact transpose (the spread), registered with
 // XLA through the FFI. They compute what jht._nufft._interp_points / _spread_points
 // compute: the same stencil base, ceil(x * n / 2pi) - W/2, and the ES kernel
-// psi(t) = exp(beta (sqrt(1 - (2t/W)^2) - 1)) as a per-tap polynomial that jht fits to
-// it (jht._native._kernel_poly), summed in a different order; results agree with the
-// JAX path to rounding.
+// psi(t) = exp(beta (sqrt(1 - (2t/W)^2) - 1)) as polynomials that jht fits to it
+// (jht._native._kernel_poly, _edge_poly), summed in a different order; results agree
+// with the JAX path to rounding.
 //
-// Work runs on XLA's intra-op thread pool. The spread is deterministic: points are
-// cut into a fixed number of contiguous chunks, each chunk accumulates into its own
-// band of grid rows, and the bands are added onto the grid in chunk order.
+// Work runs on XLA's intra-op thread pool. Points are first put in grid-tile order
+// (tile_order), for memory locality. The spread is deterministic: the ordered points are
+// cut into a fixed number of contiguous chunks, each chunk accumulates into its own band
+// of grid rows (narrow, the points being ordered), and the bands are added onto the grid
+// in chunk order.
 
 #include <algorithm>
 #include <atomic>
@@ -85,101 +87,227 @@ inline int64_t wrap(int64_t i, int64_t n) {
 struct Axis {
   int64_t n;     // grid size on this axis
   double scale;  // n / 2pi, as jht computes it
-  double beta;
 };
 
-// Piecewise-polynomial ES kernel: tap j's weight at fractional offset u in (-1, 1] is
-// sum_d c[d * W + j] u^d, (D + 1, W) coefficients fitted by jht to the exact kernel.
+// Piecewise-polynomial ES kernel, fitted by jht to the exact kernel
+// (jht._native._kernel_poly, _edge_poly). Interior tap j = 1 .. W-2 at fractional offset
+// u in (-1, 1] is sum_d c[d * (W - 2) + j - 1] u^d. The two edge taps, at distance delta
+// in [0, 1] from the support end, are sum_d e[d] s^d in s = 2 sqrt(delta) - 1: a
+// square-root singularity at the edge, smooth in sqrt(delta). The degrees are fixed per
+// width (kernel_degrees), so the evaluation unrolls; jht fits at these degrees.
 struct Poly {
   const double* c;
-  int64_t D;
+  const double* e;
+};
+
+constexpr bool kernel_degrees(int64_t W, int64_t* D, int64_t* De) {
+  switch (W) {
+    case 6: *D = 15, *De = 23; return true;
+    case 8: *D = 14, *De = 22; return true;
+    case 10: *D = 13, *De = 20; return true;
+    case 12: *D = 13, *De = 19; return true;
+    case 14: *D = 13, *De = 18; return true;
+    case 16: *D = 13, *De = 17; return true;
+    default: return false;
+  }
+}
+
+template <int W>
+struct Degrees {
+  static constexpr int64_t D = [] { int64_t d = 0, e = 0; kernel_degrees(W, &d, &e); return d; }();
+  static constexpr int64_t De = [] { int64_t d = 0, e = 0; kernel_degrees(W, &d, &e); return e; }();
 };
 
 // Stencil base (un-wrapped) at coordinate c: ceil(c * n / 2pi) - W/2, from the one
-// correctly rounded product jht uses; and u = 2 (xi - ceil(xi)) + 1.
+// correctly rounded product jht uses; u = 2 (xi - ceil(xi)) + 1; delta = ceil(xi) - xi
+// in [0, 1), tap 0's distance from the support end (exact).
 template <int W>
-inline int64_t base_of(double c, const Axis& ax, double* u) {
+inline int64_t base_of(double c, double scale, double* u, double* delta) {
 #pragma clang fp contract(off)
-  const double xi = c * ax.scale;
+  const double xi = c * scale;
   const double up = std::ceil(xi);
+  *delta = up - xi;
   *u = 2.0 * (xi - up) + 1.0;
   return static_cast<int64_t>(up) - W / 2;
 }
 
-// The exact ES kernel at offset t, as jht._nufft._es_kernel (support edge excluded).
-template <int W>
-inline double es_exact(double t, double beta) {
-#pragma clang fp contract(off)
-  const double z = 2.0 * t / static_cast<double>(W);
-  const double z2 = z * z;
-  if (!(z2 < 1.0)) return 0.0;
-  return std::exp(beta * (std::sqrt(1.0 - z2) - 1.0));
-}
-
-// The W kernel weights at coordinate c; returns the base. Interior taps by Horner
-// across the taps; the two edge taps, which hold the support edge's square-root
-// singularity, exactly.
-template <int W>
-inline int64_t stencil(double c, const Axis& ax, const Poly& p, double* w) {
-  double u;
-  const int64_t base = base_of<W>(c, ax, &u);
-  const double* top = p.c + p.D * W;
-  for (int j = 0; j < W; ++j) w[j] = top[j];
-  for (int64_t d = p.D - 1; d >= 0; --d) {
-    const double* cd = p.c + d * W;
-    for (int j = 0; j < W; ++j) w[j] = w[j] * u + cd[j];
+// Kernel weights w[l][0..W) and stencil bases for L coordinates c[l] (grid scale
+// scale[l]); all lanes share one kernel. Interior taps by Horner in u, the L*(W-2) lanes
+// together; edge taps by Horner in 2 sqrt(delta) - 1. Tap 0 at delta = 0 (a point on a
+// grid node) sits on the support edge, which the kernel excludes: weight 0, as in jht.
+template <int W, int L>
+inline void stencils(const double* __restrict c, const double* __restrict scale,
+                     const Poly& p, int64_t* __restrict base, double (*__restrict w)[W]) {
+  constexpr int I = W - 2;
+  constexpr int64_t D = Degrees<W>::D, De = Degrees<W>::De;
+  double u[L], s[2 * L];
+  bool edge0[L];
+  for (int l = 0; l < L; ++l) {
+    double delta;
+    base[l] = base_of<W>(c[l], scale[l], &u[l], &delta);
+    edge0[l] = delta == 0.0;
+    s[2 * l] = 2.0 * std::sqrt(delta) - 1.0;
+    s[2 * l + 1] = 2.0 * std::sqrt(1.0 - delta) - 1.0;
   }
-  const double first = c * ax.scale - static_cast<double>(base);  // t of tap 0
-  w[0] = es_exact<W>(first, ax.beta);
-  w[W - 1] = es_exact<W>(first - static_cast<double>(W - 1), ax.beta);
-  return base;
+  // Accumulate in local arrays: writes through w could alias the coefficients, which
+  // would keep the compiler from holding the lanes in registers and vectorizing.
+  const double* __restrict pc = p.c;
+  const double* __restrict pe = p.e;
+  alignas(64) double acc[L][I];
+  for (int l = 0; l < L; ++l)
+    for (int j = 0; j < I; ++j) acc[l][j] = pc[D * I + j];
+  for (int64_t d = D - 1; d >= 0; --d)
+    for (int l = 0; l < L; ++l)
+      for (int j = 0; j < I; ++j) acc[l][j] = acc[l][j] * u[l] + pc[d * I + j];
+  double e[2 * L];
+  for (int q = 0; q < 2 * L; ++q) e[q] = pe[De];
+  for (int64_t d = De - 1; d >= 0; --d)
+    for (int q = 0; q < 2 * L; ++q) e[q] = e[q] * s[q] + pe[d];
+  for (int l = 0; l < L; ++l) {
+    for (int j = 0; j < I; ++j) w[l][j + 1] = acc[l][j];
+    w[l][0] = edge0[l] ? 0.0 : e[2 * l];
+    w[l][W - 1] = e[2 * l + 1];
+  }
 }
 
-// C = 1 (real grid) or 2 (complex, interleaved re/im). Per point, the W rows of the
-// patch are added into C*W independent column accumulators (weights wk) and the
-// columns summed last (weights wm): no dependent chain of adds, so the loop vectorizes.
+// Weights and bases of points i0 .. i0+P-1 on both axes: lane 2q is point q's x, 2q+1
+// its y.
+template <int W, int P>
+inline void point_stencils(const double* x, const double* y, int64_t i0, const Axis& ak,
+                           const Axis& am, const Poly& p, int64_t* base, double (*w)[W]) {
+  double c[2 * P], sc[2 * P];
+  for (int q = 0; q < P; ++q) {
+    c[2 * q] = x[i0 + q], sc[2 * q] = ak.scale;
+    c[2 * q + 1] = y[i0 + q], sc[2 * q + 1] = am.scale;
+  }
+  stencils<W, 2 * P>(c, sc, p, base, w);
+}
+
+// One point's read from its weights and bases. C = 1 (real grid) or 2 (complex,
+// interleaved re/im). The W rows of the patch go into C*W independent column
+// accumulators (weights wk), summed last (weights wm): no dependent chain of adds.
 template <int C, int W>
-void read_points(const double* grid, const double* x, const double* y, double* out,
-                 int64_t lo, int64_t hi, const Axis& ak, const Axis& am, const Poly& p) {
+inline void patch_read(const double* grid, int64_t bk, int64_t bm, const double* wk,
+                       const double* wm, int64_t nk, int64_t nm, double* out) {
   constexpr int CW = C * W;
-  alignas(64) double wk[W], wm[W], col[CW];
-  int64_t cols[W];
-  for (int64_t i = lo; i < hi; ++i) {
-    const int64_t bk = stencil<W>(x[i], ak, p, wk);
-    const int64_t bm = stencil<W>(y[i], am, p, wm);
-    const int64_t m0 = wrap(bm, am.n);
-    const bool contiguous = m0 + W <= am.n;
-    if (!contiguous)
-      for (int b = 0; b < W; ++b) cols[b] = wrap(bm + b, am.n);
-    for (int q = 0; q < CW; ++q) col[q] = 0.0;
-    const int64_t k0 = wrap(bk, ak.n);
+  alignas(64) double col[CW];
+  for (int q = 0; q < CW; ++q) col[q] = 0.0;
+  const int64_t m0 = wrap(bm, nm), k0 = wrap(bk, nk);
+  if (m0 + W <= nm) {
     for (int a = 0; a < W; ++a) {
       int64_t r = k0 + a;
-      if (r >= ak.n) r -= ak.n;
-      const double* row = grid + C * r * am.n;
+      if (r >= nk) r -= nk;
+      const double* g = grid + C * (r * nm + m0);
       const double f = wk[a];
-      if (contiguous) {
-        const double* g = row + C * m0;
-        for (int q = 0; q < CW; ++q) col[q] += f * g[q];
-      } else {
-        for (int b = 0; b < W; ++b)
-          for (int c = 0; c < C; ++c) col[C * b + c] += f * row[C * cols[b] + c];
-      }
+      for (int q = 0; q < CW; ++q) col[q] += f * g[q];
     }
-    double acc[C] = {};
-    for (int b = 0; b < W; ++b)
-      for (int c = 0; c < C; ++c) acc[c] += wm[b] * col[C * b + c];
-    for (int c = 0; c < C; ++c) out[C * i + c] = acc[c];
+  } else {
+    int64_t cols[W];
+    for (int b = 0; b < W; ++b) cols[b] = wrap(bm + b, nm);
+    for (int a = 0; a < W; ++a) {
+      int64_t r = k0 + a;
+      if (r >= nk) r -= nk;
+      const double* row = grid + C * r * nm;
+      const double f = wk[a];
+      for (int b = 0; b < W; ++b)
+        for (int c = 0; c < C; ++c) col[C * b + c] += f * row[C * cols[b] + c];
+    }
   }
+  double acc[C] = {};
+  for (int b = 0; b < W; ++b)
+    for (int c = 0; c < C; ++c) acc[c] += wm[b] * col[C * b + c];
+  for (int c = 0; c < C; ++c) out[c] = acc[c];
+}
+
+constexpr int kBatch = 1;  // points whose weights are evaluated together (more spill registers)
+
+// Points lo .. hi-1 of (x, y); point i's value goes to out[perm[i]] (perm null: out[i]).
+template <int C, int W>
+void read_points(const double* grid, const double* x, const double* y, const int32_t* perm,
+                 double* out, int64_t lo, int64_t hi, const Axis& ak, const Axis& am,
+                 const Poly& p) {
+  int64_t base[2 * kBatch];
+  alignas(64) double w[2 * kBatch][W];
+  int64_t i = lo;
+  for (; i + kBatch <= hi; i += kBatch) {
+    point_stencils<W, kBatch>(x, y, i, ak, am, p, base, w);
+    for (int q = 0; q < kBatch; ++q)
+      patch_read<C, W>(grid, base[2 * q], base[2 * q + 1], w[2 * q], w[2 * q + 1], ak.n, am.n,
+                       out + C * (perm ? perm[i + q] : i + q));
+  }
+  for (; i < hi; ++i) {
+    point_stencils<W, 1>(x, y, i, ak, am, p, base, w);
+    patch_read<C, W>(grid, base[0], base[1], w[0], w[1], ak.n, am.n,
+                     out + C * (perm ? perm[i] : i));
+  }
+}
+
+// Points in grid-tile order: perm[k] is the k-th point in order of the kTile x kTile tile
+// of its stencil base (stable within a tile), xs and ys its coordinates. Neighbouring
+// points then touch neighbouring grid memory. A parallel counting sort; deterministic.
+struct Order {
+  std::vector<int32_t> perm;
+  std::vector<double> xs, ys;
+};
+
+constexpr int64_t kTile = 16;
+constexpr int64_t kSortMin = 4096;  // fewer points are processed in their given order
+
+template <int W>
+bool tile_order(ffi::ThreadPool& pool, const double* x, const double* y, int64_t npts,
+                const Axis& ak, const Axis& am, Order& order) {
+  if (npts < kSortMin || npts > INT32_MAX) return false;
+  const int64_t ntk = (ak.n + kTile - 1) / kTile, ntm = (am.n + kTile - 1) / kTile;
+  const int64_t ntiles = ntk * ntm;
+  const int64_t nchunks = std::max<int64_t>(
+      1, std::min<int64_t>({64, (npts + 65535) / 65536, (int64_t{1} << 22) / ntiles}));
+  const int64_t per = (npts + nchunks - 1) / nchunks;
+  std::vector<uint32_t> key(npts);
+  std::vector<int64_t> count(nchunks * ntiles, 0);
+  parallel_for(pool, nchunks, [&](int64_t c) {
+    int64_t* cnt = count.data() + c * ntiles;
+    for (int64_t i = c * per, hi = std::min(npts, i + per); i < hi; ++i) {
+      double u, delta;
+      const int64_t bk = wrap(base_of<W>(x[i], ak.scale, &u, &delta), ak.n);
+      const int64_t bm = wrap(base_of<W>(y[i], am.scale, &u, &delta), am.n);
+      key[i] = static_cast<uint32_t>((bk / kTile) * ntm + bm / kTile);
+      ++cnt[key[i]];
+    }
+  });
+  int64_t run = 0;  // tile-major, chunk-minor: stable
+  for (int64_t t = 0; t < ntiles; ++t)
+    for (int64_t c = 0; c < nchunks; ++c) {
+      const int64_t n = count[c * ntiles + t];
+      count[c * ntiles + t] = run;
+      run += n;
+    }
+  order.perm.resize(npts);
+  order.xs.resize(npts);
+  order.ys.resize(npts);
+  parallel_for(pool, nchunks, [&](int64_t c) {
+    int64_t* off = count.data() + c * ntiles;
+    for (int64_t i = c * per, hi = std::min(npts, i + per); i < hi; ++i) {
+      const int64_t k = off[key[i]]++;
+      order.perm[k] = static_cast<int32_t>(i);
+      order.xs[k] = x[i];
+      order.ys[k] = y[i];
+    }
+  });
+  return true;
 }
 
 template <int C, int W>
 void read(ffi::ThreadPool& pool, const double* grid, const double* x, const double* y,
           double* out, int64_t npts, const Axis& ak, const Axis& am, const Poly& p) {
+  Order order;
+  const bool sorted = tile_order<W>(pool, x, y, npts, ak, am, order);
+  const double* xs = sorted ? order.xs.data() : x;
+  const double* ys = sorted ? order.ys.data() : y;
+  const int32_t* perm = sorted ? order.perm.data() : nullptr;
   const int64_t ntasks = (npts + kReadChunk - 1) / kReadChunk;
   parallel_for(pool, ntasks, [&](int64_t t) {
     const int64_t lo = t * kReadChunk, hi = std::min(npts, lo + kReadChunk);
-    read_points<C, W>(grid, x, y, out, lo, hi, ak, am, p);
+    read_points<C, W>(grid, xs, ys, perm, out, lo, hi, ak, am, p);
   });
 }
 
@@ -195,6 +323,10 @@ template <int C, int W>
 void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const double* y,
             double* grid, int64_t npts, const Axis& ak, const Axis& am, const Poly& p) {
   const int64_t nk = ak.n, nm = am.n;
+  Order order;
+  const bool sorted = tile_order<W>(pool, x, y, npts, ak, am, order);
+  if (sorted) x = order.xs.data(), y = order.ys.data();
+  const int32_t* perm = sorted ? order.perm.data() : nullptr;
   const int64_t nchunks = std::max<int64_t>(1, std::min(kSpreadChunks, npts));
   const int64_t per = (npts + nchunks - 1) / nchunks;
   std::vector<Band> bands(nchunks);
@@ -204,8 +336,8 @@ void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const do
     if (lo >= hi) return;
     int64_t kmin = INT64_MAX, kmax = INT64_MIN;
     for (int64_t i = lo; i < hi; ++i) {
-      double u;
-      const int64_t bk = base_of<W>(x[i], ak, &u);
+      double u, delta;
+      const int64_t bk = base_of<W>(x[i], ak.scale, &u, &delta);
       kmin = std::min(kmin, bk);
       kmax = std::max(kmax, bk);
     }
@@ -213,33 +345,46 @@ void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const do
     band.lo = band.full ? 0 : kmin;
     band.len = band.full ? nk : kmax + W - kmin;
     band.data.assign(static_cast<size_t>(C * band.len * nm), 0.0);
-    constexpr int CW = C * W;
-    alignas(64) double wk[W], wm[W], wv[CW];
-    int64_t cols[W];
-    for (int64_t i = lo; i < hi; ++i) {
-      const int64_t bk = stencil<W>(x[i], ak, p, wk);
-      const int64_t bm = stencil<W>(y[i], am, p, wm);
-      const int64_t m0 = wrap(bm, nm);
-      const bool contiguous = m0 + W <= nm;
-      if (!contiguous)
-        for (int b = 0; b < W; ++b) cols[b] = wrap(bm + b, nm);
+    int64_t base[2 * kBatch];
+    alignas(64) double w[2 * kBatch][W];
+    auto one = [&](int64_t i, int64_t bk, int64_t bm, const double* wk, const double* wm) {
+      constexpr int CW = C * W;
+      alignas(64) double wv[CW];
       // The point's column profile wm[b] * v, then one contiguous add per row.
       for (int b = 0; b < W; ++b)
-        for (int cc = 0; cc < C; ++cc) wv[C * b + cc] = wm[b] * vals[C * i + cc];
+        for (int cc = 0; cc < C; ++cc) wv[C * b + cc] = wm[b] * vals[C * (perm ? perm[i] : i) + cc];
+      const int64_t m0 = wrap(bm, nm);
       const int64_t k0 = band.full ? wrap(bk, nk) : bk - band.lo;
-      for (int a = 0; a < W; ++a) {
-        int64_t r = k0 + a;
-        if (band.full && r >= nk) r -= nk;
-        double* row = band.data.data() + C * r * nm;
-        const double f = wk[a];
-        if (contiguous) {
-          double* g = row + C * m0;
+      if (m0 + W <= nm) {
+        for (int a = 0; a < W; ++a) {
+          int64_t r = k0 + a;
+          if (band.full && r >= nk) r -= nk;
+          double* g = band.data.data() + C * (r * nm + m0);
+          const double f = wk[a];
           for (int q = 0; q < CW; ++q) g[q] += f * wv[q];
-        } else {
+        }
+      } else {
+        int64_t cols[W];
+        for (int b = 0; b < W; ++b) cols[b] = wrap(bm + b, nm);
+        for (int a = 0; a < W; ++a) {
+          int64_t r = k0 + a;
+          if (band.full && r >= nk) r -= nk;
+          double* row = band.data.data() + C * r * nm;
+          const double f = wk[a];
           for (int b = 0; b < W; ++b)
             for (int cc = 0; cc < C; ++cc) row[C * cols[b] + cc] += f * wv[C * b + cc];
         }
       }
+    };
+    int64_t i = lo;
+    for (; i + kBatch <= hi; i += kBatch) {
+      point_stencils<W, kBatch>(x, y, i, ak, am, p, base, w);
+      for (int q = 0; q < kBatch; ++q)
+        one(i + q, base[2 * q], base[2 * q + 1], w[2 * q], w[2 * q + 1]);
+    }
+    for (; i < hi; ++i) {
+      point_stencils<W, 1>(x, y, i, ak, am, p, base, w);
+      one(i, base[0], base[1], w[0], w[1]);
     }
   });
   // Bands onto the grid, row blocks in parallel, chunks in order within each row.
@@ -282,23 +427,28 @@ ffi::Error with_width(int64_t W, F&& f) {
   return ffi::Error::Success();
 }
 
-ffi::Error check(int64_t W, int64_t nk, int64_t nm, const ffi::Buffer<ffi::F64, 2>& coef) {
+ffi::Error check(int64_t W, int64_t nk, int64_t nm, const ffi::Buffer<ffi::F64, 2>& coef,
+                 const ffi::Buffer<ffi::F64, 1>& edge) {
   if (nk < W || nm < W) return ffi::Error::InvalidArgument("grid smaller than the stencil");
-  if (coef.dimensions()[1] != W || coef.dimensions()[0] < 1)
-    return ffi::Error::InvalidArgument("kernel coefficients must be (D + 1, W)");
+  int64_t D = 0, De = 0;
+  if (!kernel_degrees(W, &D, &De))
+    return ffi::Error::InvalidArgument("stencil width must be 6, 8, 10, 12, 14 or 16");
+  if (coef.dimensions()[0] != D + 1 || coef.dimensions()[1] != W - 2 ||
+      edge.dimensions()[0] != De + 1)
+    return ffi::Error::InvalidArgument("kernel coefficients do not match jht_kernel_degrees");
   return ffi::Error::Success();
 }
 
 template <ffi::DataType T>
 ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 2> grid, ffi::Buffer<ffi::F64, 1> x,
                     ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
-                    ffi::ResultBuffer<T, 1> out, int64_t W,
-                    double scale_k, double scale_m, double beta_k, double beta_m) {
+                    ffi::Buffer<ffi::F64, 1> edge, ffi::ResultBuffer<T, 1> out, int64_t W,
+                    double scale_k, double scale_m) {
   const int64_t nk = grid.dimensions()[0], nm = grid.dimensions()[1];
-  if (auto e = check(W, nk, nm, coef); e.failure()) return e;
-  const Poly p{coef.typed_data(), coef.dimensions()[0] - 1};
+  if (auto e = check(W, nk, nm, coef, edge); e.failure()) return e;
+  const Poly p{coef.typed_data(), edge.typed_data()};
   const int64_t npts = x.dimensions()[0];
-  const Axis ak{nk, scale_k, beta_k}, am{nm, scale_m, beta_m};
+  const Axis ak{nk, scale_k}, am{nm, scale_m};
   constexpr int C = T == ffi::C128 ? 2 : 1;
   return with_width(W, [&](auto w) {
     read<C, decltype(w)::value>(pool, reinterpret_cast<const double*>(grid.typed_data()),
@@ -310,13 +460,13 @@ ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 2> grid, ffi::Buffer<ff
 template <ffi::DataType T>
 ffi::Error SpreadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 1> vals, ffi::Buffer<ffi::F64, 1> x,
                       ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
-                      ffi::ResultBuffer<T, 2> grid, int64_t W,
-                      double scale_k, double scale_m, double beta_k, double beta_m) {
+                      ffi::Buffer<ffi::F64, 1> edge, ffi::ResultBuffer<T, 2> grid, int64_t W,
+                      double scale_k, double scale_m) {
   const int64_t nk = grid->dimensions()[0], nm = grid->dimensions()[1];
-  if (auto e = check(W, nk, nm, coef); e.failure()) return e;
-  const Poly p{coef.typed_data(), coef.dimensions()[0] - 1};
+  if (auto e = check(W, nk, nm, coef, edge); e.failure()) return e;
+  const Poly p{coef.typed_data(), edge.typed_data()};
   const int64_t npts = x.dimensions()[0];
-  const Axis ak{nk, scale_k, beta_k}, am{nm, scale_m, beta_m};
+  const Axis ak{nk, scale_k}, am{nm, scale_m};
   constexpr int C = T == ffi::C128 ? 2 : 1;
   return with_width(W, [&](auto w) {
     spread<C, decltype(w)::value>(pool, reinterpret_cast<const double*>(vals.typed_data()),
@@ -333,12 +483,11 @@ auto read_binding() {
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Arg<ffi::Buffer<ffi::F64, 2>>()
+      .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Ret<ffi::Buffer<T, 1>>()
       .template Attr<int64_t>("W")
       .template Attr<double>("scale_k")
-      .template Attr<double>("scale_m")
-      .template Attr<double>("beta_k")
-      .template Attr<double>("beta_m");
+      .template Attr<double>("scale_m");
 }
 
 template <ffi::DataType T>
@@ -349,12 +498,11 @@ auto spread_binding() {
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Arg<ffi::Buffer<ffi::F64, 2>>()
+      .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Ret<ffi::Buffer<T, 2>>()
       .template Attr<int64_t>("W")
       .template Attr<double>("scale_k")
-      .template Attr<double>("scale_m")
-      .template Attr<double>("beta_k")
-      .template Attr<double>("beta_m");
+      .template Attr<double>("scale_m");
 }
 
 }  // namespace
@@ -364,3 +512,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_read_c128, ReadImpl<ffi::C128>, read_binding<f
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_spread_f64, SpreadImpl<ffi::F64>, spread_binding<ffi::F64>());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_spread_c128, SpreadImpl<ffi::C128>,
                               spread_binding<ffi::C128>());
+
+// Polynomial degrees of the kernel at stencil width W (interior taps, edge taps), for
+// jht to fit at; 0 on success, -1 for an unsupported width.
+extern "C" int jht_kernel_degrees(int64_t W, int64_t* D, int64_t* De) {
+  return kernel_degrees(W, D, De) ? 0 : -1;
+}
