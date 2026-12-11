@@ -760,9 +760,11 @@ def adjoint_contract(plan: RecursionPlan, x, V, ell_block: int | str = "auto") -
 #
 # spin-0 (s = -s): one half-grid scan gives both hemispheres from a "total" and a
 # "signed" accumulator (F_north = sum_l c, F_south = (-1)^m sum_l (-1)^l c).  The
-# +-2 coupling means spin-2 needs the d^{+2} and d^{-2} recursions advanced
+# +-s coupling means spin s != 0 needs the d^{+s} and d^{-s} recursions advanced
 # *together* over the half grid (still one half-grid pass each -> the 2x win), but
 # with the south hemisphere of each channel built from the *other* spin's column.
+# The on-grid transforms use this for spin 0 / 2, the off-grid harmonic stage (on its
+# Clenshaw-Curtis grid, also reflection-symmetric) for spin 0 .. 3.
 # --------------------------------------------------------------------------- #
 def synth_contract_eo(
     plan: RecursionPlan, x, alm_dense, ell_block: int | str = "auto", lam=None
@@ -853,7 +855,7 @@ def adjoint_contract_eo(
 
 
 def _two_state_arrays(plan_p: RecursionPlan, plan_m: RecursionPlan, fold: _Fold):
-    """Folded tables to drive the d^{+2} and d^{-2} recursions together over the half grid.
+    """Folded tables to drive the d^{+s} and d^{-s} recursions together over the half grid.
 
     ``plan_p`` / ``plan_m`` share ``pref`` and the active / seed masks (same |spin|) and
     differ only in the recurrence coeffs and the seeds.
@@ -863,14 +865,18 @@ def _two_state_arrays(plan_p: RecursionPlan, plan_m: RecursionPlan, fold: _Fold)
     return Ap, Bp, Cp, Am, Bm, Cm, pref, tuple(seeds_p), tuple(seeds_m)
 
 
-def synth_contract_spin2_ns(
+def synth_contract_ns(
     plan_p, plan_m, x, bp_dense, bm_dense, ell_block: int | str = "auto", lam=None
 ):
-    """Half-grid spin-2 synthesis.  Returns ``(Fp_north, Fp_south, Fm_north, Fm_south)``.
+    """Half-grid synthesis of a +s / -s channel pair (``s != 0``).
 
-    ``bp = -(aE + i aB)``, ``bm = -(aE - i aB)`` (dense ``(M, lmax+1)``).  The
-    south halves still carry the ``(-1)^m`` factor for the caller to apply.  The
-    south of each channel uses the *other* spin's column.  ``lam``: optional stored
+    ``plan_p`` / ``plan_m`` are the ``+s`` / ``-s`` plans over the north-half
+    colatitudes ``x``; ``bp_dense`` / ``bm_dense`` the channels' dense ``(M, lmax+1)``
+    coefficients (on-grid spin 2: ``bp = -(aE + i aB)``, ``bm = -(aE - i aB)``).
+    Returns ``(Fp_north, Fp_south, Fm_north, Fm_south)``, each ``(M, T)``: the south
+    value at the reflection of ring ``t``, built from the *other* spin's recursion
+    through ``lambda^s(pi - theta) = (-1)^(l+m) lambda^-s(theta)``, without the
+    ``(-1)^m`` factor, which the caller applies.  ``lam``: optional stored
     ``(lam_p, lam_m)`` pair of ``(nb, K, R, T)`` tables from :func:`lambda_blocks_two`,
     read in place of the recursion (its ``K`` overrides ``ell_block``).
     """
@@ -925,15 +931,16 @@ def synth_contract_spin2_ns(
     return FpN, FpS, FmN, FmS
 
 
-def adjoint_contract_spin2_ns(
+def adjoint_contract_ns(
     plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block: int | str = "auto", lam=None
 ):
-    """Half-grid spin-2 adjoint.  Returns ``(p2, m2)`` dense ``(M, lmax+1)``.
+    """Half-grid adjoint of a +s / -s channel pair: the transpose of :func:`synth_contract_ns`.
 
     ``Vpn / Vmn`` are the north-half +/- channel data; ``Sp = (-1)^m Vp_south``,
     ``Sm = (-1)^m Vm_south`` (reflected south with the m-parity folded in).
-    ``p2`` contracts the +2 column with the north + the -2 column with the south;
-    ``m2`` the mirror.  ``lam``: as in :func:`synth_contract_spin2_ns`.
+    Returns ``(p, m)`` dense ``(M, lmax+1)``: ``p`` contracts the +s column with the
+    north and the -s column with the south; ``m`` the mirror.  ``lam``: as in
+    :func:`synth_contract_ns`.
     """
     fold = _fold_np(plan_p.lmax, abs(plan_p.spin))
     Ap, Bp, Cp, Am, Bm, Cm, pref, seeds_p, seeds_m = _two_state_arrays(plan_p, plan_m, fold)

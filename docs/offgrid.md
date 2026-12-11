@@ -74,9 +74,12 @@ arXiv:2304.10431), clean-roomed in pure JAX. Per helicity component:
 
 1. **Legendre step** (`alm → per-m field coefficients`): evaluate `F_m(θ_i)` on a
    Clenshaw–Curtis θ-grid (`ntheta_s = good_size(lmax+1)+1` rings on `[0,π]`,
-   including the poles). This **reuses the on-grid recursion** (`synth_contract` at
-   the CC colatitudes = ducc's `alm2leg`); the recursion is libsharp-style with the
-   branch-free log-renorm, general in spin.
+   including the poles). This **reuses the on-grid recursion** at the CC colatitudes
+   (= ducc's `alm2leg`); the recursion is libsharp-style with the branch-free
+   log-renorm, general in spin. The CC grid is reflection-symmetric, so, as on the
+   HEALPix grid, the recursion runs over the north half (with the equator ring) only
+   and the south half follows from `λ^s(π−θ) = (−1)^{l+m} λ^{−s}(θ)`: the ±s
+   recursions run together (`synth_contract_ns`; spin 0 needs one, `synth_contract_eo`).
 2. **DFS θ-extension** (`→ 2D Fourier coefficients F(k,m)`): extend θ from `[0,π]`
    to `[0,2π)` (the double-Fourier-sphere doubling, `2·ntheta_s−2` samples) with the
    spin parity `_sf̃(2π−θ,φ) = (−1)^s _sf(θ,φ+π)`, then FFT in θ.
@@ -89,7 +92,8 @@ arXiv:2304.10431), clean-roomed in pure JAX. Per helicity component:
    then folds the padding back onto the periodic grid; on other platforms it is a
    per-cell scatter-add (selected when the program is lowered).
 
-The adjoint reverses each step (type-1 NUFFT → transposed DFS/FFT → `adjoint_contract`).
+The adjoint reverses each step (type-1 NUFFT → transposed DFS/FFT → the half-grid
+adjoint contraction, `adjoint_contract_ns` / `adjoint_contract_eo`).
 Code: `jht._nufft` (the 2D NUFFT) and `jht.offgrid` (the DFS + spin channels); the
 θ-Legendre step is the on-grid recursion evaluated at the CC colatitudes.
 

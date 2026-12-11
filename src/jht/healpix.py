@@ -45,7 +45,7 @@ from ._azimuth import (
 )
 from ._recursion import (
     adjoint_contract_eo,
-    adjoint_contract_spin2_ns,
+    adjoint_contract_ns,
     _fold_np,
     build_recursion_plan,
     get_ell_block,
@@ -53,7 +53,7 @@ from ._recursion import (
     lambda_blocks_two,
     resolve_ell_block,
     synth_contract_eo,
-    synth_contract_spin2_ns,
+    synth_contract_ns,
 )
 
 
@@ -352,7 +352,7 @@ def _prepare(
     def synth2(alm2d, lam):  # (2, K) -> (2, npix)
         aE = tri_to_dense(alm2d[0])
         aB = tri_to_dense(alm2d[1])
-        FpN, FpS, FmN, FmS = synth_contract_spin2_ns(
+        FpN, FpS, FmN, FmS = synth_contract_ns(
             plan_p, plan_m, x_half, -(aE + 1j * aB), -(aE - 1j * aB), ell_block, lam
         )
         phase = phase_table()
@@ -390,7 +390,7 @@ def _prepare(
         Vm = jnp.concatenate(colsm, axis=1)[:, ring_to_col]
         Vpn, Sp = fold_south(Vp)
         Vmn, Sm = fold_south(Vm)
-        p2, m2 = adjoint_contract_spin2_ns(
+        p2, m2 = adjoint_contract_ns(
             plan_p, plan_m, x_half, Vpn, Sp, Vmn, Sm, ell_block, lam
         )
         aE = 0.5 * (-p2 - m2)

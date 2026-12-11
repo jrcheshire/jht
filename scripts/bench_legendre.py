@@ -56,10 +56,10 @@ import jht  # noqa: E402
 from jht import healpix  # noqa: E402
 from jht._recursion import (  # noqa: E402
     adjoint_contract_eo,
-    adjoint_contract_spin2_ns,
+    adjoint_contract_ns,
     build_recursion_plan,
     synth_contract_eo,
-    synth_contract_spin2_ns,
+    synth_contract_ns,
 )
 
 
@@ -95,8 +95,8 @@ def contraction_fns(nside, lmax, spin):
         adj = jax.jit(lambda vn, vs: adjoint_contract_eo(plan, xj, vn, vs, kb))
         return syn, adj, 1
     pp, pm = build_recursion_plan(x, 2, lmax), build_recursion_plan(x, -2, lmax)
-    syn = jax.jit(lambda cp, cm: synth_contract_spin2_ns(pp, pm, xj, cp, cm, kb))
-    adj = jax.jit(lambda a, b, c, d: adjoint_contract_spin2_ns(pp, pm, xj, a, b, c, d, kb))
+    syn = jax.jit(lambda cp, cm: synth_contract_ns(pp, pm, xj, cp, cm, kb))
+    adj = jax.jit(lambda a, b, c, d: adjoint_contract_ns(pp, pm, xj, a, b, c, d, kb))
     return syn, adj, 2
 
 

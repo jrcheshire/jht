@@ -20,6 +20,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   macOS arm64, built and published by `.github/workflows/native-wheels.yml` on a version
   tag.
 
+### Changed
+- The off-grid harmonic stage (`synthesis_general`, `adjoint_synthesis_general`,
+  `sky_to_grid`, `grid_to_sky`) runs the Legendre recursion over the north half of its
+  reflection-symmetric Clenshaw-Curtis grid and reflects, as the on-grid transforms do:
+  1.5-2.7x faster synthesis and 2.4-3.1x faster adjoint at lmax 512-1024 on CPU (JAX
+  implementation, 10,000 points). Results change at the rounding level (<= 2e-13 at lmax
+  256).
+
 ### Fixed
 - Pointing derivatives of the off-grid transforms next to the ES kernel's support edge
   (points within ~1e-8 grid cells of a node of the NUFFT grid): the kernel's `1 - z^2` is
