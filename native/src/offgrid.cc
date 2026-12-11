@@ -106,8 +106,10 @@ inline double edge_derivative(double d, double sign, double beta) {
   return -sign * std::exp(beta * (r - 1.0)) * beta * (1.0 - a) / r * (2.0 / W);
 }
 
-// Polynomial degrees of the kernel per stencil width (interior taps, edge taps), so the
-// evaluation unrolls; jht fits at these degrees (jht_kernel_degrees).
+// Polynomial degrees of the kernel per stencil width: interior taps, edge taps, and the
+// interior taps' derivative (one more than the value's: a fitted derivative is accurate
+// at the interval ends, the derivative of the value fit is not). Fixed, so evaluation
+// unrolls; jht fits at these degrees (jht_kernel_degrees).
 constexpr bool kernel_degrees(int64_t W, int64_t* D, int64_t* De) {
   switch (W) {
     case 6: *D = 15, *De = 23; return true;
@@ -124,29 +126,19 @@ template <int W>
 struct Degrees {
   static constexpr int64_t D = [] { int64_t d = 0, e = 0; kernel_degrees(W, &d, &e); return d; }();
   static constexpr int64_t De = [] { int64_t d = 0, e = 0; kernel_degrees(W, &d, &e); return e; }();
+  static constexpr int64_t Dd = D + 1;
 };
 
-// The fitted ES kernel and its derivative. Interior tap j = 1 .. W-2 at fractional
-// offset u in (-1, 1] is sum_d c[d * (W - 2) + j - 1] u^d. The two edge taps, at distance
-// delta in [0, 1] from the support end, are sum_d e[d] s^d in s = 2 sqrt(delta) - 1: a
-// square-root singularity at the edge, smooth in sqrt(delta). dc and de are the
-// coefficients of the derivatives in u and s; beta the kernel's shape parameter.
+// The fitted ES kernel. Interior tap j = 1 .. W-2 at fractional offset u in (-1, 1] is
+// sum_d c[d * (W - 2) + j - 1] u^d, its derivative d psi/dt sum_d cd[...] u^d. The two
+// edge taps, at distance delta in [0, 1] from the support end, are sum_d e[d] s^d in
+// s = 2 sqrt(delta) - 1 (a square-root singularity at the edge, smooth in sqrt(delta));
+// their derivative is evaluated exactly (edge_derivative), with beta.
 struct Kernel {
   const double* c;
   const double* e;
+  const double* cd;
   double beta;
-  std::vector<double> dc, de;
-
-  Kernel(const double* c_, const double* e_, int64_t W, double beta_) : c(c_), e(e_), beta(beta_) {
-    int64_t D = 0, De = 0;
-    kernel_degrees(W, &D, &De);
-    const int64_t I = W - 2;
-    dc.resize(D * I);
-    for (int64_t d = 0; d < D; ++d)
-      for (int64_t j = 0; j < I; ++j) dc[d * I + j] = (d + 1) * c[(d + 1) * I + j];
-    de.resize(De);
-    for (int64_t d = 0; d < De; ++d) de[d] = (d + 1) * e[d + 1];
-  }
 };
 
 // Stencil base (un-wrapped) at coordinate c: ceil(c * n / 2pi) - W/2, from the one
@@ -171,33 +163,31 @@ inline int64_t base_of(double c, double scale, double* u, double* delta0, double
 // the support edge, which the kernel excludes: weight and derivative 0, as in jht.
 template <int W, bool DER>
 inline int64_t axis_weights(double c, double scale, const Kernel& k, double* __restrict w) {
-  // DER: the edge taps from the exact kernel derivative (edge_derivative): the fit's
-  // derivative there is divided by sqrt(delta), which near the edge magnifies its error.
+  // DER: interior taps from the fitted derivative, edge taps from the exact one
+  // (edge_derivative): a fit's derivative there would be divided by sqrt(delta).
   constexpr int I = W - 2;
-  constexpr int64_t D = Degrees<W>::D - (DER ? 1 : 0), De = Degrees<W>::De - (DER ? 1 : 0);
+  constexpr int64_t D = DER ? Degrees<W>::Dd : Degrees<W>::D, De = Degrees<W>::De;
   double u, delta, delta1;
   const int64_t base = base_of<W>(c, scale, &u, &delta, &delta1);
-  const double r0 = std::sqrt(delta), r1 = std::sqrt(delta1);
-  const double s0 = 2.0 * r0 - 1.0, s1 = 2.0 * r1 - 1.0;
+  const double s0 = 2.0 * std::sqrt(delta) - 1.0, s1 = 2.0 * std::sqrt(delta1) - 1.0;
   // Local accumulators: writes through w could alias the coefficients, which would keep
   // the compiler from holding the lanes in registers and vectorizing.
-  const double* __restrict pc = DER ? k.dc.data() : k.c;
-  const double* __restrict pe = DER ? k.de.data() : k.e;
+  const double* __restrict pc = DER ? k.cd : k.c;
   alignas(64) double acc[I];
   for (int j = 0; j < I; ++j) acc[j] = pc[D * I + j];
   for (int64_t d = D - 1; d >= 0; --d)
     for (int j = 0; j < I; ++j) acc[j] = std::fma(acc[j], u, pc[d * I + j]);
-  double e0 = pe[De], e1 = pe[De];
-  for (int64_t d = De - 1; d >= 0; --d) {
-    e0 = std::fma(e0, s0, pe[d]);
-    e1 = std::fma(e1, s1, pe[d]);
-  }
-  if constexpr (DER) {  // du/dc = 2 scale, dt/dc = scale
-    const double f = 2.0 * scale;
-    for (int j = 0; j < I; ++j) w[j + 1] = f * acc[j];
+  if constexpr (DER) {  // dt/dc = scale
+    for (int j = 0; j < I; ++j) w[j + 1] = scale * acc[j];
     w[0] = scale * edge_derivative<W>(delta, 1.0, k.beta);
     w[W - 1] = scale * edge_derivative<W>(delta1, -1.0, k.beta);
   } else {
+    const double* __restrict pe = k.e;
+    double e0 = pe[De], e1 = pe[De];
+    for (int64_t d = De - 1; d >= 0; --d) {
+      e0 = std::fma(e0, s0, pe[d]);
+      e1 = std::fma(e1, s1, pe[d]);
+    }
     for (int j = 0; j < I; ++j) w[j + 1] = acc[j];
     w[0] = delta > 0.0 ? e0 : 0.0;
     w[W - 1] = delta1 > 0.0 ? e1 : 0.0;
@@ -448,13 +438,14 @@ ffi::Error with_order(int64_t order, F&& f) {
 }
 
 ffi::Error check(int64_t W, int64_t nk, int64_t nm, const ffi::Buffer<ffi::F64, 2>& coef,
-                 const ffi::Buffer<ffi::F64, 1>& edge) {
+                 const ffi::Buffer<ffi::F64, 1>& edge, const ffi::Buffer<ffi::F64, 2>& dcoef) {
   if (nk < W || nm < W) return ffi::Error::InvalidArgument("grid smaller than the stencil");
   int64_t D = 0, De = 0;
   if (!kernel_degrees(W, &D, &De))
     return ffi::Error::InvalidArgument("stencil width must be 6, 8, 10, 12, 14 or 16");
   if (coef.dimensions()[0] != D + 1 || coef.dimensions()[1] != W - 2 ||
-      edge.dimensions()[0] != De + 1)
+      edge.dimensions()[0] != De + 1 || dcoef.dimensions()[0] != D + 2 ||
+      dcoef.dimensions()[1] != W - 2)
     return ffi::Error::InvalidArgument("kernel coefficients do not match jht_kernel_degrees");
   return ffi::Error::Success();
 }
@@ -462,14 +453,15 @@ ffi::Error check(int64_t W, int64_t nk, int64_t nm, const ffi::Buffer<ffi::F64, 
 template <ffi::DataType T>
 ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 3> grid, ffi::Buffer<ffi::F64, 1> x,
                     ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
-                    ffi::Buffer<ffi::F64, 1> edge, ffi::ResultBuffer<T, 2> out, int64_t W,
+                    ffi::Buffer<ffi::F64, 1> edge, ffi::Buffer<ffi::F64, 2> dcoef,
+                    ffi::ResultBuffer<T, 2> out, int64_t W,
                     double scale_k, double scale_m, double beta, int64_t order) {
   const int64_t B = grid.dimensions()[0], nk = grid.dimensions()[1], nm = grid.dimensions()[2];
-  if (auto e = check(W, nk, nm, coef, edge); e.failure()) return e;
+  if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
   const int64_t npts = x.dimensions()[0];
   if (y.dimensions()[0] != npts || out->dimensions()[0] != B || out->dimensions()[1] != npts)
     return ffi::Error::InvalidArgument("inconsistent point counts");
-  const Kernel k(coef.typed_data(), edge.typed_data(), W, beta);
+  const Kernel k{coef.typed_data(), edge.typed_data(), dcoef.typed_data(), beta};
   const Axis ak{nk, scale_k}, am{nm, scale_m};
   constexpr int C = T == ffi::C128 ? 2 : 1;
   const auto* g = reinterpret_cast<const double*>(grid.typed_data());
@@ -487,15 +479,16 @@ ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 3> grid, ffi::Buffer<ff
 template <ffi::DataType T>
 ffi::Error SpreadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 2> vals, ffi::Buffer<ffi::F64, 1> x,
                       ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
-                      ffi::Buffer<ffi::F64, 1> edge, ffi::ResultBuffer<T, 3> grid, int64_t W,
+                      ffi::Buffer<ffi::F64, 1> edge, ffi::Buffer<ffi::F64, 2> dcoef,
+                      ffi::ResultBuffer<T, 3> grid, int64_t W,
                       double scale_k, double scale_m, double beta, int64_t order) {
   const int64_t B = grid->dimensions()[0], nk = grid->dimensions()[1],
                 nm = grid->dimensions()[2];
-  if (auto e = check(W, nk, nm, coef, edge); e.failure()) return e;
+  if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
   const int64_t npts = x.dimensions()[0];
   if (y.dimensions()[0] != npts || vals.dimensions()[0] != B || vals.dimensions()[1] != npts)
     return ffi::Error::InvalidArgument("inconsistent point counts");
-  const Kernel k(coef.typed_data(), edge.typed_data(), W, beta);
+  const Kernel k{coef.typed_data(), edge.typed_data(), dcoef.typed_data(), beta};
   const Axis ak{nk, scale_k}, am{nm, scale_m};
   constexpr int C = T == ffi::C128 ? 2 : 1;
   const auto* v = reinterpret_cast<const double*>(vals.typed_data());
@@ -519,6 +512,7 @@ auto read_binding() {
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Arg<ffi::Buffer<ffi::F64, 2>>()
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
+      .template Arg<ffi::Buffer<ffi::F64, 2>>()
       .template Ret<ffi::Buffer<T, 2>>()
       .template Attr<int64_t>("W")
       .template Attr<double>("scale_k")
@@ -536,6 +530,7 @@ auto spread_binding() {
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
       .template Arg<ffi::Buffer<ffi::F64, 2>>()
       .template Arg<ffi::Buffer<ffi::F64, 1>>()
+      .template Arg<ffi::Buffer<ffi::F64, 2>>()
       .template Ret<ffi::Buffer<T, 3>>()
       .template Attr<int64_t>("W")
       .template Attr<double>("scale_k")
@@ -552,8 +547,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_spread_f64, SpreadImpl<ffi::F64>, spread_bindi
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_spread_c128, SpreadImpl<ffi::C128>,
                               spread_binding<ffi::C128>());
 
-// Polynomial degrees of the kernel at stencil width W (interior taps, edge taps), for
-// jht to fit at; 0 on success, -1 for an unsupported width.
+// Polynomial degrees of the kernel at stencil width W (interior taps, edge taps; the
+// interior derivative's is one more), for jht to fit at; 0 on success, -1 for an
+// unsupported width.
 extern "C" int jht_kernel_degrees(int64_t W, int64_t* D, int64_t* De) {
   return kernel_degrees(W, D, De) ? 0 : -1;
 }

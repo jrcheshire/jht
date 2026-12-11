@@ -10,8 +10,7 @@ forward and reverse differentiation and for ``vmap``. Derivatives with respect t
 points are first order: the derivative rule uses the kernel's derivative weights
 (``order`` 1 and 2, d/dx and d/dy), whose own point derivatives are not implemented.
 The derivative weights are accurate to rounding up to the support edge, where the
-kernel's derivative is singular; the JAX implementation's lose accuracy within ~1e-8
-grid cells of the edge (``DISCREPANCIES.md``).
+kernel's derivative is singular.
 Under ``vmap`` over grids or values at fixed points, one kernel call handles the
 batch and computes the weights once per point; batched points loop. The primitives
 lower on CPU only; callers choose them through :mod:`jht._backend`.
@@ -72,6 +71,13 @@ def _es(t, beta: float, W: int):
     return np.where(inside, np.exp(-beta * z2 / (1.0 + root)), 0.0)
 
 
+def _es_derivative(t, beta: float, W: int):
+    """d/dt of :func:`_es` inside the support (interior taps), in the same stable form."""
+    h = W / 2
+    q = (h - t) * (h + t) / (h * h)
+    return np.exp(beta * (np.sqrt(q) - 1.0)) * beta * (-(t / h) / np.sqrt(q)) / h
+
+
 def _horner(coef: np.ndarray, x: np.ndarray) -> np.ndarray:
     """``sum_d coef[d] x^d`` (``coef`` ``(D + 1, ...)``, broadcast against ``x``)."""
     p = np.zeros(np.broadcast_shapes(coef.shape[1:], x.shape))
@@ -99,20 +105,24 @@ def _degrees(W: int) -> tuple[int, int]:
 
 
 @lru_cache(maxsize=None)
-def _kernel_poly(W: int, beta: float, D: int) -> np.ndarray:
-    """Coefficients ``(D + 1, W - 2)`` of the ES kernel's interior taps, degree ``D``.
+def _kernel_poly(W: int, beta: float, D: int, derivative: bool = False) -> np.ndarray:
+    """Coefficients ``(D + 1, W - 2)`` of the ES kernel's interior taps (or of their
+    derivative d psi/dt), degree ``D``.
 
     Tap ``j = 1 .. W-2`` at fractional offset ``u = 2 (xi - ceil(xi)) + 1`` in ``(-1, 1]``
     sits at ``t = (u - 1) / 2 + W/2 - j``, where the kernel is analytic: a Chebyshev fit,
-    as monomials for Horner evaluation. Raises unless the fit is within
-    ``max(1.5 x floor, 1e-15)`` of the kernel on a dense grid, the floor being the best
-    of degrees ``D .. D + 8`` (rounding).
+    as monomials for Horner evaluation. The derivative is fitted itself, not taken from the
+    value's fit, whose derivative is ~D^2 times less accurate at the interval ends. Raises
+    unless the fit is within ``max(1.5 x floor, 1e-15 x scale)`` of its target on a dense
+    grid, the floor being the best of degrees ``D .. D + 8`` (rounding) and the scale the
+    target's largest value.
     """
+    f = _es_derivative if derivative else _es
     nodes = np.cos(np.pi * (np.arange(64) + 0.5) / 64)
     check = np.linspace(-1.0, 1.0, 4001)
     taps = np.arange(1, W - 1)
-    target = _es((check[:, None] - 1.0) / 2.0 + W / 2 - taps[None, :], beta, W)
-    samples = _es((nodes[:, None] - 1.0) / 2.0 + W / 2 - taps[None, :], beta, W)
+    target = f((check[:, None] - 1.0) / 2.0 + W / 2 - taps[None, :], beta, W)
+    samples = f((nodes[:, None] - 1.0) / 2.0 + W / 2 - taps[None, :], beta, W)
 
     def fit(d):
         coef = np.stack([_chebfit_mono(nodes, samples[:, k], d) for k in range(taps.size)], 1)
@@ -120,8 +130,9 @@ def _kernel_poly(W: int, beta: float, D: int) -> np.ndarray:
 
     coef, err = fit(D)
     floor = min(fit(d)[1] for d in range(D, D + 9))
-    if err > max(1.5 * floor, 1e-15):
-        raise RuntimeError(f"degree {D} misses the ES kernel at W={W}: {err:.1e}")
+    if err > max(1.5 * floor, 1e-15 * float(np.abs(target).max())):
+        what = "derivative" if derivative else "kernel"
+        raise RuntimeError(f"degree {D} misses the ES {what} at W={W}: {err:.1e}")
     return np.ascontiguousarray(coef)
 
 
@@ -173,6 +184,7 @@ def _ffi(kind: str, data, x, y, out_shape, *, nk, nm, W, beta, order):
     return jax.ffi.ffi_call(name, jax.ShapeDtypeStruct(out_shape, data.dtype))(
         data, x, y,
         jnp.asarray(_kernel_poly(W, beta, D)), jnp.asarray(_edge_poly(W, beta, De)),
+        jnp.asarray(_kernel_poly(W, beta, D + 1, derivative=True)),
         W=np.int64(W), scale_k=np.float64(nk / TWO_PI), scale_m=np.float64(nm / TWO_PI),
         beta=np.float64(beta), order=np.int64(order),
     )

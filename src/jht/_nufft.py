@@ -77,10 +77,16 @@ def _es_kernel(t, beta: float, W: int):
     loc-gradient came back ``inf`` there.  Excluding it changes the value by at
     most ``psi(W/2) = e^-beta`` (4.6e-15 at W=14; 7.2e-7 at W=6), below every
     kernel tier in ``_KERNEL_DB``, and keeps native AD finite and exact.
+
+    ``1 - z^2`` is formed as ``(W/2 - t)(W/2 + t) / (W/2)^2``: near either edge the
+    vanishing factor is an exact subtraction, so the derivative, singular there, keeps
+    its accuracy (``1 - z^2`` from a rounded ``z`` loses its digits within ~1e-8 of the
+    edge); smooth in ``t``, so higher derivatives hold at ``t = 0`` too.
     """
-    z2 = (2.0 * t / W) ** 2
-    inside = z2 < 1.0
-    val = jnp.exp(beta * (jnp.sqrt(jnp.where(inside, 1.0 - z2, 1.0)) - 1.0))
+    h = 0.5 * W
+    q = (h - t) * (h + t) / (h * h)
+    inside = q > 0.0
+    val = jnp.exp(beta * (jnp.sqrt(jnp.where(inside, q, 1.0)) - 1.0))
     return jnp.where(inside, val, 0.0)
 
 

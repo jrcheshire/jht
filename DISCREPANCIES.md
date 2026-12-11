@@ -110,25 +110,6 @@ path behaves identically.
   and compiled with compiled (`tests/test_offgrid_prepared.py`); finiteness on grid-aligned
   points is gated in `tests/test_diff_offgrid.py`.
 
-## Off-grid: JAX-path pointing gradient near the support edge loses accuracy (defect, small)
-
-The ES kernel's derivative is singular at the edge of its support (`~1/sqrt(distance to
-the edge)`). `_nufft._es_kernel` evaluates `sqrt(1 - z^2)` from `z = 2t/W`; within ~1e-8
-grid cells of the edge, `1 - z^2` loses most of its digits to cancellation, and so does
-the pointing derivative there. Measured one ulp past a grid node (where an edge tap sits
-an ulp inside the support), against an exact (mpmath) derivative: W=6 (epsilon 1e-4) JAX
-4918.6 vs exact 5216.99; W=14 (1e-10) 8.61e-5 vs 8.06e-5. Values are unaffected (the tap
-is ~e^-beta), and so are points away from the edges.
-
-- **Status:** defect of the JAX kernel, confined to points within ~1e-8 grid cells of
-  a support edge (in practice, points next to a grid node). Fix: take `1 - z^2` as
-  `a (2 - a)` with `a = 2 (W/2 - |t|) / W`, exact given `t`. The native derivative kernels
-  evaluate the edge taps this way and agree with the exact derivative to ~1e-9 there
-  (the rounding of the grid coordinate itself).
-- **Gates:** native and JAX pointing gradients are compared away from the edges;
-  native near-edge derivatives against an exact stable-form reference
-  (`tests/test_native.py`).
-
 ## Looped-mode cap chunking: batched FFT rows differ from single rows at the ulp level (expected, not a defect)
 
 `set_cap_chunk(G)` transforms G polar-cap ring pairs per scan step as one batched FFT.

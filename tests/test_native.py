@@ -4,13 +4,13 @@ Tolerances, fixed before the measurements:
 
 * ``VALUE_TOL`` (relative to the largest value) -- the kernels sum in a different order
   and evaluate the ES kernel as fitted polynomials within ~2e-15 of it;
-* ``POINT_DERIV_TOL`` -- derivatives in the points use the fits' exact derivatives, whose
-  error is at most ~D^2 times the fit's (D = 13 at the default epsilon): ~3e-13;
+* ``POINT_DERIV_TOL`` -- derivatives in the points use fits of the kernel's derivative
+  (~6e-15 of its scale) and its exact derivative at the edge taps, against a derivative
+  whose scale is ~beta times the values';
 * ``ADJ_TOL`` -- the transpose identity, on the scale sum |v| |f| of its rounding.
 
-Pointing derivatives are compared with the JAX path away from the kernel's support edge,
-where the JAX path's lose accuracy (DISCREPANCIES.md); near the edge, with the exact
-derivative.
+Near the kernel's support edge, where its derivative is singular, pointing derivatives
+are also checked against the exact derivative (``tests/_es_reference.py``).
 
 Batching (``vmap``) is checked bitwise against a loop: per grid, the batched kernel sums
 in the same order. Skipped unless the library is built (``pixi run build-native``).
@@ -27,6 +27,7 @@ import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
 import jht  # noqa: E402
+from _es_reference import near_edge_points, read_dx  # noqa: E402
 from jht import _native, _nufft, offgrid  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not _native.available(), reason="native kernels not built")
@@ -62,43 +63,6 @@ def _points(plan, n, seed):
                      [-0.05, 0.03], [TWO_PI + 0.02, -0.4], [np.pi, 0.0], [-7.0, 13.0]])
     loc = np.concatenate([rand, nodes, edge])
     return jnp.asarray(loc[:, 0]), jnp.asarray(loc[:, 1])
-
-
-def _generic(plan, x, y, margin=1e-6):
-    """The points farther than ``margin`` grid cells from a node on both axes: away from
-    the kernel's support edge, where the JAX path's pointing derivative loses accuracy
-    (DISCREPANCIES.md)."""
-    fk = np.asarray(x) * (plan.nk / TWO_PI)
-    fm = np.asarray(y) * (plan.nm / TWO_PI)
-    keep = (np.abs(fk - np.round(fk)) > margin) & (np.abs(fm - np.round(fm)) > margin)
-    return x[keep], y[keep]
-
-
-def _es_exact(t, beta, W, derivative=False):
-    """The ES kernel (or d/dt) in the stable form: 1 - z^2 = a (2 - a), a = 2 (W/2 - |t|) / W."""
-    a = 2.0 * (W / 2 - np.abs(t)) / W
-    inside = a > 0
-    q = np.where(inside, a * (2.0 - a), 1.0)
-    psi = np.exp(beta * (np.sqrt(q) - 1.0))
-    if derivative:
-        psi = -np.sign(t) * psi * beta * (1.0 - a) / np.sqrt(q) * (2.0 / W)
-    return np.where(inside, psi, 0.0)
-
-
-def _read_dx_reference(plan, g, x, y):
-    """d/dx of the stencil read, from the exact kernel (``_es_exact``), in NumPy."""
-    W = plan.W
-    out = np.zeros(x.shape, dtype=np.asarray(g).dtype)
-    for i, (xi, yi) in enumerate(zip(np.asarray(x), np.asarray(y), strict=True)):
-        uk, um = xi * (plan.nk / TWO_PI), yi * (plan.nm / TWO_PI)
-        bk, bm = int(np.ceil(uk)) - W // 2, int(np.ceil(um)) - W // 2
-        tk = uk - (bk + np.arange(W)).astype(float)  # rounded as jht rounds t
-        tm = um - (bm + np.arange(W)).astype(float)
-        dk = _es_exact(tk, plan.beta_k, W, derivative=True) * (plan.nk / TWO_PI)
-        wm = _es_exact(tm, plan.beta_m, W)
-        patch = np.asarray(g)[np.ix_((bk + np.arange(W)) % plan.nk, (bm + np.arange(W)) % plan.nm)]
-        out[i] = dk @ patch @ wm
-    return out
 
 
 def _data(rng, shape, complex_):
@@ -147,7 +111,7 @@ def test_spread_is_repeatable():
 @pytest.mark.parametrize("eps", [1e-4, 1e-10])
 def test_derivatives_match_jax(eps, complex_):
     plan = _plan(eps)
-    x, y = _generic(plan, *_points(plan, 300, 7))
+    x, y = _points(plan, 300, 7)
     rng = np.random.default_rng(8)
     g, v = _data(rng, (plan.nk, plan.nm), complex_), _data(rng, x.shape, complex_)
 
@@ -179,13 +143,10 @@ def test_point_derivative_near_support_edge(eps):
     and the kernel's derivative is singular: against the exact derivative."""
     plan = _plan(eps)
     rng = np.random.default_rng(27)
-    nodes = TWO_PI * rng.integers(0, plan.nk, 40) / plan.nk
-    x = np.concatenate([nodes, np.nextafter(nodes, 10.0), np.nextafter(np.nextafter(nodes, 10.0), 10.0),
-                        np.nextafter(nodes, -10.0)])
-    y = rng.uniform(0.0, TWO_PI, x.size)
+    x, y = near_edge_points(plan, 40, rng)
     g = _data(rng, (plan.nk, plan.nm), False)
     got = _native.read(plan, g, jnp.asarray(x), jnp.asarray(y), order=1)
-    want = _read_dx_reference(plan, g, x, y)
+    want = read_dx(plan, g, x, y)
     assert _rel(got, jnp.asarray(want)) <= POINT_DERIV_TOL
 
 
@@ -340,10 +301,9 @@ def test_lowering_for_other_platforms():
 
 
 def test_fallback_lowering_matches_native():
-    """The JAX implementation the primitives lower to off CPU, checked on CPU (derivative
-    orders away from the support edge: DISCREPANCIES.md)."""
+    """The JAX implementation the primitives lower to off CPU, checked on CPU."""
     plan = _plan(1e-10)
-    x, y = _generic(plan, *_points(plan, 300, 25))
+    x, y = _points(plan, 300, 25)
     rng = np.random.default_rng(26)
     g, v = _data(rng, (2, plan.nk, plan.nm), True), _data(rng, (2, x.shape[0]), True)
     p = _native._params(plan)

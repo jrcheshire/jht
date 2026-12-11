@@ -143,13 +143,13 @@ have a compiled CPU implementation (`native/src/offgrid.cc`, through the XLA FFI
 - Same stencil (base `ceil(x n / 2π) − W/2`, ES kernel, support edge excluded); the
   kernel is evaluated as polynomials fitted to it within ~2e-15 (interior taps in the
   fractional offset, edge taps in the square root of the distance to the support edge,
-  where the kernel has a square-root singularity). Results agree with the JAX
+  where the kernel has a square-root singularity); for derivatives in the points, the
+  interior taps' derivative is fitted the same way and the edge taps' is exact. Results agree with the JAX
   implementation to ~1e-14 relative.
 - Differentiable in the grid / point values (linear) and to first order in the points,
   forward and reverse; `vmap` over grids or values at fixed points is one kernel call,
   with the weights computed once per point. Pointing derivatives are accurate to
-  rounding up to the support edge (the JAX implementation's lose accuracy within ~1e-8
-  grid cells of it, `DISCREPANCIES.md`).
+  rounding up to the support edge, where the kernel's derivative is singular.
 - Points are ordered by grid tile inside each call (a stable counting sort, ~24 B per
   point while the call runs); the spread is deterministic (bitwise repeatable). No
   `(Npts, W, W)` arrays are formed.
@@ -201,8 +201,8 @@ Both gradients are exact under JAX's **native autodiff** (no custom rule):
 | stages, forward | ducc0 `synthesis_general` | ~3e-11 |
 | prepared-path pointing grad | through `synthesis_general` / its adjoint | ~5e-16 |
 | native read / spread (`tests/test_native.py`) | JAX implementation, ε tiers 1e-4–1e-12 | ≤1e-13 (gate; ~4e-15 measured) |
-| native pointing derivatives | JAX implementation, away from the support edge | ≤1e-12 (gate; ~1e-13 measured) |
-| native pointing derivatives near the support edge | exact kernel derivative (stable form) | ≤1e-12 (gate) |
+| native pointing derivatives | JAX implementation | ≤1e-12 (gate; ~1e-13 measured) |
+| pointing derivatives near the support edge, JAX and native | exact kernel derivative (`tests/_es_reference.py`) | ≤1e-12 (gate) |
 | native batched (`vmap`) | loop of single calls | bitwise |
 
 ## References
