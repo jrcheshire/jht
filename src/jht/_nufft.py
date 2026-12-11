@@ -185,12 +185,26 @@ def _grid_to_modes(plan: NufftPlan, g):
     return cc / jnp.asarray(plan.corr_k)[:, None] / jnp.asarray(plan.corr_m)[None, :]
 
 
+def _stencil_sum(wk, wm, gg):
+    """``sum_ab wk_a wm_b gg[a, b]`` per point: real weights ``(N, W)``, gathered grid
+    values ``(N, W, W)``.
+
+    The weights take the grid's dtype before the product, so a complex grid is
+    multiplied once, as complex.  A mixed real-complex product splits into real and
+    imaginary parts (``jnp.multiply`` since JAX 0.12.1), which gives the gather two
+    consumers; XLA then materializes the ``(N, W, W, 2)`` gather indices instead of
+    fusing gather, product, and sum (about four times the working memory).
+    """
+    w = (wk[:, :, None] * wm[:, None, :]).astype(gg.dtype)
+    return jnp.sum(w * gg, axis=(1, 2))
+
+
 def _interp_points(plan: NufftPlan, g, x, y):
     """Stencil interpolation of the grid ``g`` at the points: ``sum_ab wk_a wm_b g[a, b]``."""
     lk, wk = _stencil(x, plan.nk, plan.W, plan.beta_k)
     lm, wm = _stencil(y, plan.nm, plan.W, plan.beta_m)
     gg = g[lk[:, :, None], lm[:, None, :]]  # (Npts, W, W)
-    return jnp.sum(wk[:, :, None] * wm[:, None, :] * gg, axis=(1, 2))
+    return _stencil_sum(wk, wm, gg)
 
 
 _WINDOW_DIMS = jax.lax.ScatterDimensionNumbers(
@@ -402,7 +416,7 @@ def _interp_prepared(plan: NufftPlan, g, wk, wm, base):
     lk = (base[:, 0, None] + off[None, :]) % plan.nk
     lm = (base[:, 1, None] + off[None, :]) % plan.nm
     gg = g[lk[:, :, None], lm[:, None, :]]
-    return jnp.sum(wk[:, :, None] * wm[:, None, :] * gg, axis=(1, 2))
+    return _stencil_sum(wk, wm, gg)
 
 
 def _spread_grouped(plan: NufftPlan, vals, wk, wm, buckets):

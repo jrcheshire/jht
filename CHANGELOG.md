@@ -38,6 +38,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mode's cap scan (`"auto"` = 32). Part of the transform cache key.
 - `scripts/bench_contract.py`: batched transform timings over batch size and block size.
 
+### Fixed
+- **Off-grid reads keep their fused working memory under JAX >= 0.12.1.** The stencil
+  sum in `synthesis_general` and `grid_to_points` multiplied real weights by complex
+  grid values; JAX 0.12.1 evaluates such a product as separate real and imaginary
+  products, after which XLA stopped fusing the gather and materialized the
+  `(N, W, W, 2)` gather indices: about four times the read's temporary memory (165 MB
+  against 38 MB at 81,920 points, W = 14; a charybdis prediction pass went from 18 to
+  57 GB). The weights now take the grid's dtype first, so the product is one complex
+  multiply and the read fuses as before. Outputs change at round-off (<= 6e-16
+  relative). Gated by `tests/test_offgrid_memory.py` (compiled temporary memory below
+  one float64 `(N, W, W)` array), which fails on JAX 0.12.1 without the fix.
+
 ## [0.5.0] - 2026-11-14
 
 ### Added
