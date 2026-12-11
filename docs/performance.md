@@ -12,9 +12,15 @@ gated against the eager reference implementation (`jht._reference`) by
 1. **jit + cached plans.** The public transforms are jit-compiled; geometry, recursion
    plans and index maps are built once per `(nside, lmax, spin)` (`lru_cache` on
    `_prepare`), so `analysis`'s Jacobi iteration reuses one compiled kernel.
-2. **One fused all-m recursion.** A single `lax.scan` vectorizes the recursion over m
-   and fuses the ℓ-contraction, so the full λ table is never materialized: peak λ
-   memory is `O(M·n_θ)`, not `O(L·M·n_θ)` (≈ 16 GB per component at nside=2048).
+2. **One fused all-m recursion, triangle-folded, contracted in ℓ-blocks.** A `lax.scan`
+   vectorizes the recursion over m. Order m is active only for ℓ ≥ max(m, |s|), so row r
+   of the sweep runs order r and then its partner M−1−r: ≈ lmax+2 steps over ⌈M/2⌉ rows
+   instead of lmax+1 steps over M rows, about half the recursion work. The sweep runs in
+   blocks of K steps: an inner scan emits a `(K, ⌈M/2⌉, n_θ)` λ stack and the block is
+   contracted with the coefficients (or the ring data, for the adjoint) as one matrix
+   product batched over rows. The full λ table is never materialized: peak λ memory is
+   `O(K·M·n_θ)`, not `O(L·M·n_θ)` (≈ 16 GB per component at nside=2048). See "ℓ-block
+   size" below.
 3. **Batched ring FFTs.** The φ-FFTs are batched by ring length: the equatorial belt
    (`2·nside+1` rings) in one FFT, the polar caps by length group.
 4. **Equatorial symmetry.** The recursion runs only on the north half + equator
@@ -66,6 +72,8 @@ Per transform, the dominant live arrays are:
 - recursion carry (the fused scan): `O(M · n_θ)` per recursion state, with
   `n_θ = 2·nside` (north half) and `M = lmax+1`. spin-2 runs two states (±2)
   with a few complex accumulators → ~hundreds of MB at the ceiling, not GB.
+- the per-block λ stack: `K · ⌈M/2⌉ · n_θ` float64 per recursion state, capped at
+  512 MiB by the `"auto"` block size.
 - the per-m ring coefficients `F` / `V`: `O(M · nrings)` complex.
 - the map and the batched belt FFT: `O(npix)`.
 - static plan tables (recurrence coeffs, seeds, index maps): `O(M² + M·n_θ)`,
@@ -81,13 +89,70 @@ gather** (`pix_to_buf` / `ring_to_col` static permutations in `src/jht/healpix.p
 outside the ring loop; an unrolled per-group scatter would not compile on GPU at
 nside=2048.
 
+## ℓ-block size
+
+`jht.set_ell_block(k)` sets K; `"auto"` (default) takes
+`K = clamp(512 MiB // (n_stacks · ⌈M/2⌉ · n_θ · 8 B), 1, 32)`, i.e. K = 32 to beyond
+nside = 512 and smaller at high nside (spin 2 keeps two stacks). K changes only the order
+of the ℓ-sum (the λ values are identical), so results agree to rounding for every K;
+`K = 1` contracts one step at a time.
+
+The recursion does not depend on the data, so under `vmap` over maps it is computed once
+and shared, while the contraction scales with the batch. With one step at a time the
+contraction reads and writes the whole batched accumulator (or reads the batched ring
+data) once per ℓ, which is memory-bandwidth bound; a block does that once per K steps.
+
+`scripts/bench_contract.py`, steady ms per call (`vmap` over 80 maps, or a single map),
+0.5.0 (rectangular per-row sweep) vs the folded, blocked sweep at K = 32:
+
+| transform | CPU 1 map | CPU 80 maps | RTX 3050, nside 256, 40 maps |
+|---|---:|---:|---:|
+| synthesis, spin 0 | 28.8 → 21.9 | 355 → 177 | 2397 → 598 |
+| adjoint, spin 0 | 31.3 → 22.7 | 398 → 131 | 1055 → 460 |
+| synthesis, spin 2 | 40.2 → 29.0 | 419 → 224 | 5451 → 1110 |
+| adjoint, spin 2 | 44.9 → 34.3 | 616 → 216 | 2091 → 906 |
+
+CPU: Apple-silicon, nside 128, lmax 192. The RTX 3050 column is the blocked sweep before
+folding; that card's fp64 rate is 1/64 of fp32, so it understates the gain on datacenter
+GPUs.
+
+Reverse mode saves the λ values per block, `(n_blocks, K, ⌈M/2⌉, n_θ)` float64, where the
+rectangular per-row contraction saved complex `(L, M, n_θ)` products: ~0.3× the bytes.
+
+## Stored Legendre tables
+
+`jht.legendre_tables(nside, lmax, spin)` precomputes the λ values the folded recursion
+produces and returns a `jht.LegendreTables`; pass it as `tables=` to `synthesis`,
+`adjoint_synthesis`, `analysis` / `bare_analysis` or the `*_vjp` wrappers, and the
+transform reads λ from it instead of running the ℓ-recursion. The contraction is the
+same block GEMM in the same order, so results equal the recursion path (bitwise on one
+backend). The table's ℓ-block K is fixed when it is built and overrides
+`set_ell_block` for transforms that use it.
+
+Size (`jht.legendre_tables_nbytes`): `8 · n_tab · nb · K · ⌈(lmax+1)/2⌉ · 2 nside` bytes,
+`n_tab` = 1 (spin 0) or 2 (spin 2), `nb · K ≥ lmax + 2` folded steps. About 2.4 GB per
+table at nside 512 / lmax 768, so 7.3 GB for spin 0 + spin 2; it grows as nside · lmax²,
+so it is a moderate-nside option (~150 GB per table at nside 2048 / lmax 3072).
+
+When it pays: many transforms at one `(nside, lmax, spin)` -- iterated `analysis`,
+`vmap` over many maps, Monte Carlo loops, gradients. A transform then streams the table
+once (shared across a `vmap` batch) instead of running ~lmax recursion steps, each a
+small memory-bound kernel. Reverse mode needs no λ tape for the transform either.
+
+**Pass the tables as an argument.** Inside `jit` or a `lax.scan` / `lax.map` body, a
+closed-over array is compiled into the program as a constant (one copy per use, and on
+GPU loaded outside JAX's memory pool). The transforms raise if they find concrete tables
+while a jaxpr is being staged; build them eagerly and pass them through the jitted
+function's arguments (an unbatched `in_axes=None` under `vmap`), or build them inside the
+traced function.
+
 ## Known costs
 
 - **Compile time** grows with the number of cap-FFT length groups (~nside distinct
   lengths in one jit). It is one-time per program and modest on CPU, but multi-minute
   at nside ≥ 1024 on GPU; see "Compile time" below.
 - **`analysis` recomputes the recursion** in each of its `1 + 2·niter` passes (the
-  memory-safe on-the-fly choice).
+  memory-safe on-the-fly choice) unless it is given `tables=`.
 
 Ring weights and the accuracy matrix are in `docs/accuracy.md`; partial-sky analysis in
 `docs/masked.md`.
@@ -199,3 +264,11 @@ looped ≈ flat). The default stays `"unrolled"` — faster for a single transfo
 one-time compile is cached by lever 1. Numerically the two modes agree to FFT roundoff
 (gated at `atol=1e-12` vs the unrolled path, plus healpy/ducc0 parity;
 `tests/test_azimuth_fft.py`).
+
+The scan transforms `G` ring pairs per step as one batched FFT (`jht.set_cap_chunk(g)`,
+default `"auto"` = 32, capped at the `nside − 1` cap groups), so a transform takes
+`⌈(nside−1)/G⌉` steps instead of `nside − 1`. On GPU each step is a few small kernels, so
+the step count, not the FFT work, sets the cost of the cap path. Each step holds
+`O(G · B · L)` complex values per transform (`B` ≤ 4 channels per ring pair), times any
+`vmap` batch: about 0.5 GB per buffer for 80 batched spin-2 maps at nside 512 and G = 32.
+Results match `G = 1` to FFT roundoff.

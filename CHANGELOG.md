@@ -6,6 +6,52 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+### Changed
+- **The recursion skips the inactive triangle.** Order m is active only for ℓ ≥
+  max(m, |s|); each row of the sweep now runs order m and then M−1−m, so the recursion
+  covers ⌈M/2⌉ rows instead of M. Single transforms are 1.3-1.45x faster on CPU
+  (nside 128).
+- **The ℓ-contraction runs in blocks of K steps.** The recursion emits a λ stack per
+  block, contracted as one matrix product batched over rows, instead of updating the
+  accumulators once per ℓ. Under `vmap` (where the recursion is shared across the batch)
+  this removes most of the contraction's memory traffic: 2-3x per batched call of 80
+  maps on CPU at nside 128, 2.3-4.9x for 40 maps on an RTX 3050 at nside 256.
+- Both apply to the on-grid and off-grid transforms; results agree with 0.5.0 to
+  rounding. The native-AD tape holds float64 λ blocks over the folded rows instead of
+  complex products (~0.3x the bytes).
+
+- **The looped mode's polar-cap scan transforms 32 ring pairs per step** (batched FFT)
+  instead of one, so a transform takes ⌈(nside−1)/32⌉ scan steps instead of nside−1.
+  Results agree with one ring pair per step to FFT roundoff.
+
+### Added
+- `jht.set_ell_block(k)` / `jht.get_ell_block()`: the block size (`"auto"` by default:
+  up to 32, limited to a 512 MiB λ stack). Part of the transform cache key.
+- **Stored Legendre tables.** `jht.legendre_tables(nside, lmax, spin)` returns a
+  `jht.LegendreTables` pytree; `tables=` on `synthesis`, `adjoint_synthesis`,
+  `analysis` / `bare_analysis`, `synthesis_vjp` and `adjoint_synthesis_vjp` reads λ from it
+  instead of running the ℓ-recursion. Same values and contraction order as the recursion
+  path. `jht.legendre_tables_nbytes` gives the size (~2.4 GB per table at nside 512 /
+  lmax 768). The transforms raise if concrete tables would be compiled into a jitted
+  program as constants; pass them as arguments.
+- `jht.set_cap_chunk(g)` / `jht.get_cap_chunk()`: ring pairs per step of the looped
+  mode's cap scan (`"auto"` = 32). Part of the transform cache key.
+- `scripts/bench_contract.py`: batched transform timings over batch size and block size.
+
+### Fixed
+- **Off-grid reads keep their fused working memory under JAX >= 0.12.1.** The stencil
+  sum in `synthesis_general` and `grid_to_points` multiplied real weights by complex
+  grid values; JAX 0.12.1 evaluates such a product as separate real and imaginary
+  products, after which XLA stopped fusing the gather and materialized the
+  `(N, W, W, 2)` gather indices: about four times the read's temporary memory (165 MB
+  against 38 MB at 81,920 points, W = 14; a charybdis prediction pass went from 18 to
+  57 GB). The weights now take the grid's dtype first, so the product is one complex
+  multiply and the read fuses as before. Outputs change at round-off (<= 6e-16
+  relative). Gated by `tests/test_offgrid_memory.py` (compiled temporary memory below
+  one float64 `(N, W, W)` array), which fails on JAX 0.12.1 without the fix.
+
 ## [0.5.0] - 2026-11-14
 
 ### Added
@@ -269,7 +315,8 @@ the name `jht` is unavailable on PyPI). GitHub repo and import package stay `jht
   ring assembly) make the adjoint and off-grid forward fast and let nside=2048 compile.
   Parity + diagnostic harnesses `scripts/gpu_check.py`, `scripts/gpu_diagnostic.py`.
 
-[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jrcheshire/jht/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jrcheshire/jht/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jrcheshire/jht/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/jrcheshire/jht/compare/v0.3.0...v0.4.0

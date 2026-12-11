@@ -455,58 +455,298 @@ def _rec_step(p, q, s, A_c, B_c, C_c, is_seed_c, is_active_c, x, seed_sign, seed
     return new_p, new_q, new_s, lam
 
 
-def synth_contract(plan: RecursionPlan, x, alm_dense) -> jax.Array:
+# --------------------------------------------------------------------------- #
+# l-blocked contraction.
+#
+# The recursion state (p, q, s) does not depend on the data, so under ``vmap`` over
+# maps it is computed once and shared; only the contraction scales with the batch.
+# Contracting one l-row at a time streams the whole (batch, M, T) accumulator (or,
+# for the adjoint, the batched data) through memory once per l, which is
+# bandwidth-bound.  Every contraction below instead runs the unchanged per-l
+# recursion over a block of K steps (an inner ``lax.scan`` emitting a (K, R, T)
+# lambda stack over the R folded rows, see "Triangle folding") and contracts the
+# block as one batched-over-rows matrix product.  lambda is bitwise unchanged; only
+# the order of the l-sum differs.  Peak extra memory is the lambda stack, O(K.R.T),
+# never the full (L, M, T) table.
+# --------------------------------------------------------------------------- #
+_ELL_BLOCK: int | str = "auto"
+_ELL_BLOCK_MAX = 32
+_ELL_BLOCK_BUDGET_BYTES = 512 * 2**20  # lambda-stack budget for the "auto" rule
+
+
+def set_ell_block(k: int | str) -> None:
+    """Set the l-block size ``K`` of the Legendre contraction for subsequent transforms.
+
+    ``"auto"`` (default) picks ``K = clamp(budget // (n_stacks * R * T * 8), 1, 32)``
+    (``R = ceil((lmax+1)/2)`` folded rows, ``T`` colatitudes) with a 512 MiB budget for
+    the per-block lambda stack(s): ``K = 32`` to beyond nside 512, smaller at high nside.  An integer ``k >= 1`` pins it; ``k = 1``
+    contracts one l-row at a time.  Results agree to rounding for every ``K``; the
+    choice trades memory (O(K M T) per stack) for fewer passes over the
+    accumulators, which matters for batched (``vmap``) transforms.
+
+    Process-global, like :func:`jht.set_azimuth_fft_mode`; it is part of the
+    transform cache key, so changing it compiles fresh kernels.
+    """
+    if isinstance(k, bool) or not (k == "auto" or (isinstance(k, int) and k >= 1)):
+        raise ValueError(f"ell block must be 'auto' or an int >= 1, got {k!r}")
+    global _ELL_BLOCK
+    _ELL_BLOCK = k
+
+
+def get_ell_block() -> int | str:
+    """Return the current l-block setting (see :func:`set_ell_block`)."""
+    return _ELL_BLOCK
+
+
+def resolve_ell_block(setting: int | str, rows: int, T: int, n_stacks: int = 1) -> int:
+    """Block size ``K`` for a ``(rows, T)`` recursion with ``n_stacks`` lambda stacks."""
+    if setting == "auto":
+        k = _ELL_BLOCK_BUDGET_BYTES // max(1, n_stacks * rows * T * 8)
+        return int(min(_ELL_BLOCK_MAX, max(1, k)))
+    return int(setting)
+
+
+def _blocked(rows, K: int):
+    """Pad l-major arrays (leading axis L1) to ``nb*K`` rows and reshape to ``(nb, K, ...)``.
+
+    Padding is zero / ``False``: a row with ``is_active = is_seed = False`` is a no-op
+    step of :func:`_rec_step` (carry unchanged, lambda = 0) with zero coefficients.
+    """
+    L1 = rows[0].shape[0]
+    nb = -(-L1 // K)
+    n_pad = nb * K - L1
+    out = []
+    for a in rows:
+        a = jnp.asarray(a)
+        if n_pad:
+            a = jnp.pad(a, [(0, n_pad)] + [(0, 0)] * (a.ndim - 1))
+        out.append(a.reshape((nb, K) + a.shape[1:]))
+    return tuple(out)
+
+
+def _synth_gemm(c, lam):
+    """``sum_k c[s,k,m] lam[k,m,t]`` -> ``(S, M, T)`` complex; ``c`` complex, ``lam`` real.
+
+    Real and imaginary parts go through one real contraction, so ``lam`` is never
+    promoted to complex.
+    """
+    S = c.shape[0]
+    cr = jnp.concatenate([jnp.real(c), jnp.imag(c)], axis=0)  # (2S, K, M)
+    out = jnp.einsum("skm,kmt->smt", cr, lam)
+    return jax.lax.complex(out[:S], out[S:])
+
+
+def _adj_gemm(lam, V):
+    """``sum_t lam[k,m,t] V[s,m,t]`` -> ``(S, K, M)`` complex; ``lam`` real, ``V`` complex."""
+    S = V.shape[0]
+    Vr = jnp.concatenate([jnp.real(V), jnp.imag(V)], axis=0)  # (2S, M, T)
+    out = jnp.einsum("kmt,smt->skm", lam, Vr)
+    return jax.lax.complex(out[:S], out[S:])
+
+
+# --------------------------------------------------------------------------- #
+# Triangle folding.
+#
+# Order m is active only for l >= lmin(m) = max(m, |spin|), so a rectangular (l, m)
+# sweep spends about half its work on inactive rows.  Row r of the folded sweep runs
+# order m_A = r from its seed to lmax, then restarts at the seed of its partner
+# m_B = M-1-r (when m_B > m_A) and runs that to lmax: ~lmax+2 steps over ceil(M/2)
+# rows instead of lmax+1 steps over M rows.  Every per-(l, m) table is gathered into
+# the (step, row) layout; the per-step arithmetic is the unchanged _rec_step, so each
+# lambda value is bitwise the same as the rectangular sweep's.  Contractions keep
+# separate A / B outputs per row (phase-masked coefficients or data) and unfold at
+# the end.
+# --------------------------------------------------------------------------- #
+class _Fold(NamedTuple):
+    """Static (step, row) layout of the folded sweep for one (lmax, |spin|)."""
+
+    R: int  # rows = ceil(M / 2)
+    S: int  # steps
+    n_b: int  # rows with a partner (m_B > m_A) = M - R
+    ell: np.ndarray  # (S, R) l of each cell (0 when inactive)
+    m: np.ndarray  # (S, R) m of each cell (0 when inactive)
+    active: np.ndarray  # (S, R) bool
+    seed: np.ndarray  # (S, R) bool, l == lmin(m)
+    phase_b: np.ndarray  # (S, R) bool, the cell belongs to the partner m_B
+    m_a: np.ndarray  # (R,)
+    m_b: np.ndarray  # (R,) partner order (== m_a when there is none)
+    inv: np.ndarray  # (M * (lmax+1),) dense (m, l) -> flat step*R + row; S*R = zero slot
+
+
+@lru_cache(maxsize=None)
+def _fold_np(lmax: int, abs_spin: int) -> _Fold:
+    M = L1 = lmax + 1
+    lmin = np.maximum(np.arange(M), abs_spin)
+    n = np.clip(L1 - lmin, 0, None)  # active steps of each order
+    R = (M + 1) // 2
+    m_a = np.arange(R)
+    m_b = M - 1 - m_a
+    has_b = m_b > m_a
+    m_b = np.where(has_b, m_b, m_a)
+    S = max(1, int(np.max(n[m_a] + np.where(has_b, n[m_b], 0))))
+    j = np.arange(S)[:, None]
+    in_a = j < n[m_a][None, :]
+    in_b = has_b[None, :] & ~in_a & (j < (n[m_a] + n[m_b])[None, :])
+    active = in_a | in_b
+    m = np.where(in_a, m_a[None, :], np.where(in_b, m_b[None, :], 0))
+    ell = np.where(
+        in_a,
+        lmin[m_a][None, :] + j,
+        np.where(in_b, lmin[m_b][None, :] + j - n[m_a][None, :], 0),
+    )
+    seed = active & (ell == lmin[m])
+    inv = np.full(M * L1, S * R, dtype=np.int64)
+    jj, rr = np.nonzero(active)
+    inv[m[jj, rr] * L1 + ell[jj, rr]] = jj * R + rr
+    out = _Fold(R, S, int(has_b.sum()), ell, m, active, seed, in_b, m_a, m_b, inv)
+    for a in (ell, m, active, seed, in_b, m_a, m_b, inv):
+        a.setflags(write=False)
+    return out
+
+
+def _fold_tables(plan: RecursionPlan, fold: _Fold):
+    """Recursion tables of ``plan`` gathered into the folded (step, row) layout.
+
+    Returns ``(A, B, C, pref, seed_sign_a, seed_sign_b, seed_log_a, seed_log_b)`` with the
+    per-cell grids ``(S, R)`` and the per-row seeds ``(R,)`` / ``(R, T)`` for orders
+    m_A and m_B.
+    """
+    A, B, C, pref, seed_sign, seed_log, _is, _ia = _plan_arrays(plan)
+    ell, m = fold.ell, fold.m
+    return (
+        A[ell, m],
+        B[ell, m],
+        C[ell, m],
+        pref[ell, m],
+        seed_sign[fold.m_a],
+        seed_sign[fold.m_b],
+        seed_log[fold.m_a],
+        seed_log[fold.m_b],
+    )
+
+
+def _fold_coef(fold: _Fold, dense):
+    """Dense ``(M, lmax+1)`` coefficients -> ``(S, R)`` in the folded layout (0 off-mask)."""
+    return jnp.where(fold.active, jnp.asarray(dense)[fold.m, fold.ell], 0.0)
+
+
+def _unfold_rows(fold: _Fold, Fa, Fb):
+    """Per-row A / B outputs ``(R, ...)`` -> ``(M, ...)`` in m order."""
+    return jnp.concatenate([Fa, Fb[: fold.n_b][::-1]], axis=0)
+
+
+def _unfold_cells(fold: _Fold, b_folded, lmax: int):
+    """Folded per-cell outputs ``(S', R)`` (``S' >= S``) -> dense ``(M, lmax+1)``.
+
+    A gather through the static inverse map (never a scatter); off-mask entries read
+    the appended zero.
+    """
+    flat = b_folded[: fold.S].reshape(-1)
+    flat = jnp.concatenate([flat, jnp.zeros((1,), flat.dtype)])
+    return flat[fold.inv].reshape(lmax + 1, lmax + 1)
+
+
+def _parity_cells(fold: _Fold):
+    return jnp.asarray(np.where(fold.ell % 2 == 0, 1.0, -1.0))
+
+
+def _sel(phb, b, a):
+    """Per-cell select of the B / A contraction output (``phb``: (K, R))."""
+    return jnp.where(phb, b, a)
+
+
+def _one_state_step(x, ss_a, ss_b, sl_a, sl_b):
+    def step(carry, xs):
+        p, q, s = carry
+        A_c, B_c, C_c, seed_c, act_c, phb_c = xs
+        ss = jnp.where(phb_c, ss_b, ss_a)
+        sl = jnp.where(phb_c[:, None], sl_b, sl_a)
+        p, q, s, lam = _rec_step(p, q, s, A_c, B_c, C_c, seed_c, act_c, x, ss, sl)
+        return (p, q, s), lam
+
+    return step
+
+
+def _two_state_step(x, seeds_p, seeds_m):
+    ssp_a, ssp_b, slp_a, slp_b = seeds_p
+    ssm_a, ssm_b, slm_a, slm_b = seeds_m
+
+    def step(carry, xs):
+        pp, qp, sp, pm, qm, sm = carry
+        Ap_c, Bp_c, Cp_c, Am_c, Bm_c, Cm_c, sd_c, ac_c, phb_c = xs
+        pb = phb_c[:, None]
+        ssp = jnp.where(phb_c, ssp_b, ssp_a)
+        ssm = jnp.where(phb_c, ssm_b, ssm_a)
+        slp = jnp.where(pb, slp_b, slp_a)
+        slm = jnp.where(pb, slm_b, slm_a)
+        pp, qp, sp, lam_p = _rec_step(pp, qp, sp, Ap_c, Bp_c, Cp_c, sd_c, ac_c, x, ssp, slp)
+        pm, qm, sm, lam_m = _rec_step(pm, qm, sm, Am_c, Bm_c, Cm_c, sd_c, ac_c, x, ssm, slm)
+        return (pp, qp, sp, pm, qm, sm), (lam_p, lam_m)
+
+    return step
+
+
+def _ab(c, phb):
+    """Split folded coefficients ``(K, R)`` into phase-A and phase-B parts."""
+    return jnp.where(phb, 0.0, c), jnp.where(phb, c, 0.0)
+
+
+def synth_contract(plan: RecursionPlan, x, alm_dense, ell_block: int | str = "auto") -> jax.Array:
     """``F_m(theta) = sum_l alm_dense[m,l] * lambda^s_{l,m}(theta)`` for all m.
 
     ``alm_dense`` is the dense ``(M, lmax+1)`` coefficient grid (``a_{l,m}``, zero
     where ``l < lmin(m)``).  Returns ``F`` of shape ``(M, n_theta)`` complex --
-    the per-m ring coefficients before the phi-FFT.
+    the per-m ring coefficients before the phi-FFT.  ``ell_block``: see
+    :func:`set_ell_block`.
     """
-    A, B, C, pref, seed_sign, seed_log, is_seed, is_active = _plan_arrays(plan)
+    fold = _fold_np(plan.lmax, abs(plan.spin))
+    A, B, C, pref, ss_a, ss_b, sl_a, sl_b = _fold_tables(plan, fold)
     x = jnp.asarray(x)
-    M, T = seed_log.shape
-    alm_T = jnp.asarray(alm_dense).T  # (L1, M)
+    R, T = fold.R, x.shape[0]
+    K = resolve_ell_block(ell_block, R, T, 1)
+    coef = _fold_coef(fold, alm_dense) * pref
+    step = _one_state_step(x, ss_a, ss_b, sl_a, sl_b)
 
-    def body(carry, xs):
-        p, q, s, F = carry
-        A_c, B_c, C_c, pref_c, alm_c, seed_c, act_c = xs
-        new_p, new_q, new_s, lam = _rec_step(
-            p, q, s, A_c, B_c, C_c, seed_c, act_c, x, seed_sign, seed_log
-        )
-        F = F + (alm_c * pref_c)[:, None] * lam
-        return (new_p, new_q, new_s, F), None
+    def block(carry, xs):
+        rec, F = carry
+        A_k, B_k, C_k, c_k, sd_k, ac_k, pb_k = xs
+        rec, lam = jax.lax.scan(step, rec, (A_k, B_k, C_k, sd_k, ac_k, pb_k))
+        return (rec, F + _synth_gemm(jnp.stack(_ab(c_k, pb_k)), lam)), None
 
-    z = jnp.zeros((M, T), dtype=jnp.float64)
-    init = (z, z, z, jnp.zeros((M, T), dtype=jnp.complex128))
-    (_, _, _, F), _ = jax.lax.scan(body, init, (A, B, C, pref, alm_T, is_seed, is_active))
-    return F
+    z = jnp.zeros((R, T), dtype=jnp.float64)
+    init = ((z, z, z), jnp.zeros((2, R, T), dtype=jnp.complex128))
+    xs = _blocked((A, B, C, coef, fold.seed, fold.active, fold.phase_b), K)
+    (_, F), _ = jax.lax.scan(block, init, xs)
+    return _unfold_rows(fold, F[0], F[1])
 
 
-def adjoint_contract(plan: RecursionPlan, x, V) -> jax.Array:
+def adjoint_contract(plan: RecursionPlan, x, V, ell_block: int | str = "auto") -> jax.Array:
     """``b_{l,m} = sum_theta lambda^s_{l,m}(theta) * V[m,theta]`` for all (l, m).
 
     ``V`` is the ``(M, n_theta)`` per-m ring data (post phi-FFT).  Returns the
     dense ``(M, lmax+1)`` coefficient grid ``b_{l,m}`` (zero where ``l<lmin(m)``).
     This is the l-contraction of the exact adjoint; the FFT side lives in
-    ``healpix.py``.
+    ``healpix.py``.  ``ell_block``: see :func:`set_ell_block`.
     """
-    A, B, C, pref, seed_sign, seed_log, is_seed, is_active = _plan_arrays(plan)
+    fold = _fold_np(plan.lmax, abs(plan.spin))
+    A, B, C, pref, ss_a, ss_b, sl_a, sl_b = _fold_tables(plan, fold)
     x = jnp.asarray(x)
     V = jnp.asarray(V)
-    M, T = seed_log.shape
+    R, T = fold.R, x.shape[0]
+    K = resolve_ell_block(ell_block, R, T, 1)
+    Vab = jnp.stack([V[fold.m_a], V[fold.m_b]])  # (2, R, T)
+    step = _one_state_step(x, ss_a, ss_b, sl_a, sl_b)
 
-    def body(carry, xs):
-        p, q, s = carry
-        A_c, B_c, C_c, pref_c, seed_c, act_c = xs
-        new_p, new_q, new_s, lam = _rec_step(
-            p, q, s, A_c, B_c, C_c, seed_c, act_c, x, seed_sign, seed_log
-        )
-        b_col = pref_c * jnp.sum(lam * V, axis=1)  # (M,)
-        return (new_p, new_q, new_s), b_col
+    def block(rec, xs):
+        A_k, B_k, C_k, pref_k, sd_k, ac_k, pb_k = xs
+        rec, lam = jax.lax.scan(step, rec, (A_k, B_k, C_k, sd_k, ac_k, pb_k))
+        g = _adj_gemm(lam, Vab)  # (2, K, R)
+        return rec, pref_k * _sel(pb_k, g[1], g[0])
 
-    z = jnp.zeros((M, T), dtype=jnp.float64)
-    _, b = jax.lax.scan(body, (z, z, z), (A, B, C, pref, is_seed, is_active))  # b: (L1, M)
-    return b.T
+    z = jnp.zeros((R, T), dtype=jnp.float64)
+    xs = _blocked((A, B, C, pref, fold.seed, fold.active, fold.phase_b), K)
+    _, b = jax.lax.scan(block, (z, z, z), xs)
+    return _unfold_cells(fold, b.reshape(-1, R), plan.lmax)
 
 
 # --------------------------------------------------------------------------- #
@@ -524,135 +764,278 @@ def adjoint_contract(plan: RecursionPlan, x, V) -> jax.Array:
 # *together* over the half grid (still one half-grid pass each -> the 2x win), but
 # with the south hemisphere of each channel built from the *other* spin's column.
 # --------------------------------------------------------------------------- #
-def synth_contract_eo(plan: RecursionPlan, x, alm_dense):
+def synth_contract_eo(
+    plan: RecursionPlan, x, alm_dense, ell_block: int | str = "auto", lam=None
+):
     """Half-grid synthesis (spin-0): returns ``(F_total, F_signed)`` of shape ``(M, T)``.
 
     ``F_total = sum_l alm pref lambda``  and  ``F_signed = sum_l (-1)^l alm pref lambda``
     over the (north-half) colatitudes ``x``.  The caller forms
-    ``F_north = F_total`` and ``F_south = (-1)^m F_signed``.
+    ``F_north = F_total`` and ``F_south = (-1)^m F_signed``.  ``lam``: optional stored
+    ``(nb, K, R, T)`` table from :func:`lambda_blocks_one`, read in place of the
+    recursion (its ``K`` overrides ``ell_block``).
     """
-    A, B, C, pref, seed_sign, seed_log, is_seed, is_active = _plan_arrays(plan)
+    fold = _fold_np(plan.lmax, abs(plan.spin))
+    A, B, C, pref, ss_a, ss_b, sl_a, sl_b = _fold_tables(plan, fold)
     x = jnp.asarray(x)
-    M, T = seed_log.shape
-    alm_T = jnp.asarray(alm_dense).T  # (L1, M)
-    par = jnp.asarray(np.where(np.arange(plan.lmax + 1) % 2 == 0, 1.0, -1.0))
+    R, T = fold.R, x.shape[0]
+    coef = _fold_coef(fold, alm_dense) * pref
+    par = _parity_cells(fold)
 
-    def body(carry, xs):
-        p, q, s, Ftot, Fsig = carry
-        A_c, B_c, C_c, pref_c, alm_c, seed_c, act_c, par_c = xs
-        new_p, new_q, new_s, lam = _rec_step(
-            p, q, s, A_c, B_c, C_c, seed_c, act_c, x, seed_sign, seed_log
-        )
-        c = (alm_c * pref_c)[:, None] * lam
-        return (new_p, new_q, new_s, Ftot + c, Fsig + par_c * c), None
+    if lam is not None:
+        K = _check_lam(lam, fold, T)
 
-    z = jnp.zeros((M, T), dtype=jnp.float64)
-    zc = jnp.zeros((M, T), dtype=jnp.complex128)
-    init = (z, z, z, zc, zc)
-    (_, _, _, Ftot, Fsig), _ = jax.lax.scan(
-        body, init, (A, B, C, pref, alm_T, is_seed, is_active, par)
-    )
-    return Ftot, Fsig
+        def block_t(F, xs):
+            c_k, pb_k, par_k, lam_k = xs
+            ca, cb = _ab(c_k, pb_k)
+            return F + _synth_gemm(jnp.stack([ca, par_k * ca, cb, par_k * cb]), lam_k), None
+
+        c_b, pb_b, par_b = _blocked((coef, fold.phase_b, par), K)
+        F, _ = jax.lax.scan(block_t, jnp.zeros((4, R, T), jnp.complex128), (c_b, pb_b, par_b, lam))
+        return _unfold_rows(fold, F[0], F[2]), _unfold_rows(fold, F[1], F[3])
+
+    K = resolve_ell_block(ell_block, R, T, 1)
+    step = _one_state_step(x, ss_a, ss_b, sl_a, sl_b)
+
+    def block(carry, xs):
+        rec, F = carry
+        A_k, B_k, C_k, c_k, sd_k, ac_k, pb_k, par_k = xs
+        rec, lam = jax.lax.scan(step, rec, (A_k, B_k, C_k, sd_k, ac_k, pb_k))
+        ca, cb = _ab(c_k, pb_k)
+        return (rec, F + _synth_gemm(jnp.stack([ca, par_k * ca, cb, par_k * cb]), lam)), None
+
+    z = jnp.zeros((R, T), dtype=jnp.float64)
+    init = ((z, z, z), jnp.zeros((4, R, T), dtype=jnp.complex128))
+    xs = _blocked((A, B, C, coef, fold.seed, fold.active, fold.phase_b, par), K)
+    (_, F), _ = jax.lax.scan(block, init, xs)
+    return _unfold_rows(fold, F[0], F[2]), _unfold_rows(fold, F[1], F[3])
 
 
-def adjoint_contract_eo(plan: RecursionPlan, x, Vn, Vs):
+def adjoint_contract_eo(
+    plan: RecursionPlan, x, Vn, Vs, ell_block: int | str = "auto", lam=None
+):
     """Half-grid adjoint (spin-0): ``b_{l,m} = sum_theta lambda (Vn + (-1)^l Vs)``.
 
     ``Vn`` is the north-half per-m data, ``Vs = (-1)^m V_south`` (the reflected
     south data with the m-parity folded in; equator column zero).  Returns the
-    dense ``(M, lmax+1)`` coefficients.
+    dense ``(M, lmax+1)`` coefficients.  ``lam``: as in :func:`synth_contract_eo`.
     """
-    A, B, C, pref, seed_sign, seed_log, is_seed, is_active = _plan_arrays(plan)
+    fold = _fold_np(plan.lmax, abs(plan.spin))
+    A, B, C, pref, ss_a, ss_b, sl_a, sl_b = _fold_tables(plan, fold)
     x = jnp.asarray(x)
-    Vn = jnp.asarray(Vn)
-    Vs = jnp.asarray(Vs)
-    M, T = seed_log.shape
-    par = jnp.asarray(np.where(np.arange(plan.lmax + 1) % 2 == 0, 1.0, -1.0))
+    Vn, Vs = jnp.asarray(Vn), jnp.asarray(Vs)
+    R, T = fold.R, x.shape[0]
+    V = jnp.stack([Vn[fold.m_a], Vs[fold.m_a], Vn[fold.m_b], Vs[fold.m_b]])  # (4, R, T)
+    par = _parity_cells(fold)
 
-    def body(carry, xs):
-        p, q, s = carry
-        A_c, B_c, C_c, pref_c, seed_c, act_c, par_c = xs
-        new_p, new_q, new_s, lam = _rec_step(
-            p, q, s, A_c, B_c, C_c, seed_c, act_c, x, seed_sign, seed_log
-        )
-        b_col = pref_c * (jnp.sum(lam * Vn, axis=1) + par_c * jnp.sum(lam * Vs, axis=1))
-        return (new_p, new_q, new_s), b_col
+    def contract(lam_k, pref_k, pb_k, par_k):
+        g = _adj_gemm(lam_k, V)  # (4, K, R)
+        return pref_k * _sel(pb_k, g[2] + par_k * g[3], g[0] + par_k * g[1])
 
-    z = jnp.zeros((M, T), dtype=jnp.float64)
-    _, b = jax.lax.scan(body, (z, z, z), (A, B, C, pref, is_seed, is_active, par))
-    return b.T
+    if lam is not None:
+        K = _check_lam(lam, fold, T)
+        xs = (*_blocked((pref, fold.phase_b, par), K), lam)
+        _, b = jax.lax.scan(lambda c, xs: (c, contract(xs[3], xs[0], xs[1], xs[2])), 0, xs)
+        return _unfold_cells(fold, b.reshape(-1, R), plan.lmax)
+
+    K = resolve_ell_block(ell_block, R, T, 1)
+    step = _one_state_step(x, ss_a, ss_b, sl_a, sl_b)
+
+    def block(rec, xs):
+        A_k, B_k, C_k, pref_k, sd_k, ac_k, pb_k, par_k = xs
+        rec, lam = jax.lax.scan(step, rec, (A_k, B_k, C_k, sd_k, ac_k, pb_k))
+        return rec, contract(lam, pref_k, pb_k, par_k)
+
+    z = jnp.zeros((R, T), dtype=jnp.float64)
+    xs = _blocked((A, B, C, pref, fold.seed, fold.active, fold.phase_b, par), K)
+    _, b = jax.lax.scan(block, (z, z, z), xs)
+    return _unfold_cells(fold, b.reshape(-1, R), plan.lmax)
 
 
-def _two_state_arrays(plan_p: RecursionPlan, plan_m: RecursionPlan, x):
-    """jnp arrays to drive the d^{+2} and d^{-2} recursions together over the half grid.
+def _two_state_arrays(plan_p: RecursionPlan, plan_m: RecursionPlan, fold: _Fold):
+    """Folded tables to drive the d^{+2} and d^{-2} recursions together over the half grid.
 
-    ``plan_p`` / ``plan_m`` share ``pref / is_seed / is_active`` (same |spin|) and
-    differ only in the recurrence coeffs and the seed.
+    ``plan_p`` / ``plan_m`` share ``pref`` and the active / seed masks (same |spin|) and
+    differ only in the recurrence coeffs and the seeds.
     """
-    Ap, Bp, Cp, pref, ssp, slp, is_seed, is_active = _plan_arrays(plan_p)
-    Am, Bm, Cm, _pf, ssm, slm, _is, _ia = _plan_arrays(plan_m)
-    par = jnp.asarray(np.where(np.arange(plan_p.lmax + 1) % 2 == 0, 1.0, -1.0))
-    return Ap, Bp, Cp, Am, Bm, Cm, pref, ssp, slp, ssm, slm, is_seed, is_active, par, jnp.asarray(x)
+    Ap, Bp, Cp, pref, *seeds_p = _fold_tables(plan_p, fold)
+    Am, Bm, Cm, _pf, *seeds_m = _fold_tables(plan_m, fold)
+    return Ap, Bp, Cp, Am, Bm, Cm, pref, tuple(seeds_p), tuple(seeds_m)
 
 
-def synth_contract_spin2_ns(plan_p, plan_m, x, bp_dense, bm_dense):
+def synth_contract_spin2_ns(
+    plan_p, plan_m, x, bp_dense, bm_dense, ell_block: int | str = "auto", lam=None
+):
     """Half-grid spin-2 synthesis.  Returns ``(Fp_north, Fp_south, Fm_north, Fm_south)``.
 
     ``bp = -(aE + i aB)``, ``bm = -(aE - i aB)`` (dense ``(M, lmax+1)``).  The
-    south halves still carry the ``(-1)^m`` factor for the caller to apply.
+    south halves still carry the ``(-1)^m`` factor for the caller to apply.  The
+    south of each channel uses the *other* spin's column.  ``lam``: optional stored
+    ``(lam_p, lam_m)`` pair of ``(nb, K, R, T)`` tables from :func:`lambda_blocks_two`,
+    read in place of the recursion (its ``K`` overrides ``ell_block``).
     """
-    Ap, Bp, Cp, Am, Bm, Cm, pref, ssp, slp, ssm, slm, is_seed, is_active, par, x = (
-        _two_state_arrays(plan_p, plan_m, x)
-    )
-    M, T = slp.shape
-    bpT = jnp.asarray(bp_dense).T
-    bmT = jnp.asarray(bm_dense).T
+    fold = _fold_np(plan_p.lmax, abs(plan_p.spin))
+    Ap, Bp, Cp, Am, Bm, Cm, pref, seeds_p, seeds_m = _two_state_arrays(plan_p, plan_m, fold)
+    x = jnp.asarray(x)
+    R, T = fold.R, x.shape[0]
+    cp = _fold_coef(fold, bp_dense) * pref
+    cm = _fold_coef(fold, bm_dense) * pref
+    par = _parity_cells(fold)
 
-    def body(carry, xs):
-        pp, qp, sp, pm, qm, sm, FpN, FpS, FmN, FmS = carry
-        Ap_c, Bp_c, Cp_c, Am_c, Bm_c, Cm_c, pref_c, bp_c, bm_c, sd_c, ac_c, par_c = xs
-        pp, qp, sp, lam_p = _rec_step(pp, qp, sp, Ap_c, Bp_c, Cp_c, sd_c, ac_c, x, ssp, slp)
-        pm, qm, sm, lam_m = _rec_step(pm, qm, sm, Am_c, Bm_c, Cm_c, sd_c, ac_c, x, ssm, slm)
-        cp = (bp_c * pref_c)[:, None]
-        cm = (bm_c * pref_c)[:, None]
-        FpN = FpN + cp * lam_p
-        FpS = FpS + par_c * cp * lam_m  # south of +channel uses the -2 column
-        FmN = FmN + cm * lam_m
-        FmS = FmS + par_c * cm * lam_p  # south of -channel uses the +2 column
-        return (pp, qp, sp, pm, qm, sm, FpN, FpS, FmN, FmS), None
+    def contract(Fp, Fm, cp_k, cm_k, pb_k, par_k, lam_p, lam_m):
+        # Fp: (FpN, FmS) A/B from lambda_+; Fm: (FmN, FpS) A/B from lambda_-
+        cpa, cpb = _ab(cp_k, pb_k)
+        cma, cmb = _ab(cm_k, pb_k)
+        Fp = Fp + _synth_gemm(jnp.stack([cpa, par_k * cma, cpb, par_k * cmb]), lam_p)
+        Fm = Fm + _synth_gemm(jnp.stack([cma, par_k * cpa, cmb, par_k * cpb]), lam_m)
+        return Fp, Fm
 
-    z = jnp.zeros((M, T), dtype=jnp.float64)
-    zc = jnp.zeros((M, T), dtype=jnp.complex128)
-    init = (z, z, z, z, z, z, zc, zc, zc, zc)
-    xs = (Ap, Bp, Cp, Am, Bm, Cm, pref, bpT, bmT, is_seed, is_active, par)
-    (_, _, _, _, _, _, FpN, FpS, FmN, FmS), _ = jax.lax.scan(body, init, xs)
+    zc = jnp.zeros((4, R, T), dtype=jnp.complex128)
+    if lam is not None:
+        lam_p_t, lam_m_t = lam
+        K = _check_lam(lam_p_t, fold, T)
+        _check_lam(lam_m_t, fold, T)
+
+        def block_t(carry, xs):
+            return contract(*carry, *xs), None
+
+        xs = (*_blocked((cp, cm, fold.phase_b, par), K), lam_p_t, lam_m_t)
+        (Fp, Fm), _ = jax.lax.scan(block_t, (zc, zc), xs)
+    else:
+        K = resolve_ell_block(ell_block, R, T, 2)
+        step = _two_state_step(x, seeds_p, seeds_m)
+
+        def block(carry, xs):
+            rec, Fp, Fm = carry
+            Ap_k, Bp_k, Cp_k, Am_k, Bm_k, Cm_k, cp_k, cm_k, sd_k, ac_k, pb_k, par_k = xs
+            rec, (lam_p, lam_m) = jax.lax.scan(
+                step, rec, (Ap_k, Bp_k, Cp_k, Am_k, Bm_k, Cm_k, sd_k, ac_k, pb_k)
+            )
+            Fp, Fm = contract(Fp, Fm, cp_k, cm_k, pb_k, par_k, lam_p, lam_m)
+            return (rec, Fp, Fm), None
+
+        z = jnp.zeros((R, T), dtype=jnp.float64)
+        init = ((z, z, z, z, z, z), zc, zc)
+        xs = _blocked(
+            (Ap, Bp, Cp, Am, Bm, Cm, cp, cm, fold.seed, fold.active, fold.phase_b, par), K
+        )
+        (_, Fp, Fm), _ = jax.lax.scan(block, init, xs)
+    FpN, FmS = _unfold_rows(fold, Fp[0], Fp[2]), _unfold_rows(fold, Fp[1], Fp[3])
+    FmN, FpS = _unfold_rows(fold, Fm[0], Fm[2]), _unfold_rows(fold, Fm[1], Fm[3])
     return FpN, FpS, FmN, FmS
 
 
-def adjoint_contract_spin2_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm):
+def adjoint_contract_spin2_ns(
+    plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block: int | str = "auto", lam=None
+):
     """Half-grid spin-2 adjoint.  Returns ``(p2, m2)`` dense ``(M, lmax+1)``.
 
     ``Vpn / Vmn`` are the north-half +/- channel data; ``Sp = (-1)^m Vp_south``,
     ``Sm = (-1)^m Vm_south`` (reflected south with the m-parity folded in).
     ``p2`` contracts the +2 column with the north + the -2 column with the south;
-    ``m2`` the mirror.
+    ``m2`` the mirror.  ``lam``: as in :func:`synth_contract_spin2_ns`.
     """
-    Ap, Bp, Cp, Am, Bm, Cm, pref, ssp, slp, ssm, slm, is_seed, is_active, par, x = (
-        _two_state_arrays(plan_p, plan_m, x)
-    )
-    M, T = slp.shape
+    fold = _fold_np(plan_p.lmax, abs(plan_p.spin))
+    Ap, Bp, Cp, Am, Bm, Cm, pref, seeds_p, seeds_m = _two_state_arrays(plan_p, plan_m, fold)
+    x = jnp.asarray(x)
+    R, T = fold.R, x.shape[0]
     Vpn, Sp, Vmn, Sm = (jnp.asarray(a) for a in (Vpn, Sp, Vmn, Sm))
+    ma, mb = fold.m_a, fold.m_b
+    Vp = jnp.stack([Vpn[ma], Sm[ma], Vpn[mb], Sm[mb]])  # contracted with lambda_+
+    Vm = jnp.stack([Vmn[ma], Sp[ma], Vmn[mb], Sp[mb]])  # contracted with lambda_-
+    par = _parity_cells(fold)
 
-    def body(carry, xs):
-        pp, qp, sp, pm, qm, sm = carry
-        Ap_c, Bp_c, Cp_c, Am_c, Bm_c, Cm_c, pref_c, sd_c, ac_c, par_c = xs
-        pp, qp, sp, lam_p = _rec_step(pp, qp, sp, Ap_c, Bp_c, Cp_c, sd_c, ac_c, x, ssp, slp)
-        pm, qm, sm, lam_m = _rec_step(pm, qm, sm, Am_c, Bm_c, Cm_c, sd_c, ac_c, x, ssm, slm)
-        p2 = pref_c * (jnp.sum(lam_p * Vpn, axis=1) + par_c * jnp.sum(lam_m * Sp, axis=1))
-        m2 = pref_c * (jnp.sum(lam_m * Vmn, axis=1) + par_c * jnp.sum(lam_p * Sm, axis=1))
-        return (pp, qp, sp, pm, qm, sm), (p2, m2)
+    def contract(lam_p, lam_m, pref_k, pb_k, par_k):
+        gp = _adj_gemm(lam_p, Vp)  # (4, K, R): lam_+ . [Vpn_A, Sm_A, Vpn_B, Sm_B]
+        gm = _adj_gemm(lam_m, Vm)  # (4, K, R): lam_- . [Vmn_A, Sp_A, Vmn_B, Sp_B]
+        p2 = _sel(pb_k, gp[2] + par_k * gm[3], gp[0] + par_k * gm[1])
+        m2 = _sel(pb_k, gm[2] + par_k * gp[3], gm[0] + par_k * gp[1])
+        return pref_k * p2, pref_k * m2
 
-    z = jnp.zeros((M, T), dtype=jnp.float64)
-    xs = (Ap, Bp, Cp, Am, Bm, Cm, pref, is_seed, is_active, par)
-    _, (p2, m2) = jax.lax.scan(body, (z, z, z, z, z, z), xs)
-    return p2.T, m2.T
+    if lam is not None:
+        lam_p_t, lam_m_t = lam
+        K = _check_lam(lam_p_t, fold, T)
+        _check_lam(lam_m_t, fold, T)
+
+        def block_t(c, xs):
+            pref_k, pb_k, par_k, lp, lm = xs
+            return c, contract(lp, lm, pref_k, pb_k, par_k)
+
+        xs = (*_blocked((pref, fold.phase_b, par), K), lam_p_t, lam_m_t)
+        _, (p2, m2) = jax.lax.scan(block_t, 0, xs)
+    else:
+        K = resolve_ell_block(ell_block, R, T, 2)
+        step = _two_state_step(x, seeds_p, seeds_m)
+
+        def block(rec, xs):
+            Ap_k, Bp_k, Cp_k, Am_k, Bm_k, Cm_k, pref_k, sd_k, ac_k, pb_k, par_k = xs
+            rec, (lam_p, lam_m) = jax.lax.scan(
+                step, rec, (Ap_k, Bp_k, Cp_k, Am_k, Bm_k, Cm_k, sd_k, ac_k, pb_k)
+            )
+            return rec, contract(lam_p, lam_m, pref_k, pb_k, par_k)
+
+        z = jnp.zeros((R, T), dtype=jnp.float64)
+        xs = _blocked(
+            (Ap, Bp, Cp, Am, Bm, Cm, pref, fold.seed, fold.active, fold.phase_b, par), K
+        )
+        _, (p2, m2) = jax.lax.scan(block, (z, z, z, z, z, z), xs)
+    lmax = plan_p.lmax
+    return (
+        _unfold_cells(fold, p2.reshape(-1, R), lmax),
+        _unfold_cells(fold, m2.reshape(-1, R), lmax),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Stored lambda tables.
+#
+# The half-grid contractions above can read lambda from a stored (nb, K, R, T) table
+# instead of running the recursion.  The builders below run the same folded sweep
+# (_fold_tables + _one_state_step / _two_state_step, same blocking) and keep every
+# block's lambda stack, so a stored table holds the values the recursion path computes
+# per call; the contraction then repeats the same GEMMs in the same order.  Size is
+# 8 * nb * K * R * T bytes per table (R = ceil((lmax+1)/2), T = 2*nside).
+# --------------------------------------------------------------------------- #
+def _check_lam(lam, fold: _Fold, T: int) -> int:
+    """Validate a stored ``(nb, K, R, T)`` table against the fold; return its ``K``."""
+    nb, K, R, T_l = lam.shape
+    if R != fold.R or T_l != T or nb * K < fold.S or (nb - 1) * K >= fold.S:
+        raise ValueError(
+            f"stored lambda table shape {lam.shape} does not match this transform "
+            f"(R={fold.R}, T={T}, {fold.S} steps)"
+        )
+    return int(K)
+
+
+def lambda_blocks_one(plan: RecursionPlan, x, K: int) -> jax.Array:
+    """Stored ``(nb, K, R, T)`` lambda table of the folded one-state sweep (spin 0)."""
+    fold = _fold_np(plan.lmax, abs(plan.spin))
+    A, B, C, _pref, ss_a, ss_b, sl_a, sl_b = _fold_tables(plan, fold)
+    x = jnp.asarray(x)
+    R, T = fold.R, x.shape[0]
+    step = _one_state_step(x, ss_a, ss_b, sl_a, sl_b)
+
+    def block(rec, xs):
+        return jax.lax.scan(step, rec, xs)
+
+    z = jnp.zeros((R, T), dtype=jnp.float64)
+    xs = _blocked((A, B, C, fold.seed, fold.active, fold.phase_b), K)
+    _, lam = jax.lax.scan(block, (z, z, z), xs)
+    return lam
+
+
+def lambda_blocks_two(plan_p: RecursionPlan, plan_m: RecursionPlan, x, K: int):
+    """Stored ``(lam_p, lam_m)`` tables, each ``(nb, K, R, T)``, of the two-state sweep (spin 2)."""
+    fold = _fold_np(plan_p.lmax, abs(plan_p.spin))
+    Ap, Bp, Cp, Am, Bm, Cm, _pref, seeds_p, seeds_m = _two_state_arrays(plan_p, plan_m, fold)
+    x = jnp.asarray(x)
+    R, T = fold.R, x.shape[0]
+    step = _two_state_step(x, seeds_p, seeds_m)
+
+    def block(rec, xs):
+        return jax.lax.scan(step, rec, xs)
+
+    z = jnp.zeros((R, T), dtype=jnp.float64)
+    xs = _blocked((Ap, Bp, Cp, Am, Bm, Cm, fold.seed, fold.active, fold.phase_b), K)
+    _, (lam_p, lam_m) = jax.lax.scan(block, (z, z, z, z, z, z), xs)
+    return lam_p, lam_m
