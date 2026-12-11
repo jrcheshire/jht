@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Native CPU kernels for the off-grid stencil** (`native/`, through the XLA FFI): the
+  per-point read and spread of `synthesis_general`, `adjoint_synthesis_general`,
+  `grid_to_points`, `points_to_grid` and their real-DOF wrappers. 8x (read) to 25x
+  (spread) the JAX implementation per point on CPU, on a par with ducc0; no
+  `(Npts, W, W)` intermediates. Differentiable (first order in the points), batched under
+  `vmap`, deterministic. Results agree with the JAX implementation to ~1e-14.
+- `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; native on CPU when
+  installed and applicable), `"jax"`, `"native"`. Off CPU the JAX implementation runs.
+
 ## [0.6.0] - 2026-12-10
 
 ### Changed

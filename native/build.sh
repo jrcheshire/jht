@@ -6,6 +6,6 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 inc="$(python -c 'import jax; print(jax.ffi.include_dir())')"
 mkdir -p "$here/build"
-"${CXX:-c++}" -std=c++17 -O3 -ffp-contract=fast -fPIC -shared \
+"${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -fPIC -shared \
   -I"$inc" "$here/src/offgrid.cc" -o "$here/build/libjht_native.so"
 echo "built $here/build/libjht_native.so"

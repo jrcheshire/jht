@@ -29,8 +29,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import _nufft
-from ._nufft import NufftPlan, PreparedPoints, _next_size, nufft2d1, nufft2d2, nufft_plan
+from . import _backend, _nufft
+from ._nufft import NufftPlan, PreparedPoints, _next_size, nufft2d1, nufft_plan
 from ._recursion import (
     RecursionPlan,
     adjoint_contract,
@@ -219,9 +219,10 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
         raise ValueError(f"loc must have shape (npts, 2) [theta, phi]; got {loc.shape}")
     alm = _check_alm(alm, lmax, spin)
     theta, phi = loc[:, 0], loc[:, 1]
-    field = nufft2d2(p.nplan, _alm_to_Fkm(p, alm), theta, phi)
+    g = _nufft._modes_to_grid(p.nplan, _alm_to_Fkm(p, alm))
     if p.spin == 0:
-        return jnp.real(field)
+        return _nufft._interp_points_real(p.nplan, g, theta, phi)
+    field = _nufft._interp_points(p.nplan, g, theta, phi)
     return jnp.stack([jnp.real(field), jnp.imag(field)])  # (Q, U)
 
 
@@ -311,18 +312,9 @@ def _check_points(points) -> NufftPlan:
     return points.plan
 
 
-def _point_weights(points: PreparedPoints, plan: NufftPlan, loc):
-    """Kernel weights ``(wk, wm)`` and a scalar ``ok`` (False if a point left its cell).
-
-    With ``loc`` the weights are recomputed at the prepared bases (differentiable in
-    ``loc``); without, the stored weights are used.  A concrete stale ``loc`` raises.
-    """
-    if loc is None:
-        if not points.stores_weights:
-            raise ValueError(
-                "loc is required: these points were prepared without store_weights=True"
-            )
-        return points.wk, points.wm, None
+def _point_loc(points: PreparedPoints, plan: NufftPlan, loc):
+    """``(x, y, ok)`` from ``loc``, ``ok`` a scalar (False if a point left its prepared
+    cell) or None when known true.  A concrete stale ``loc`` raises."""
     loc = jnp.asarray(loc)
     if loc.shape != (points.npts, 2):
         raise ValueError(f"loc must have shape ({points.npts}, 2) [theta, phi]; got {loc.shape}")
@@ -340,9 +332,38 @@ def _point_weights(points: PreparedPoints, plan: NufftPlan, loc):
             f"{int(np.sum(~np.asarray(inside)))} of {points.npts} points are outside the "
             "grid cells they were prepared in: call prepare_points with the new loc"
         )
+    return x, y, (None if concrete else ok)
+
+
+def _point_weights(points: PreparedPoints, plan: NufftPlan, loc):
+    """Kernel weights ``(wk, wm)`` and ``ok`` (see :func:`_point_loc`).
+
+    With ``loc`` the weights are recomputed at the prepared bases (differentiable in
+    ``loc``); without, the stored weights are used.
+    """
+    if loc is None:
+        if not points.stores_weights:
+            raise ValueError(
+                "loc is required: these points were prepared without store_weights=True"
+            )
+        return points.wk, points.wm, None
+    x, y, ok = _point_loc(points, plan, loc)
+    return _prepared_weights(points, plan, x, y) + (ok,)
+
+
+def _prepared_weights(points: PreparedPoints, plan: NufftPlan, x, y):
+    bk, bm = points.base[:, 0], points.base[:, 1]
     wk = _nufft._weights_from_base(x, bk, plan.nk, plan.W, plan.beta_k)
     wm = _nufft._weights_from_base(y, bm, plan.nm, plan.W, plan.beta_m)
-    return wk, wm, (None if concrete else ok)
+    return wk, wm
+
+
+def _native_prepared(what: str, plan: NufftPlan, data, loc) -> bool:
+    """Whether a prepared-point call takes the native branch: it needs ``loc``."""
+    if loc is None:
+        _backend.refuse(f"{what} without loc (stored weights)")
+        return False
+    return _backend.use_native(what, plan, data, jnp.asarray(loc))
 
 
 def _poison(out, ok):
@@ -400,8 +421,20 @@ def grid_to_points(grid, points: PreparedPoints, loc=None, *, spin: int = 0):
     """
     plan = _check_points(points)
     grid = _check_grid(grid, plan, spin)
-    wk, wm, ok = _point_weights(points, plan, loc)
-    f = _nufft._interp_prepared(plan, grid, wk, wm, points.base)
+    if _native_prepared("grid_to_points", plan, grid, loc):
+        from . import _native
+
+        x, y, ok = _point_loc(points, plan, loc)
+
+        def read_jax(g, x, y):
+            wk, wm = _prepared_weights(points, plan, x, y)
+            return _nufft._interp_prepared(plan, g, wk, wm, points.base)
+
+        f = jax.lax.platform_dependent(
+            grid, x, y, cpu=lambda g, x, y: _native.read(plan, g, x, y), default=read_jax)
+    else:
+        wk, wm, ok = _point_weights(points, plan, loc)
+        f = _nufft._interp_prepared(plan, grid, wk, wm, points.base)
     out = f if spin == 0 else jnp.stack([jnp.real(f), jnp.imag(f)])
     return _poison(out, ok)
 
@@ -420,6 +453,18 @@ def points_to_grid(field, points: PreparedPoints, loc=None, *, spin: int = 0):
     expect = (points.npts,) if spin == 0 else (2, points.npts)
     if field.shape != expect:
         raise ValueError(f"field shape {field.shape} != expected {expect}")
-    wk, wm, ok = _point_weights(points, plan, loc)
     v = field if spin == 0 else field[0] + 1j * field[1]
+    if _native_prepared("points_to_grid", plan, v, loc):
+        from . import _native
+
+        x, y, ok = _point_loc(points, plan, loc)
+
+        def spread_jax(v, x, y):
+            wk, wm = _prepared_weights(points, plan, x, y)
+            return _nufft._spread_prepared(plan, v, wk, wm, points.base, points.buckets)
+
+        g = jax.lax.platform_dependent(
+            v, x, y, cpu=lambda v, x, y: _native.spread(plan, v, x, y), default=spread_jax)
+        return _poison(g, ok)
+    wk, wm, ok = _point_weights(points, plan, loc)
     return _poison(_nufft._spread_prepared(plan, v, wk, wm, points.base, points.buckets), ok)

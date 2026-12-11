@@ -65,8 +65,8 @@ def main():
     g_r = jnp.asarray(rng.standard_normal((plan.nk, plan.nm)))
     g_c = g_r + 1j * jnp.asarray(rng.standard_normal((plan.nk, plan.nm)))
 
-    j_read = jax.jit(lambda g, x, y: _nufft._interp_points(plan, g, x, y))
-    j_spread = jax.jit(lambda v, x, y: _nufft._spread_points(plan, v, x, y))
+    j_read = jax.jit(lambda g, x, y: _nufft._interp_points_jax(plan, g, x, y))
+    j_spread = jax.jit(lambda v, x, y: _nufft._spread_points_jax(plan, v, x, y))
     n_read = jax.jit(lambda g, x, y: _native.read(plan, g, x, y))
     n_spread = jax.jit(lambda v, x, y: _native.spread(plan, v, x, y))
 

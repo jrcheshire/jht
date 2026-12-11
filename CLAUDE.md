@@ -5,8 +5,9 @@ Guidance for Claude Code when working in this repository.
 ## What jht is
 
 JAX-native spherical harmonic transforms for **spin-0 and spin-2** fields on the
-**HEALPix RING** grid: GPU-capable, fully differentiable, pure JAX + NumPy at runtime
-(no compiled extension, no third-party SHT library). Validated to nside ≤ 4096 /
+**HEALPix RING** grid: GPU-capable, fully differentiable, JAX + NumPy at runtime (no
+third-party SHT library). Optional native CPU kernels (`native/`, XLA FFI) replace the
+off-grid stencil step on CPU; everything works without them. Validated to nside ≤ 4096 /
 ℓ_max ≲ 6000. Published on PyPI as `jaxht`; the import name is `jht`.
 
 Out of scope: arbitrary spin, non-HEALPix samplings, and drop-in replacement of a
@@ -25,6 +26,8 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `offgrid.py`, `_nufft.py` | `synthesis_general` / `adjoint_synthesis_general` at arbitrary pointings (spin 0–3); the two-stage form on prepared point sets (`prepare_points`, `sky_to_grid` / `grid_to_sky`, `grid_to_points` / `points_to_grid`) |
 | `masked.py` | `pseudo_alm`, `deconvolve`, `wiener`, `constrained_realization`, `wiener_preconditioner`, `SolveInfo` |
 | `_cache.py` | opt-in persistent compilation cache |
+| `_backend.py` | `set_backend` / `get_backend`: JAX or native CPU kernels, decided at trace time |
+| `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread: FFI primitives with derivative, transpose and batching rules; kernel polynomial fits |
 
 Docs: `docs/design.md` (design, conventions, differentiability), `docs/accuracy.md`
 (the accuracy contract and the measured HEALPix floor), `docs/masked.md`,
@@ -60,6 +63,11 @@ operator seam a downstream depends on).
 - Pixi: `pixi run test` (full suite), `pixi run test-fast` (excludes `slow`),
   `pixi run lint`, `pixi run typecheck`. Tests marked `heavy` exceed a hosted CI
   runner's memory and run locally only.
+- Native kernels: `pixi run build-native` (development build into `native/build/`, or
+  `JHT_NATIVE_LIB`). With them built, the test tasks run the native path under `"auto"`;
+  `pixi run test-fast-jax` runs the fast subset on the JAX implementation
+  (`JHT_TEST_BACKEND`, `tests/conftest.py`). Build with `-ffp-contract=off`: the stencil
+  base must round as in jht.
 - Runtime dependencies are `jax` + `numpy` only; healpy / ducc0 are test oracles in
   the pixi env, never `[project.dependencies]`.
 - GPU env: `pixi run -e gpu ...` on an NVIDIA machine (see `docs/gpu.md`).

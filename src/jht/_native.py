@@ -2,21 +2,36 @@
 
 ``read(plan, g, x, y)`` and ``spread(plan, vals, x, y)`` compute what
 ``_nufft._interp_points`` and ``_nufft._spread_points`` compute, on CPU, from a shared
-library built by ``native/build.sh``. ``available()`` says whether it loaded; the
-library is found at ``$JHT_NATIVE_LIB`` or ``native/build/libjht_native.so`` in a source
-checkout. Neither function carries derivative rules yet.
+library built by ``native/build.sh``; ``available()`` says whether it loaded (from
+``$JHT_NATIVE_LIB``, or ``native/build/libjht_native.so`` in a source checkout).
+
+Both are JAX primitives, linear in the grid / the point values, with rules for
+forward and reverse differentiation and for ``vmap``. Derivatives with respect to the
+points are first order: the derivative rule uses the kernel's derivative weights
+(``order`` 1 and 2, d/dx and d/dy), whose own point derivatives are not implemented.
+The derivative weights are accurate to rounding up to the support edge, where the
+kernel's derivative is singular; the JAX implementation's lose accuracy within ~1e-8
+grid cells of the edge (``DISCREPANCIES.md``).
+Under ``vmap`` over grids or values at fixed points, one kernel call handles the
+batch and computes the weights once per point; batched points loop. The primitives
+lower on CPU only; callers choose them through :mod:`jht._backend`.
 """
 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import ShapedArray
+from jax.extend.core import Primitive
+from jax.interpreters import ad, batching, mlir
 
 from ._nufft import TWO_PI, NufftPlan
 
@@ -129,20 +144,14 @@ def _edge_poly(W: int, beta: float, De: int) -> np.ndarray:
     return coef
 
 
-def _coefs(plan: NufftPlan):
-    if plan.beta_k != plan.beta_m:
-        raise ValueError("native kernels assume one kernel shape on both axes")
-    D, De = _degrees(plan.W)
-    return (jnp.asarray(_kernel_poly(plan.W, plan.beta_k, D)),
-            jnp.asarray(_edge_poly(plan.W, plan.beta_k, De)))
-
-
-def _attrs(plan: NufftPlan) -> dict:
-    return dict(
-        W=np.int64(plan.W),
-        scale_k=np.float64(plan.nk / TWO_PI),
-        scale_m=np.float64(plan.nm / TWO_PI),
-    )
+def supports(plan: NufftPlan) -> bool:
+    """Whether the kernels cover ``plan``: a supported stencil width no wider than the
+    grid, one kernel shape on both axes."""
+    if not available() or plan.beta_k != plan.beta_m or plan.W > min(plan.nk, plan.nm):
+        return False
+    D, De = ctypes.c_int64(), ctypes.c_int64()
+    assert _lib is not None
+    return _lib.jht_kernel_degrees(ctypes.c_int64(plan.W), ctypes.byref(D), ctypes.byref(De)) == 0
 
 
 def _require():
@@ -150,25 +159,226 @@ def _require():
         raise RuntimeError("jht native kernels are not built (run native/build.sh)")
 
 
-def read(plan: NufftPlan, g, x, y):
-    """Stencil read of the grid ``g`` ``(nk, nm)`` (float64 or complex128) at ``x, y``."""
+def _params(plan: NufftPlan) -> dict:
+    if plan.beta_k != plan.beta_m:
+        raise ValueError("native kernels assume one kernel shape on both axes")
+    return dict(nk=plan.nk, nm=plan.nm, W=plan.W, beta=float(plan.beta_k))
+
+
+def _ffi(kind: str, data, x, y, out_shape, *, nk, nm, W, beta, order):
+    """The FFI call on a batch-major ``data`` (``(B, nk, nm)`` grids or ``(B, N)`` values)."""
+    _require()
+    D, De = _degrees(W)
+    name = f"jht_{kind}_{'c128' if jnp.iscomplexobj(data) else 'f64'}"
+    return jax.ffi.ffi_call(name, jax.ShapeDtypeStruct(out_shape, data.dtype))(
+        data, x, y,
+        jnp.asarray(_kernel_poly(W, beta, D)), jnp.asarray(_edge_poly(W, beta, De)),
+        W=np.int64(W), scale_k=np.float64(nk / TWO_PI), scale_m=np.float64(nm / TWO_PI),
+        beta=np.float64(beta), order=np.int64(order),
+    )
+
+
+def _read_impl(g, x, y, *, nk, nm, W, beta, order):
+    batch = g.shape[:-2]
+    B = math.prod(batch)
+    out = _ffi("read", g.reshape((B, nk, nm)), x, y, (B, x.shape[0]),
+               nk=nk, nm=nm, W=W, beta=beta, order=order)
+    return out.reshape(batch + x.shape)
+
+
+def _spread_impl(v, x, y, *, nk, nm, W, beta, order):
+    batch = v.shape[:-1]
+    B = math.prod(batch)
+    out = _ffi("spread", v.reshape((B, x.shape[0])), x, y, (B, nk, nm),
+               nk=nk, nm=nm, W=W, beta=beta, order=order)
+    return out.reshape(batch + (nk, nm))
+
+
+read_p = Primitive("jht_native_read")  # (*batch, nk, nm) grids, (N,) points -> (*batch, N)
+spread_p = Primitive("jht_native_spread")  # (*batch, N) values, (N,) points -> (*batch, nk, nm)
+read_p.def_impl(_read_impl)
+spread_p.def_impl(_spread_impl)
+read_p.def_abstract_eval(lambda g, x, y, **p: ShapedArray(g.shape[:-2] + x.shape, g.dtype))
+spread_p.def_abstract_eval(
+    lambda v, x, y, *, nk, nm, **p: ShapedArray(v.shape[:-1] + (nk, nm), v.dtype))
+class _Shape(NamedTuple):
+    """The fields of a NUFFT plan the JAX stencil functions use."""
+
+    nk: int
+    nm: int
+    W: int
+    beta_k: float
+    beta_m: float
+
+
+def _read_jax(g, x, y, *, nk, nm, W, beta, order):
+    """:func:`_read_impl` in JAX (``_nufft._interp_points_jax``; derivative orders by
+    ``jvp`` in the points: each output depends on its own point only)."""
+    from ._nufft import _interp_points_jax
+
+    shape = _Shape(nk, nm, W, beta, beta)
+    batch = g.shape[:-2]
+
+    def one(g2):
+        if order == 0:
+            return _interp_points_jax(shape, g2, x, y)
+        if order == 1:
+            return jax.jvp(lambda x: _interp_points_jax(shape, g2, x, y), (x,), (jnp.ones_like(x),))[1]
+        return jax.jvp(lambda y: _interp_points_jax(shape, g2, x, y), (y,), (jnp.ones_like(y),))[1]
+
+    out = jax.vmap(one)(g.reshape((-1, nk, nm)))
+    return out.reshape(batch + x.shape)
+
+
+def _spread_jax(v, x, y, *, nk, nm, W, beta, order):
+    """:func:`_spread_impl` in JAX: the exact transpose of :func:`_read_jax`."""
+    batch = v.shape[:-1]
+    zero = jnp.zeros((nk, nm), v.dtype)
+
+    def one(v1):
+        read = lambda g: _read_jax(g, x, y, nk=nk, nm=nm, W=W, beta=beta, order=order)  # noqa: E731
+        return jax.linear_transpose(read, zero)(v1)[0]
+
+    out = jax.vmap(one)(v.reshape((-1, x.shape[0])))
+    return out.reshape(batch + (nk, nm))
+
+
+# CPU: the native kernels. Elsewhere the JAX implementation, so that a program holding
+# these primitives (a platform_dependent branch never taken there) lowers on every
+# platform, e.g. for multi-platform export.
+mlir.register_lowering(read_p, mlir.lower_fun(_read_impl, multiple_results=False),
+                       platform="cpu")
+mlir.register_lowering(spread_p, mlir.lower_fun(_spread_impl, multiple_results=False),
+                       platform="cpu")
+for _platform in ("cuda", "rocm", "tpu"):
+    mlir.register_lowering(read_p, mlir.lower_fun(_read_jax, multiple_results=False),
+                           platform=_platform)
+    mlir.register_lowering(spread_p, mlir.lower_fun(_spread_jax, multiple_results=False),
+                           platform=_platform)
+
+
+def _zero(t) -> bool:
+    return type(t) is ad.Zero
+
+
+def _second_order(order: int, dx, dy) -> None:
+    if order != 0 and not (_zero(dx) and _zero(dy)):
+        raise NotImplementedError(
+            "native backend: second derivatives with respect to the points are not "
+            'implemented; use jht.set_backend("jax")')
+
+
+def _read_jvp(primals, tangents, **p):
+    g, x, y = primals
+    dg, dx, dy = tangents
+    _second_order(p["order"], dx, dy)
+    out = read_p.bind(g, x, y, **p)
+    terms = []
+    if not _zero(dg):
+        terms.append(read_p.bind(dg, x, y, **p))
+    if not _zero(dx):
+        terms.append(read_p.bind(g, x, y, **{**p, "order": 1}) * dx)
+    if not _zero(dy):
+        terms.append(read_p.bind(g, x, y, **{**p, "order": 2}) * dy)
+    return out, (sum(terms[1:], terms[0]) if terms else jnp.zeros_like(out))
+
+
+def _spread_jvp(primals, tangents, **p):
+    v, x, y = primals
+    dv, dx, dy = tangents
+    _second_order(p["order"], dx, dy)
+    out = spread_p.bind(v, x, y, **p)
+    terms = []
+    if not _zero(dv):
+        terms.append(spread_p.bind(dv, x, y, **p))
+    if not _zero(dx):
+        terms.append(spread_p.bind(v * dx, x, y, **{**p, "order": 1}))
+    if not _zero(dy):
+        terms.append(spread_p.bind(v * dy, x, y, **{**p, "order": 2}))
+    return out, (sum(terms[1:], terms[0]) if terms else jnp.zeros_like(out))
+
+
+def _linear_in_data(x, y) -> None:
+    if ad.is_undefined_primal(x) or ad.is_undefined_primal(y):
+        raise NotImplementedError("the native read and spread are linear in the data only")
+
+
+def _read_transpose(ct, g, x, y, **p):
+    _linear_in_data(x, y)
+    if _zero(ct):
+        return ad.Zero(g.aval), None, None
+    return spread_p.bind(ct, x, y, **p), None, None
+
+
+def _spread_transpose(ct, v, x, y, **p):
+    _linear_in_data(x, y)
+    if _zero(ct):
+        return ad.Zero(v.aval), None, None
+    return read_p.bind(ct, x, y, **p), None, None
+
+
+def _batched_points(x, y, dx, dy):
+    """``x``, ``y`` with their batch axis first and a common batch size."""
+    size = (x.shape[dx] if dx is not None else y.shape[dy])
+    x = jnp.moveaxis(x, dx, 0) if dx is not None else jnp.broadcast_to(x, (size,) + x.shape)
+    y = jnp.moveaxis(y, dy, 0) if dy is not None else jnp.broadcast_to(y, (size,) + y.shape)
+    return size, x, y
+
+
+def _read_batch(args, dims, **p):
+    g, x, y = args
+    dg, dx, dy = dims
+    if dx is None and dy is None:  # grids batched at fixed points: one kernel call
+        return read_p.bind(jnp.moveaxis(g, dg, 0), x, y, **p), 0
+    size, x, y = _batched_points(x, y, dx, dy)
+    if dg is None:  # one grid at several point sets: the sets concatenated
+        out = read_p.bind(g, x.reshape(-1), y.reshape(-1), **p)
+        return out.reshape(g.shape[:-2] + x.shape), g.ndim - 2
+    g = jnp.moveaxis(g, dg, 0)
+    return jax.lax.map(lambda a: read_p.bind(*a, **p), (g, x, y)), 0
+
+
+def _spread_batch(args, dims, **p):
+    v, x, y = args
+    dv, dx, dy = dims
+    if dx is None and dy is None:  # values batched at fixed points: one kernel call
+        return spread_p.bind(jnp.moveaxis(v, dv, 0), x, y, **p), 0
+    size, x, y = _batched_points(x, y, dx, dy)
+    v = jnp.moveaxis(v, dv, 0) if dv is not None else jnp.broadcast_to(v, (size,) + v.shape)
+    return jax.lax.map(lambda a: spread_p.bind(*a, **p), (v, x, y)), 0
+
+
+ad.primitive_jvps[read_p] = _read_jvp
+ad.primitive_jvps[spread_p] = _spread_jvp
+ad.primitive_transposes[read_p] = _read_transpose
+ad.primitive_transposes[spread_p] = _spread_transpose
+batching.primitive_batchers[read_p] = _read_batch
+batching.primitive_batchers[spread_p] = _spread_batch
+
+
+def _points(x, y):
+    x, y = jnp.asarray(x, jnp.float64), jnp.asarray(y, jnp.float64)
+    if x.ndim != 1 or x.shape != y.shape:
+        raise ValueError(f"points must be two (N,) arrays; got {x.shape} and {y.shape}")
+    return x, y
+
+
+def read(plan: NufftPlan, g, x, y, order: int = 0):
+    """Stencil read of the grid ``g`` ``(*batch, nk, nm)`` (float64 or complex128) at the
+    points ``x, y`` ``(N,)``: ``(*batch, N)``. ``order`` 1 / 2: with the kernel's d/dx /
+    d/dy weights."""
     _require()
     g = jnp.asarray(g)
-    name = "jht_read_c128" if jnp.iscomplexobj(g) else "jht_read_f64"
-    out = jax.ShapeDtypeStruct(jnp.shape(x), g.dtype)
-    return jax.ffi.ffi_call(name, out, vmap_method="sequential")(
-        g, jnp.asarray(x, jnp.float64), jnp.asarray(y, jnp.float64), *_coefs(plan),
-        **_attrs(plan)
-    )
+    if g.shape[-2:] != (plan.nk, plan.nm):
+        raise ValueError(f"grid must end in ({plan.nk}, {plan.nm}); got {g.shape}")
+    return read_p.bind(g, *_points(x, y), **_params(plan), order=order)
 
 
-def spread(plan: NufftPlan, vals, x, y):
-    """Transpose of :func:`read`: point values onto the ``(nk, nm)`` grid."""
+def spread(plan: NufftPlan, vals, x, y, order: int = 0):
+    """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nk, nm)`` grids."""
     _require()
     vals = jnp.asarray(vals)
-    name = "jht_spread_c128" if jnp.iscomplexobj(vals) else "jht_spread_f64"
-    out = jax.ShapeDtypeStruct((plan.nk, plan.nm), vals.dtype)
-    return jax.ffi.ffi_call(name, out, vmap_method="sequential")(
-        vals, jnp.asarray(x, jnp.float64), jnp.asarray(y, jnp.float64), *_coefs(plan),
-        **_attrs(plan)
-    )
+    x, y = _points(x, y)
+    if vals.shape[-1:] != x.shape:
+        raise ValueError(f"values must end in ({x.shape[0]},); got {vals.shape}")
+    return spread_p.bind(vals, x, y, **_params(plan), order=order)

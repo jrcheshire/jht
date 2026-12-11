@@ -16,7 +16,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
 import jht  # noqa: E402
-from jht import _analysis, _azimuth, _cache, _recursion, diff, healpix, masked, offgrid, weights  # noqa: E402
+from jht import _analysis, _azimuth, _backend, _cache, _recursion, diff, healpix, masked, offgrid, weights  # noqa: E402
 
 EXPECTED = {
     "synthesis", "adjoint_synthesis", "analysis", "map2alm", "bare_analysis",
@@ -36,6 +36,7 @@ EXPECTED = {
     "set_ell_block", "get_ell_block",
     "legendre_tables", "legendre_tables_nbytes", "LegendreTables",
     "set_cap_chunk", "get_cap_chunk",
+    "set_backend", "get_backend",
 }
 
 
@@ -92,6 +93,8 @@ def test_reexports_are_the_real_objects():
     assert jht.enable_looped_fft is _azimuth.enable_looped_fft
     assert jht.set_ell_block is _recursion.set_ell_block
     assert jht.get_ell_block is _recursion.get_ell_block
+    assert jht.set_backend is _backend.set_backend
+    assert jht.get_backend is _backend.get_backend
 
 
 def test_enable_compilation_cache_sets_config(tmp_path):
