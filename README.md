@@ -43,7 +43,16 @@ Released on PyPI as **`jaxht`** (the import name stays `jht`):
 pip install jaxht        # then:  import jht
 ```
 
-Runtime dependencies are just `jax` + `numpy`. To track the repo directly:
+Runtime dependencies are just `jax` + `numpy`. Optional native CPU kernels make the
+off-grid transforms several times faster on CPU (Linux x86-64 with AVX2 + FMA, Linux
+aarch64, macOS arm64); jht uses them when installed and its JAX implementation otherwise
+(`jht.set_backend`):
+
+```bash
+pip install "jaxht[native]"
+```
+
+To track the repo directly:
 
 ```bash
 pip install "jaxht @ git+https://github.com/jrcheshire/jht.git"
@@ -54,6 +63,7 @@ Development uses [pixi](https://pixi.sh):
 ```bash
 pixi install          # CPU env (osx-arm64 / linux-64)
 pixi run test         # the gated suite (parity vs healpy + ducc0)
+pixi run build-native # native CPU kernels, development build (then used under "auto")
 pixi run -e gpu python scripts/gpu_check.py   # GPU parity check on an NVIDIA box
 ```
 

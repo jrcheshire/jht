@@ -2,8 +2,9 @@
 
 ``read(plan, g, x, y)`` and ``spread(plan, vals, x, y)`` compute what
 ``_nufft._interp_points`` and ``_nufft._spread_points`` compute, on CPU, from a shared
-library built by ``native/build.sh``; ``available()`` says whether it loaded (from
-``$JHT_NATIVE_LIB``, or ``native/build/libjht_native.so`` in a source checkout).
+library: the ``jaxht-native`` package, ``$JHT_NATIVE_LIB``, or ``native/build/`` of a
+source checkout (``native/build.sh``). ``available()`` says whether it loaded; not on a
+CPU the build does not support, or with a ``jaxht-native`` of another version.
 
 Both are JAX primitives, linear in the grid / the point values, with rules for
 forward and reverse differentiation and for ``vmap``. Derivatives with respect to the
@@ -21,6 +22,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import warnings
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -37,26 +39,62 @@ from ._nufft import TWO_PI, NufftPlan
 _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128")
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
+why_unavailable = "not loaded yet"  # the reason available() is False, for messages
 
 
 def _library_path() -> Path | None:
+    """``$JHT_NATIVE_LIB``, else the installed ``jaxht-native`` package (``jht_native``),
+    else ``native/build/`` of a source checkout. Raises if the installed package's version
+    is not jht's."""
     env = os.environ.get("JHT_NATIVE_LIB")
     if env:
         return Path(env)
+    try:
+        import jht_native  # type: ignore[import-not-found]
+    except ImportError:
+        pass
+    else:
+        from . import __version__
+
+        if jht_native.__version__ != __version__:
+            raise RuntimeError(f"jaxht-native {jht_native.__version__} does not match jaxht "
+                               f"{__version__}: install jaxht[native]")
+        return Path(jht_native.library_path())
     path = Path(__file__).resolve().parents[2] / "native" / "build" / "libjht_native.so"
     return path if path.exists() else None
 
 
+def _load() -> ctypes.CDLL | None:
+    """The library, its FFI targets registered; None (with a warning when something is
+    installed but unusable) otherwise."""
+    global why_unavailable
+    try:
+        path = _library_path()
+    except RuntimeError as e:
+        why_unavailable = str(e)
+        warnings.warn(f"jht: native kernels not used: {e}", stacklevel=3)
+        return None
+    if path is None:
+        why_unavailable = "not installed (pip install jaxht[native], or native/build.sh)"
+        return None
+    lib = ctypes.cdll.LoadLibrary(str(path))
+    check = getattr(lib, "jht_native_cpu_supported", None)
+    if check is not None and not check():
+        why_unavailable = "built for x86-64-v3 (AVX2, FMA), which this CPU lacks"
+        warnings.warn(f"jht: native kernels not used: {why_unavailable}", stacklevel=3)
+        return None
+    for name in _TARGETS:
+        jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(getattr(lib, name)), platform="cpu")
+    why_unavailable = ""
+    return lib
+
+
 def available() -> bool:
-    """Load and register the kernels once; True if they are usable."""
+    """Load and register the kernels once; True if they are usable (else see
+    ``why_unavailable``)."""
     global _lib
     if "ok" not in _state:
-        path = _library_path()
-        if path is not None:
-            _lib = ctypes.cdll.LoadLibrary(str(path))
-            for name in _TARGETS:
-                jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(getattr(_lib, name)),
-                                            platform="cpu")
+        _lib = _load()
         _state["ok"] = _lib is not None
     return _state["ok"]
 
@@ -167,7 +205,7 @@ def supports(plan: NufftPlan) -> bool:
 
 def _require():
     if not available():
-        raise RuntimeError("jht native kernels are not built (run native/build.sh)")
+        raise RuntimeError(f"jht native kernels unavailable: {why_unavailable}")
 
 
 def _params(plan: NufftPlan) -> dict:

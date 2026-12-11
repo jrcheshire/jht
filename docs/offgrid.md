@@ -153,8 +153,12 @@ have a compiled CPU implementation (`native/src/offgrid.cc`, through the XLA FFI
 - Points are ordered by grid tile inside each call (a stable counting sort, ~24 B per
   point while the call runs); the spread is deterministic (bitwise repeatable). No
   `(Npts, W, W)` arrays are formed.
-- Build (development): `pixi run build-native`, or point `JHT_NATIVE_LIB` at a built
-  library. Threads: XLA's CPU pool, capped by `JHT_NATIVE_THREADS`.
+- Install: `pip install "jaxht[native]"` (the `jaxht-native` package, at jaxht's
+  version; wheels for Linux x86-64, Linux aarch64, macOS arm64). jht loads it unless
+  its version differs or, on x86-64, the CPU lacks AVX2 / FMA (the wheel's baseline);
+  then it warns and uses the JAX implementation. Development: `pixi run build-native`
+  (`native/build/`), or `JHT_NATIVE_LIB` pointing at a built library. Threads: XLA's
+  CPU pool, capped by `JHT_NATIVE_THREADS`.
 
 ## Differentiability — alm **and** pointing
 

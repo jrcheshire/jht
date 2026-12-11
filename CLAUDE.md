@@ -63,6 +63,10 @@ operator seam a downstream depends on).
 - Pixi: `pixi run test` (full suite), `pixi run test-fast` (excludes `slow`),
   `pixi run lint`, `pixi run typecheck`. Tests marked `heavy` exceed a hosted CI
   runner's memory and run locally only.
+- The suites run `-n auto` (one worker per core). Memory scales with the workers: the
+  fast subset peaks at ~51 GB total over 16 workers (largest worker 5.4 GB). On smaller
+  machines pass a count after the task, e.g. `pixi run test-fast -n 5` (it overrides
+  `-n auto`); budget ~5.5 GB per worker.
 - Native kernels: `pixi run build-native` (development build into `native/build/`, or
   `JHT_NATIVE_LIB`). With them built, the test tasks run the native path under `"auto"`;
   `pixi run test-fast-jax` runs the fast subset on the JAX implementation
@@ -74,9 +78,12 @@ operator seam a downstream depends on).
 - Scripts + `ipython %run` for exploration; no notebooks.
 - Before committing: `lint` + `typecheck` + `test-fast`. Commit messages: one terse line.
 - Releases: bump `__version__` in `src/jht/__init__.py` (the single source; hatch reads
-  it) and `tests/test_api.py::test_version`, date the CHANGELOG section, tag `vX.Y.Z`;
-  `.github/workflows/release.yml` builds and publishes on the tag. Author metadata lives
-  in `pyproject.toml` and `CITATION.cff`; keep them consistent.
+  it), `tests/test_api.py::test_version`, `native/jht_native/__init__.py` and the
+  `native` extra's pin in `pyproject.toml` (`test_native_package_version_matches` checks
+  them), date the CHANGELOG section, tag `vX.Y.Z`; `.github/workflows/release.yml`
+  (jaxht) and `native-wheels.yml` (jaxht-native wheels + sdist) build and publish on the
+  tag. Author metadata lives in `pyproject.toml`, `native/pyproject.toml` and
+  `CITATION.cff`; keep them consistent.
 
 ## Writing style for code and docs
 

@@ -12,5 +12,6 @@ flags=(-std=c++17 -O3 -ffp-contract=off -fPIC -shared)
 [[ "$(uname -m)" == "x86_64" ]] && flags+=(-march=native)
 [[ "$(uname -s)" == "Linux" ]] && flags+=(-pthread)
 mkdir -p "$here/build"
-"${CXX:-c++}" "${flags[@]}" -I"$inc" "$here/src/offgrid.cc" -o "$here/build/libjht_native.so"
+"${CXX:-c++}" "${flags[@]}" -I"$inc" "$here/src/offgrid.cc" "$here/src/cpu_check.cc" \
+  -o "$here/build/libjht_native.so"
 echo "built $here/build/libjht_native.so with ${CXX:-c++} ${flags[*]}"

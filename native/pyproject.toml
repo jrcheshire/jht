@@ -1,0 +1,56 @@
+[build-system]
+# jax provides the XLA FFI headers (jax.ffi.include_dir()) at build time.
+requires = ["scikit-build-core>=0.10", "jax>=0.9", "jaxlib>=0.9"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "jaxht-native"
+dynamic = ["version"]
+description = "Native CPU kernels for jaxht: the off-grid stencil read and spread, through the XLA FFI."
+authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
+maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
+requires-python = ">=3.11"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Scientific/Engineering :: Astronomy",
+  "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.urls]
+Homepage = "https://github.com/jrcheshire/jht"
+Repository = "https://github.com/jrcheshire/jht"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.py-api = "py3"            # the library does not link Python: one wheel per platform
+wheel.packages = ["jht_native"]
+cmake.build-type = "Release"
+sdist.exclude = ["build/"]   # native/build.sh's development output
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "jht_native/__init__.py"
+
+[tool.cibuildwheel]
+# The wheel is py3-none (no Python extension): one build per platform, one CPython for it.
+build = "cp313-*"
+skip = "*-musllinux_*"
+archs = ["native"]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+audit-command = ""   # abi3audit is for Python extensions; this wheel holds none
+# Test the built wheel with jaxht from this checkout, the native backend forced so that
+# a library that fails to load errors instead of skipping.
+test-requires = ["pytest"]
+test-command = "pip install {project} && JHT_TEST_BACKEND=native python -m pytest -q -p no:cacheprovider {project}/tests/test_native.py {project}/tests/test_api.py"
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

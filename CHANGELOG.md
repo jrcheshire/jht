@@ -15,6 +15,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `vmap`, deterministic. Results agree with the JAX implementation to ~1e-14.
 - `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; native on CPU when
   installed and applicable), `"jax"`, `"native"`. Off CPU the JAX implementation runs.
+- The kernels ship as the optional package `jaxht-native` (`pip install "jaxht[native]"`,
+  pinned to jaxht's version): wheels for Linux x86-64 (AVX2 + FMA), Linux aarch64 and
+  macOS arm64, built and published by `.github/workflows/native-wheels.yml` on a version
+  tag.
 
 ### Fixed
 - Pointing derivatives of the off-grid transforms next to the ES kernel's support edge

@@ -44,6 +44,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+native = ["jaxht-native==0.6.0"]   # native CPU kernels; pinned to this version (tests/test_api.py)
 validation = ["ducc0", "healpy"]   # oracles for parity tests only
 dev = ["pytest", "ruff", "mypy"]
 

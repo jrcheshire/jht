@@ -31,15 +31,26 @@ def set_backend(backend: str) -> None:
     if backend not in _LEGAL:
         raise ValueError(f"unknown backend {backend!r}; expected one of {_LEGAL}")
     if backend == "native":
-        from . import _native
-
-        if not _native.available():
-            raise RuntimeError(
-                "the native kernels are not installed (build them with native/build.sh, "
-                "or set JHT_NATIVE_LIB)"
-            )
+        native = _native_module()
+        if native is None or not native.available():
+            raise RuntimeError(f"the native kernels are unavailable: {_why()}")
     global _BACKEND
     _BACKEND = backend
+
+
+def _native_module():
+    """``jht._native``, or None when this JAX lacks what it needs (the FFI and primitive
+    APIs; JAX >= 0.9 is tested)."""
+    try:
+        from . import _native
+    except (ImportError, AttributeError):
+        return None
+    return _native
+
+
+def _why() -> str:
+    native = _native_module()
+    return "this JAX is too old for them" if native is None else native.why_unavailable
 
 
 def get_backend() -> str:
@@ -53,11 +64,10 @@ def use_native(what: str, plan, data, *coords) -> bool:
     coordinates. Under ``"native"``, raises where it cannot (``what`` names the call)."""
     if _BACKEND == "jax":
         return False
-    from . import _native
-
+    _native = _native_module()
     reason = None
-    if not _native.available():
-        reason = "are not installed"
+    if _native is None or not _native.available():
+        reason = f"are unavailable ({_why()})"
     elif not _native.supports(plan):
         reason = f"do not cover stencil width {plan.W} on a {plan.nk} x {plan.nm} grid"
     elif jnp.result_type(data) not in (jnp.float64, jnp.complex128):
