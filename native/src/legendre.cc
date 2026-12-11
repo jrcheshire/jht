@@ -2,16 +2,21 @@
 //
 // For order m and spin s (|s| <= 3) it produces, for l = lmin .. lmax with
 // lmin = max(m, |s|), the functions jht._recursion uses:
-//   s == 0: lambda_{l,m}(theta), the normalized associated Legendre function, by the
-//           three-term recursion lambda_l = a_l x lambda_{l-1} - b_l lambda_{l-2};
+//   s == 0: lambda_{l,m}(theta), the normalized associated Legendre function, from the
+//           three-term recursion lambda_l = alpha_l x lambda_{l-1} - gamma_l lambda_{l-2};
 //   s != 0: {}_s lambda_{l,m}(theta) = pref_l d^l_{-m,s}(theta), pref_l = (-1)^m sqrt((2l+1)/4pi),
-//           by the Wigner-d recursion d_l = (alpha_l x + beta_l) d_{l-1} - gamma_l d_{l-2},
-//           pref_l applied to each value. (Folding pref_l into the recurrence coefficients
-//           costs accuracy near the poles, ~2x on average and up to ~25x per column against
-//           50-digit values at theta = 1e-3, l <= 4000.)
+//           from the Wigner-d recursion d_l = (alpha_l x + beta_l) d_{l-1} - gamma_l d_{l-2}.
 // x = cos(theta). Coefficients are the formulas of jht._recursion._plan_arrays; the seed
 // at l = lmin is the one of jht._recursion._seed_vectors_np (constants passed in from
 // Python), its log-magnitude evaluated per colatitude.
+//
+// The recursion runs on mu_l = value_l / f_l, f_lmin = f_lmin+1 = 1, f_l = gamma_l f_{l-2}, which
+// turns the step into two fused multiply-adds, mu_l = (alpha'_l x + beta'_l) mu_{l-1} - mu_{l-2}
+// (alpha', beta' = alpha, beta times f_{l-1} / f_l), as libsharp does; f_l and pref_l are applied
+// outside the recursion (to the coefficients in synthesis, the ring sums in the adjoint). The
+// scaling factors are the same for +s and -s. Against 50-digit values this is as accurate as
+// jht's JAX recursion (tests/test_native_legendre.py). Folding pref_l into the recurrence
+// coefficients instead costs accuracy near the poles (~2x).
 //
 // Range: a value is a mantissa times 2^(kExp * scale), scale an integer. The seed's scale
 // puts its mantissa in [2^-kExp/2, 2^kExp/2); whenever a mantissa exceeds 2^(kExp/2) the
@@ -48,8 +53,8 @@ struct Seeds {
   const int64_t* pow_sin;   // (M,) exponent of sin(theta/2) (s != 0)
 };
 
-// Recurrence coefficients of one (m, s): index l produces the value at l, l = lmin+1 .. lmax;
-// pref[l] turns the recursion's value into lambda (1 for s == 0).
+// Recurrence coefficients of one (m, s): index l produces mu_l, l = lmin+1 .. lmax (after
+// rescale(), gamma_l = 1); pref[l] = pref_l f_l turns mu_l into lambda_l.
 struct Coeffs {
   int64_t lmin = 0;
   std::vector<double> alpha, beta, gamma, pref;
@@ -69,6 +74,7 @@ struct Coeffs {
         gamma[l] = std::sqrt((2.0 * e + 1.0) * ((e - 1.0) * (e - 1.0) - md * md) /
                              ((2.0 * e - 3.0) * den));
       }
+      rescale(lmax);
       return;
     }
     const double mo = -md, mp = static_cast<double>(s);
@@ -86,22 +92,50 @@ struct Coeffs {
     const double par = m % 2 ? -1.0 : 1.0;
     for (int64_t l = lmin; l <= lmax; ++l)
       pref[l] = par * std::sqrt((2.0 * static_cast<double>(l) + 1.0) * kInv4Pi);
+    rescale(lmax);
+  }
+
+  // mu_l = lambda_l / f_l with f_lmin = f_lmin+1 = 1, f_l = gamma_l f_{l-2}: the recursion
+  // becomes mu_l = (alpha'_l x + beta'_l) mu_{l-1} - mu_{l-2}; f_l goes into pref.
+  void rescale(int64_t lmax) {
+    std::vector<double> f(lmax + 1, 1.0);
+    for (int64_t l = lmin + 2; l <= lmax; ++l) f[l] = gamma[l] * f[l - 2];
+    for (int64_t l = lmin + 1; l <= lmax; ++l) {
+      const double r = f[l - 1] / f[l];
+      alpha[l] *= r;
+      beta[l] *= r;
+      gamma[l] = 1.0;
+    }
+    for (int64_t l = lmin; l <= lmax; ++l) pref[l] *= f[l];
+  }
+};
+
+// Per-ring logarithms the seeds need, computed once per call: log sin(theta) (spin 0),
+// log cos(theta/2) and log sin(theta/2) (spin != 0); -inf at a pole.
+struct RingLogs {
+  std::vector<double> lsin, lcos_h, lsin_h;
+
+  RingLogs(const double* x, int64_t T) : lsin(T), lcos_h(T), lsin_h(T) {
+    for (int64_t t = 0; t < T; ++t) {
+      lsin[t] = std::log(std::sqrt(std::fmax(0.0, 1.0 - x[t] * x[t])));
+      lcos_h[t] = std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 + x[t]) / 2.0))));
+      lsin_h[t] = std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 - x[t]) / 2.0))));
+    }
   }
 };
 
 // The seed (recursion value at l = lmin: lambda_mm for s == 0, d^lmin for s != 0) of order m
-// at x = cos(theta) as a mantissa and a scale.
-inline void seed(const Seeds& sd, int64_t m, int64_t s, double x, double* mant, int* scale) {
+// at ring t as a mantissa and a scale.
+inline void seed(const Seeds& sd, int64_t m, int64_t s, const RingLogs& rl, int64_t t,
+                 double* mant, int* scale) {
   double log_abs = sd.log_const[m];
   double sign = sd.sign[m];
   if (s == 0) {
-    if (m > 0) log_abs += static_cast<double>(m) * std::log(std::sqrt(std::fmax(0.0, 1.0 - x * x)));
+    if (m > 0) log_abs += static_cast<double>(m) * rl.lsin[t];
   } else {
     const int64_t pc = sd.pow_cos[m], ps = sd.pow_sin[m];
-    if (pc > 0)
-      log_abs += static_cast<double>(pc) * std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 + x) / 2.0))));
-    if (ps > 0)
-      log_abs += static_cast<double>(ps) * std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 - x) / 2.0))));
+    if (pc > 0) log_abs += static_cast<double>(pc) * rl.lcos_h[t];
+    if (ps > 0) log_abs += static_cast<double>(ps) * rl.lsin_h[t];
   }
   if (!(log_abs > -HUGE_VAL)) {  // -inf: a pole where this order vanishes
     *mant = 0.0;
@@ -116,16 +150,16 @@ inline void seed(const Seeds& sd, int64_t m, int64_t s, double x, double* mant, 
 // lambda of order m, spin s at the T colatitudes x, l = 0 .. lmax: out[l * T + t]
 // (zero for l < lmin and where the value is below the range).
 void column(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, int64_t lmax,
-            const double* x, int64_t T, double* out) {
+            const double* x, const RingLogs& rl, int64_t T, double* out) {
   for (int64_t i = 0; i < (lmax + 1) * T; ++i) out[i] = 0.0;
   const int64_t lmin = c.lmin;
   for (int64_t t = 0; t < T; ++t) {
     double p, q = 0.0;
     int scale;
-    seed(sd, m, s, x[t], &p, &scale);
+    seed(sd, m, s, rl, t, &p, &scale);
     out[lmin * T + t] = scale == 0 ? c.pref[lmin] * p : 0.0;
     for (int64_t l = lmin + 1; l <= lmax; ++l) {
-      const double r = (c.alpha[l] * x[t] + c.beta[l]) * p - c.gamma[l] * q;
+      const double r = (c.alpha[l] * x[t] + c.beta[l]) * p - q;
       q = p;
       p = r;
       if (std::fabs(p) > kBig) {
@@ -158,10 +192,11 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
                  pow_sin.typed_data()};
   const double* xv = x.typed_data();
   double* o = out->typed_data();
+  const RingLogs rl(xv, T);
   parallel_for(pool, nm, [&](int64_t i) {
     Coeffs c;
     c.build(mv[i], spin, lmax);
-    column(sd, c, mv[i], spin, lmax, xv, T, o + i * M * T);
+    column(sd, c, mv[i], spin, lmax, xv, rl, T, o + i * M * T);
   });
   return ffi::Error::Success();
 }
@@ -197,179 +232,442 @@ auto lambda_binding() {
 // synthesis multiplies the coefficients by pref_l and the adjoint the ring sums. Each order m is one task and owns its rows of the output,
 // so results do not depend on the thread count.
 // --------------------------------------------------------------------------- //
-constexpr int kBlock = 8;  // rings per block: one recursion state per ring
+// Lanes are rings, in explicit vectors (GCC / clang vector extensions): kVW doubles per
+// vector (2 on arm64 NEON, 4 with AVX), kNV vectors per block of kBlock rings.
+#if defined(__AVX__)
+constexpr int kVW = 4;
+#else
+constexpr int kVW = 2;
+#endif
+constexpr int kNV = 4;
+constexpr int kBlock = kVW * kNV;
+typedef double vd __attribute__((vector_size(8 * kVW)));
+typedef int64_t vi __attribute__((vector_size(8 * kVW)));
 
-// Recursion state of up to kBlock rings for one (m, spin). lam is the recursion's value without
-// pref_l (lambda for s == 0, d^l for s != 0): synthesis puts pref_l on the coefficients and
-// the adjoint applies it after the ring sum, as jht._recursion does.
-struct Lanes {
-  double p[kBlock], q[kBlock], lam[kBlock];
+inline vd splat(double a) { return vd{} + a; }
+
+inline double lane(const vd* v, int i) { return v[i / kVW][i % kVW]; }
+
+// Recursion state of a block of kBlock rings for one (m, spin). p is mu at the current l
+// (lambda_l / (pref_l f_l)): synthesis puts pref_l f_l on the coefficients and the adjoint
+// applies it after the ring sum.
+// cf is 1 for a lane whose scale is 0 (its value counts) and 0 otherwise. Lanes past the
+// block's rings carry zeros. Phases: `silent` (no lane counts: recursion only), checked steps
+// (some lanes still below range: rescale on overflow, values times cf), then `ready` (every
+// lane at scale 0; values never leave the range again, so no checks).
+struct Block {
+  vd x[kNV], p[kNV], q[kNV], cf[kNV];
   int scale[kBlock];
+  bool ready = false, silent = true;
 
-  void start(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const double* x, int n) {
+  void flags() {
+    ready = true;
+    silent = true;
     for (int i = 0; i < kBlock; ++i) {
-      q[i] = 0.0;
-      if (i < n) {
-        seed(sd, m, s, x[i], &p[i], &scale[i]);
-      } else {
-        p[i] = 0.0;
-        scale[i] = 0;
-      }
-      lam[i] = scale[i] == 0 ? p[i] : 0.0;
+      cf[i / kVW][i % kVW] = scale[i] == 0 ? 1.0 : 0.0;
+      ready = ready && scale[i] == 0;
+      silent = silent && scale[i] != 0;
     }
   }
 
-  void step(const Coeffs& c, int64_t l, const double* x, int n) {
-    const double a = c.alpha[l], b = c.beta[l], g = c.gamma[l];
-    for (int i = 0; i < n; ++i) {
-      const double r = (a * x[i] + b) * p[i] - g * q[i];
-      q[i] = p[i];
-      p[i] = r;
-      if (std::fabs(r) > kBig) {
-        p[i] *= kSmall;
-        q[i] *= kSmall;
+  void start(const Seeds& sd, int64_t m, int64_t s, const double* xs, const RingLogs& rl,
+             int64_t t0, int n) {
+    for (int i = 0; i < kBlock; ++i) {
+      double xi = 0.0, pi = 0.0;
+      scale[i] = 0;
+      if (i < n) {
+        xi = xs[t0 + i];
+        seed(sd, m, s, rl, t0 + i, &pi, &scale[i]);
+      }
+      x[i / kVW][i % kVW] = xi;
+      p[i / kVW][i % kVW] = pi;
+    }
+    for (int k = 0; k < kNV; ++k) q[k] = vd{};
+    flags();
+  }
+
+  // The step to l, with the range check unless the block is ready.
+  void step(const Coeffs& c, int64_t l) {
+    const vd a = splat(c.alpha[l]), b = splat(c.beta[l]), g = splat(c.gamma[l]);
+    const vd big = splat(kBig), nbig = splat(-kBig);
+    vi over = vi{};
+    for (int k = 0; k < kNV; ++k) {
+      const vd r = (a * x[k] + b) * p[k] - q[k];
+      q[k] = p[k];
+      p[k] = r;
+      over |= (r > big) | (r < nbig);
+    }
+    if (ready) return;
+    int64_t any = 0;
+    for (int i = 0; i < kVW; ++i) any |= over[i];
+    if (!any) return;
+    for (int i = 0; i < kBlock; ++i)
+      if (std::fabs(lane(p, i)) > kBig) {
+        p[i / kVW][i % kVW] *= kSmall;
+        q[i / kVW][i % kVW] *= kSmall;
         ++scale[i];
       }
-      lam[i] = scale[i] == 0 ? p[i] : 0.0;
-    }
+    flags();
+  }
+
+  // The values that count at the current l.
+  void values(vd* lam) const {
+    for (int k = 0; k < kNV; ++k) lam[k] = ready ? p[k] : cf[k] * p[k];
   }
 };
+
+// sum over the lanes of t (kNV vectors) by a fixed tree: the same order every call.
+inline double tree_sum(vd* t) {
+  for (int h = kNV / 2; h >= 1; h /= 2)
+    for (int k = 0; k < h; ++k) t[k] += t[k + h];
+  double r = t[0][0];
+  for (int i = 1; i < kVW; ++i) r += t[0][i];
+  return r;
+}
 
 struct Shape {
   int64_t B, nch, M, L1, T, spin, lmax;
+  bool polar_first;  // |x| non-increasing: rings run from the pole toward the equator
 };
 
-// Synthesis of order m: coef (B, nch, M, L1) complex -> out (B, nch, 2, M, T) complex.
-void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const double* coef,
-             double* out) {
-  const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
-  Coeffs cp, cm;
-  cp.build(m, s, sh.lmax);
-  if (s != 0) cm.build(m, -s, sh.lmax);
-  const int64_t lmin = cp.lmin;
-  std::vector<double> acc(B * nch * 2 * 2 * kBlock);  // (b, ch, north/south, re/im, lane)
-  for (int64_t t0 = 0; t0 < T; t0 += kBlock) {
-    const int n = static_cast<int>(std::min<int64_t>(kBlock, T - t0));
-    const double* xb = x + t0;
-    std::fill(acc.begin(), acc.end(), 0.0);
-    Lanes lp, lm;
-    for (int64_t l = lmin; l <= sh.lmax; ++l) {
-      if (l == lmin) {
-        lp.start(sd[0], cp, m, s, xb, n);
-        if (s != 0) lm.start(sd[1], cm, m, -s, xb, n);
-      } else {
-        lp.step(cp, l, xb, n);
-        if (s != 0) lm.step(cm, l, xb, n);
-      }
-      const double par = (l & 1) ? -1.0 : 1.0, pref = cp.pref[l];
-      for (int64_t b = 0; b < B; ++b) {
-        if (s == 0) {
-          const double* c = coef + 2 * ((b * M + m) * L1 + l);
-          const double cr = c[0], ci = c[1], sr = par * cr, si = par * ci;  // pref = 1
-          double* a = acc.data() + b * 4 * kBlock;  // [ns][re/im][lane]
-          for (int i = 0; i < n; ++i) {
-            a[i] += cr * lp.lam[i];
-            a[kBlock + i] += ci * lp.lam[i];
-            a[2 * kBlock + i] += sr * lp.lam[i];
-            a[3 * kBlock + i] += si * lp.lam[i];
-          }
-        } else {
-          const double* c0 = coef + 2 * (((b * 2 + 0) * M + m) * L1 + l);
-          const double* c1 = coef + 2 * (((b * 2 + 1) * M + m) * L1 + l);
-          const double pr = c0[0] * pref, pi = c0[1] * pref, mr = c1[0] * pref, mi = c1[1] * pref;
-          double* a = acc.data() + b * 8 * kBlock;  // [ch][ns][re/im][lane]
-          for (int i = 0; i < n; ++i) {
-            const double up = lp.lam[i], um = lm.lam[i];
-            a[0 * kBlock + i] += pr * up;  // Fp north
-            a[1 * kBlock + i] += pi * up;
-            a[2 * kBlock + i] += par * pr * um;  // Fp south
-            a[3 * kBlock + i] += par * pi * um;
-            a[4 * kBlock + i] += mr * um;  // Fm north
-            a[5 * kBlock + i] += mi * um;
-            a[6 * kBlock + i] += par * mr * up;  // Fm south
-            a[7 * kBlock + i] += par * mi * up;
-          }
-        }
-      }
+// Blocks are visited from the equator toward the pole. With polar_first, a block in which no
+// value counts at any l ends the visit: nearer the pole every value is smaller still (below
+// range, where |lambda| grows with sin(theta)), so those rings contribute exact zeros.
+inline bool sorted_polar_first(const double* x, int64_t T) {
+  for (int64_t t = 1; t < T; ++t)
+    if (std::fabs(x[t]) > std::fabs(x[t - 1])) return false;
+  return true;
+}
+
+constexpr int kChunk = 32;  // l values per lambda buffer
+typedef vd Lam[kChunk][kNV];
+
+// Fill lam[j] with the values at l0 + j, j < nl, of a ready block (every lane in range): the
+// steps run on local copies of the state, which the compiler keeps in registers.
+inline void fill_ready(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam)[kNV]) {
+  vd x[kNV], p[kNV], q[kNV];
+  for (int k = 0; k < kNV; ++k) {
+    x[k] = bk.x[k];
+    p[k] = bk.p[k];
+    q[k] = bk.q[k];
+  }
+  for (int j = 0; j < nl; ++j) {
+    const int64_t l = l0 + j;
+    const vd a = splat(c.alpha[l]), b = splat(c.beta[l]), g = splat(c.gamma[l]);
+    for (int k = 0; k < kNV; ++k) {
+      const vd r = (a * x[k] + b) * p[k] - q[k];
+      q[k] = p[k];
+      p[k] = r;
+      lam[j][k] = r;
     }
-    for (int64_t b = 0; b < B; ++b)
-      for (int64_t ch = 0; ch < nch; ++ch)
-        for (int ns = 0; ns < 2; ++ns) {
-          const double* a = acc.data() + ((b * nch + ch) * 2 + ns) * 2 * kBlock;
-          double* o = out + 2 * ((((b * nch + ch) * 2 + ns) * M + m) * T + t0);
-          for (int i = 0; i < n; ++i) {
-            o[2 * i] = a[i];
-            o[2 * i + 1] = a[kBlock + i];
-          }
-        }
+  }
+  for (int k = 0; k < kNV; ++k) {
+    bk.p[k] = p[k];
+    bk.q[k] = q[k];
   }
 }
 
-// Adjoint of order m: V (B, nch, 2, M, T) complex -> out (B, nch, M, L1) complex.
-void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const double* V,
-               double* out) {
+// Steps of a block not yet ready, from l0 for up to nl values: like fill_ready, on local
+// copies, with the range check; returns at the first overflow (state written back, the step
+// done but not rescaled) or after nl steps. Writes lam[j] = cf * value and returns the count
+// of values written. *over says whether it stopped at an overflow.
+inline int fill_checked(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam)[kNV],
+                        bool* over) {
+  vd x[kNV], p[kNV], q[kNV], cf[kNV];
+  for (int k = 0; k < kNV; ++k) {
+    x[k] = bk.x[k];
+    p[k] = bk.p[k];
+    q[k] = bk.q[k];
+    cf[k] = bk.cf[k];
+  }
+  const vd big = splat(kBig), nbig = splat(-kBig);
+  int j = 0;
+  *over = false;
+  for (; j < nl; ++j) {
+    const int64_t l = l0 + j;
+    const vd a = splat(c.alpha[l]), b = splat(c.beta[l]), g = splat(c.gamma[l]);
+    vi ov = vi{};
+    for (int k = 0; k < kNV; ++k) {
+      const vd r = (a * x[k] + b) * p[k] - q[k];
+      q[k] = p[k];
+      p[k] = r;
+      ov |= (r > big) | (r < nbig);
+    }
+    int64_t any = 0;
+    for (int i = 0; i < kVW; ++i) any |= ov[i];
+    if (any) {
+      *over = true;
+      break;
+    }
+    for (int k = 0; k < kNV; ++k) lam[j][k] = cf[k] * p[k];
+  }
+  for (int k = 0; k < kNV; ++k) {
+    bk.p[k] = p[k];
+    bk.q[k] = q[k];
+  }
+  return j;
+}
+
+// Fill lam[j] for l0 + j, j < nl (l0 >= lmin; at lmin the block is started): ready blocks by
+// fill_ready, others by fill_checked, rescaling at each overflow. Returns whether any value
+// counted.
+inline bool fill(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const double* x,
+                 const RingLogs& rl, int64_t t0, int n, int64_t l0, int nl, Block& bk, Lam& lam) {
+  bool counted = false;
+  int j = 0;
+  if (l0 == c.lmin) {
+    bk.start(sd, m, s, x, rl, t0, n);
+    bk.values(lam[0]);
+    counted = !bk.silent;
+    j = 1;
+  }
+  while (j < nl && !bk.ready) {
+    const bool silent = bk.silent;
+    bool over;
+    const int done = fill_checked(c, l0 + j, nl - j, bk, lam + j, &over);
+    counted = counted || (done > 0 && !silent);
+    j += done;
+    if (!over) break;
+    // the step to l0 + j overflowed in some lane: rescale (updates cf, ready, silent)
+    for (int i = 0; i < kBlock; ++i)
+      if (std::fabs(lane(bk.p, i)) > kBig) {
+        bk.p[i / kVW][i % kVW] *= kSmall;
+        bk.q[i / kVW][i % kVW] *= kSmall;
+        ++bk.scale[i];
+      }
+    bk.flags();
+    bk.values(lam[j]);
+    counted = counted || !bk.silent;
+    ++j;
+  }
+  if (j < nl) {
+    fill_ready(c, l0 + j, nl - j, bk, lam + j);
+    counted = true;
+  }
+  return counted;
+}
+
+// Synthesis of order m: coef (B, nch, M, L1) complex -> out (B, nch, 2, M, T) complex.
+// Spin 0 sums even and odd l apart (north = even + odd, south = even - odd).
+void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const RingLogs& rl,
+             const double* coef, double* out) {
   const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
   Coeffs cp, cm;
   cp.build(m, s, sh.lmax);
   if (s != 0) cm.build(m, -s, sh.lmax);
   const int64_t lmin = cp.lmin;
-  std::vector<double> sum(B * nch * L1 * 2, 0.0);  // (b, ch, l, re/im), before pref
-  std::vector<double> v(B * nch * 2 * 2 * kBlock);  // (b, ch, ns, re/im, lane)
-  for (int64_t t0 = 0; t0 < T; t0 += kBlock) {
-    const int n = static_cast<int>(std::min<int64_t>(kBlock, T - t0));
-    const double* xb = x + t0;
-    std::fill(v.begin(), v.end(), 0.0);
-    for (int64_t b = 0; b < B; ++b)
-      for (int64_t ch = 0; ch < nch; ++ch)
-        for (int ns = 0; ns < 2; ++ns) {
-          const double* src = V + 2 * ((((b * nch + ch) * 2 + ns) * M + m) * T + t0);
-          double* d = v.data() + ((b * nch + ch) * 2 + ns) * 2 * kBlock;
-          for (int i = 0; i < n; ++i) {
-            d[i] = src[2 * i];
-            d[kBlock + i] = src[2 * i + 1];
-          }
-        }
-    Lanes lp, lm;
-    for (int64_t l = lmin; l <= sh.lmax; ++l) {
-      if (l == lmin) {
-        lp.start(sd[0], cp, m, s, xb, n);
-        if (s != 0) lm.start(sd[1], cm, m, -s, xb, n);
-      } else {
-        lp.step(cp, l, xb, n);
-        if (s != 0) lm.step(cm, l, xb, n);
-      }
-      const double par = (l & 1) ? -1.0 : 1.0;
+  constexpr int K = kBlock, N = kNV;
+  // per b, vectors: spin 0 [even re, even im, odd re, odd im][N]; spin s [FpN, FpS, FmN, FmS][re/im][N]
+  const int64_t per_b = (s == 0 ? 4 : 8) * N;
+  std::vector<vd> acc(B * per_b);
+  Lam lp, lm;
+  bool rest_silent = false;
+  for (int64_t t0 = ((T - 1) / K) * K; t0 >= 0; t0 -= K) {
+    const int n = static_cast<int>(std::min<int64_t>(K, T - t0));
+    std::fill(acc.begin(), acc.end(), vd{});
+    Block bp, bm;
+    bool any = false;
+    for (int64_t l0 = lmin; l0 <= sh.lmax && !rest_silent; l0 += kChunk) {
+      const int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
+      bool counted = fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp);
+      if (s != 0) counted = fill(sd[1], cm, m, -s, x, rl, t0, n, l0, nl, bm, lm) || counted;
+      if (!counted) continue;
+      any = true;
       for (int64_t b = 0; b < B; ++b) {
+        vd* a = acc.data() + b * per_b;
         if (s == 0) {
-          const double* w = v.data() + b * 4 * kBlock;  // [ns][re/im][lane]
-          double re = 0.0, im = 0.0;
-          for (int i = 0; i < n; ++i) {
-            const double u = lp.lam[i];
-            re += u * (w[i] + par * w[2 * kBlock + i]);
-            im += u * (w[kBlock + i] + par * w[3 * kBlock + i]);
+          vd er[N], ei[N], orr[N], oi[N];
+          for (int k = 0; k < N; ++k) {
+            er[k] = a[k];
+            ei[k] = a[N + k];
+            orr[k] = a[2 * N + k];
+            oi[k] = a[3 * N + k];
           }
-          double* o = sum.data() + 2 * (b * L1 + l);
-          o[0] += re;
-          o[1] += im;
-        } else {
-          const double* w = v.data() + b * 8 * kBlock;  // [ch][ns][re/im][lane]
-          double pr = 0.0, pi = 0.0, mr = 0.0, mi = 0.0;
-          for (int i = 0; i < n; ++i) {
-            const double up = lp.lam[i], um = lm.lam[i];
-            pr += up * w[i] + par * um * w[2 * kBlock + i];             // lam+ Vpn + par lam- Sp
-            pi += up * w[kBlock + i] + par * um * w[3 * kBlock + i];
-            mr += um * w[4 * kBlock + i] + par * up * w[6 * kBlock + i];  // lam- Vmn + par lam+ Sm
-            mi += um * w[5 * kBlock + i] + par * up * w[7 * kBlock + i];
+          const double* c = coef + 2 * ((b * M + m) * L1 + l0);
+          const double* pf = cp.pref.data() + l0;
+          int j = 0;
+          if (l0 & 1) {  // start on an odd l: one step so the pairs below run (even, odd)
+            const vd cr = splat(c[0] * pf[0]), ci = splat(c[1] * pf[0]);
+            for (int k = 0; k < N; ++k) {
+              orr[k] += cr * lp[0][k];
+              oi[k] += ci * lp[0][k];
+            }
+            j = 1;
           }
-          double* o0 = sum.data() + 2 * ((b * 2 + 0) * L1 + l);
-          double* o1 = sum.data() + 2 * ((b * 2 + 1) * L1 + l);
-          o0[0] += pr;
-          o0[1] += pi;
-          o1[0] += mr;
-          o1[1] += mi;
+          for (; j + 1 < nl; j += 2) {
+            const vd cr0 = splat(c[2 * j] * pf[j]), ci0 = splat(c[2 * j + 1] * pf[j]);
+            const vd cr1 = splat(c[2 * j + 2] * pf[j + 1]), ci1 = splat(c[2 * j + 3] * pf[j + 1]);
+            for (int k = 0; k < N; ++k) {
+              er[k] += cr0 * lp[j][k];
+              ei[k] += ci0 * lp[j][k];
+              orr[k] += cr1 * lp[j + 1][k];
+              oi[k] += ci1 * lp[j + 1][k];
+            }
+          }
+          if (j < nl) {  // a last even l
+            const vd cr = splat(c[2 * j] * pf[j]), ci = splat(c[2 * j + 1] * pf[j]);
+            for (int k = 0; k < N; ++k) {
+              er[k] += cr * lp[j][k];
+              ei[k] += ci * lp[j][k];
+            }
+          }
+          for (int k = 0; k < N; ++k) {
+            a[k] = er[k];
+            a[N + k] = ei[k];
+            a[2 * N + k] = orr[k];
+            a[3 * N + k] = oi[k];
+          }
+          continue;
+        }
+        const double* c0 = coef + 2 * (((b * 2 + 0) * M + m) * L1 + l0);
+        const double* c1 = coef + 2 * (((b * 2 + 1) * M + m) * L1 + l0);
+        // pass 1: Fp (north from lam+, south from lam-); pass 2: Fm (north lam-, south lam+)
+        for (int pass = 0; pass < 2; ++pass) {
+          const double* cc = pass == 0 ? c0 : c1;
+          Lam& ln = pass == 0 ? lp : lm;
+          Lam& ls = pass == 0 ? lm : lp;
+          vd* ab = a + pass * 4 * N;  // [north re, north im, south re, south im][N]
+          vd nr[N], ni[N], sr[N], si[N];
+          for (int k = 0; k < N; ++k) {
+            nr[k] = ab[k];
+            ni[k] = ab[N + k];
+            sr[k] = ab[2 * N + k];
+            si[k] = ab[3 * N + k];
+          }
+          for (int j = 0; j < nl; ++j) {
+            const int64_t l = l0 + j;
+            const double pref = cp.pref[l], par = (l & 1) ? -1.0 : 1.0;
+            const double cr = cc[2 * j] * pref, ci = cc[2 * j + 1] * pref;
+            const vd vr = splat(cr), vi = splat(ci), wr = splat(par * cr), wi = splat(par * ci);
+            for (int k = 0; k < N; ++k) {
+              nr[k] += vr * ln[j][k];
+              ni[k] += vi * ln[j][k];
+              sr[k] += wr * ls[j][k];
+              si[k] += wi * ls[j][k];
+            }
+          }
+          for (int k = 0; k < N; ++k) {
+            ab[k] = nr[k];
+            ab[N + k] = ni[k];
+            ab[2 * N + k] = sr[k];
+            ab[3 * N + k] = si[k];
+          }
         }
       }
     }
+    if (!any && sh.polar_first && lmin <= sh.lmax) rest_silent = true;
+    for (int64_t b = 0; b < B; ++b) {
+      const vd* a = acc.data() + b * per_b;
+      for (int64_t ch = 0; ch < nch; ++ch)
+        for (int ns = 0; ns < 2; ++ns) {
+          double* o = out + 2 * ((((b * nch + ch) * 2 + ns) * M + m) * T + t0);
+          for (int i = 0; i < n; ++i) {
+            if (s == 0) {  // north = even + odd, south = even - odd
+              const double sg = ns ? -1.0 : 1.0;
+              o[2 * i] = lane(a, i) + sg * lane(a + 2 * N, i);
+              o[2 * i + 1] = lane(a + N, i) + sg * lane(a + 3 * N, i);
+            } else {
+              const vd* r = a + (ch * 2 + ns) * 2 * N;
+              o[2 * i] = lane(r, i);
+              o[2 * i + 1] = lane(r + N, i);
+            }
+          }
+        }
+    }
+  }
+}
+
+// Adjoint of order m: V (B, nch, 2, M, T) complex -> out (B, nch, M, L1) complex. Spin 0
+// contracts even l with V_north + V_south and odd l with V_north - V_south.
+void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const RingLogs& rl,
+               const double* V, double* out) {
+  const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
+  Coeffs cp, cm;
+  cp.build(m, s, sh.lmax);
+  if (s != 0) cm.build(m, -s, sh.lmax);
+  const int64_t lmin = cp.lmin;
+  constexpr int K = kBlock, N = kNV;
+  std::vector<double> sum(B * nch * L1 * 2, 0.0);  // (b, ch, l, re/im), before pref
+  // per b, vectors: spin 0 [N+S re, N+S im, N-S re, N-S im][N]; spin s [Vpn, Sp, Vmn, Sm][re/im][N]
+  // then -Sp, -Sm (the south data for odd l, the (-1)^l of the transpose folded in)
+  const int64_t per_b = (s == 0 ? 4 : 12) * N;
+  std::vector<vd> v(B * per_b);
+  Lam lp, lm;
+  vd t[N], u[N];
+  for (int64_t t0 = ((T - 1) / K) * K; t0 >= 0; t0 -= K) {
+    const int n = static_cast<int>(std::min<int64_t>(K, T - t0));
+    std::fill(v.begin(), v.end(), vd{});
+    for (int64_t b = 0; b < B; ++b) {
+      vd* d = v.data() + b * per_b;
+      for (int64_t ch = 0; ch < nch; ++ch)
+        for (int ns = 0; ns < 2; ++ns) {
+          const double* src = V + 2 * ((((b * nch + ch) * 2 + ns) * M + m) * T + t0);
+          for (int i = 0; i < n; ++i) {
+            const int k = i / kVW, jj = i % kVW;
+            if (s == 0) {
+              const double sg = ns ? -1.0 : 1.0;
+              d[k][jj] += src[2 * i];
+              d[N + k][jj] += src[2 * i + 1];
+              d[2 * N + k][jj] += sg * src[2 * i];
+              d[3 * N + k][jj] += sg * src[2 * i + 1];
+            } else {
+              vd* r = d + (ch * 2 + ns) * 2 * N;
+              r[k][jj] = src[2 * i];
+              r[N + k][jj] = src[2 * i + 1];
+            }
+          }
+        }
+      if (s != 0)
+        for (int k = 0; k < 2 * N; ++k) {
+          d[8 * N + k] = -d[2 * N + k];  // -Sp
+          d[10 * N + k] = -d[6 * N + k];  // -Sm
+        }
+    }
+    Block bp, bm;
+    bool any = false;
+    for (int64_t l0 = lmin; l0 <= sh.lmax; l0 += kChunk) {
+      const int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
+      bool counted = fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp);
+      if (s != 0) counted = fill(sd[1], cm, m, -s, x, rl, t0, n, l0, nl, bm, lm) || counted;
+      if (!counted) continue;
+      any = true;
+      for (int64_t b = 0; b < B; ++b) {
+        const vd* w = v.data() + b * per_b;
+        if (s == 0) {
+          double* o = sum.data() + 2 * (b * L1 + l0);
+          for (int j = 0; j < nl; ++j) {
+            const vd* wj = w + ((l0 + j) & 1) * 2 * N;
+            for (int k = 0; k < N; ++k) {
+              t[k] = lp[j][k] * wj[k];
+              u[k] = lp[j][k] * wj[N + k];
+            }
+            o[2 * j] += tree_sum(t);
+            o[2 * j + 1] += tree_sum(u);
+          }
+          continue;
+        }
+        double* o0 = sum.data() + 2 * ((b * 2 + 0) * L1 + l0);
+        double* o1 = sum.data() + 2 * ((b * 2 + 1) * L1 + l0);
+        for (int j = 0; j < nl; ++j) {
+          const bool odd = (l0 + j) & 1;
+          const vd* sp = w + (odd ? 8 * N : 2 * N);   // (-1)^l Sp
+          const vd* sm = w + (odd ? 10 * N : 6 * N);  // (-1)^l Sm
+          for (int k = 0; k < N; ++k) {  // lam+ Vpn + par lam- Sp
+            t[k] = lp[j][k] * w[k] + lm[j][k] * sp[k];
+            u[k] = lp[j][k] * w[N + k] + lm[j][k] * sp[N + k];
+          }
+          o0[2 * j] += tree_sum(t);
+          o0[2 * j + 1] += tree_sum(u);
+          for (int k = 0; k < N; ++k) {  // lam- Vmn + par lam+ Sm
+            t[k] = lm[j][k] * w[4 * N + k] + lp[j][k] * sm[k];
+            u[k] = lm[j][k] * w[5 * N + k] + lp[j][k] * sm[N + k];
+          }
+          o1[2 * j] += tree_sum(t);
+          o1[2 * j + 1] += tree_sum(u);
+        }
+      }
+    }
+    if (!any && sh.polar_first) break;  // the rings nearer the pole contribute zeros
   }
   for (int64_t b = 0; b < B; ++b)
     for (int64_t ch = 0; ch < nch; ++ch) {
@@ -399,7 +697,8 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
                      PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                      ffi::ResultBuffer<ffi::C128, 5> out, int64_t spin, int64_t lmax) {
   const auto cd = coef.dimensions();
-  const Shape sh{cd[0], cd[1], cd[2], cd[3], x.dimensions()[0], spin, lmax};
+  const Shape sh{cd[0], cd[1], cd[2], cd[3], x.dimensions()[0], spin, lmax,
+                 sorted_polar_first(x.typed_data(), x.dimensions()[0])};
   if (spin < 0 || spin > 3) return ffi::Error::InvalidArgument("spin must be 0 .. 3");
   if (sh.nch != (spin == 0 ? 1 : 2) || sh.M != lmax + 1 || sh.L1 != lmax + 1)
     return ffi::Error::InvalidArgument("coefficients must be (B, 1 or 2, lmax + 1, lmax + 1)");
@@ -413,7 +712,8 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   const auto* c = reinterpret_cast<const double*>(coef.typed_data());
   auto* o = reinterpret_cast<double*>(out->typed_data());
   const double* xv = x.typed_data();
-  parallel_for(pool, sh.M, [&](int64_t m) { synth_m(sd, sh, m, xv, c, o); });
+  const RingLogs rl(xv, sh.T);
+  parallel_for(pool, sh.M, [&](int64_t m) { synth_m(sd, sh, m, xv, rl, c, o); });
   return ffi::Error::Success();
 }
 
@@ -422,7 +722,8 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
                        PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                        ffi::ResultBuffer<ffi::C128, 4> out, int64_t spin, int64_t lmax) {
   const auto vd = V.dimensions();
-  const Shape sh{vd[0], vd[1], vd[3], lmax + 1, x.dimensions()[0], spin, lmax};
+  const Shape sh{vd[0], vd[1], vd[3], lmax + 1, x.dimensions()[0], spin, lmax,
+                 sorted_polar_first(x.typed_data(), x.dimensions()[0])};
   if (spin < 0 || spin > 3) return ffi::Error::InvalidArgument("spin must be 0 .. 3");
   if (sh.nch != (spin == 0 ? 1 : 2) || vd[2] != 2 || sh.M != lmax + 1 || vd[4] != sh.T)
     return ffi::Error::InvalidArgument("data must be (B, 1 or 2, 2, lmax + 1, len(x))");
@@ -436,7 +737,8 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const auto* v = reinterpret_cast<const double*>(V.typed_data());
   auto* o = reinterpret_cast<double*>(out->typed_data());
   const double* xv = x.typed_data();
-  parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m(sd, sh, m, xv, v, o); });
+  const RingLogs rl(xv, sh.T);
+  parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m(sd, sh, m, xv, rl, v, o); });
   return ffi::Error::Success();
 }
 

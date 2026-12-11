@@ -54,13 +54,9 @@ import numpy as np  # noqa: E402
 
 import jht  # noqa: E402
 from jht import healpix  # noqa: E402
-from jht._recursion import (  # noqa: E402
-    adjoint_contract_eo,
-    adjoint_contract_ns,
-    build_recursion_plan,
-    synth_contract_eo,
-    synth_contract_ns,
-)
+from jht import _backend  # noqa: E402
+from jht._native_legendre import adjoint_eo, adjoint_ns, synth_eo, synth_ns  # noqa: E402
+from jht._recursion import build_recursion_plan  # noqa: E402
 
 
 def best(f, *args, reps):
@@ -85,18 +81,20 @@ def random_alm(rng, lmax, ncomp):
 
 
 def contraction_fns(nside, lmax, spin):
-    """Jitted bare half-grid contractions (synthesis, adjoint) at the transform's ell block."""
+    """Jitted bare half-grid contractions (synthesis, adjoint), on the backend the transforms
+    use (JAX: at the transform's ell block)."""
     x = healpix.RingInfo(nside).z[: 2 * nside]
     kb = jht.get_ell_block()
     xj = jnp.asarray(x)
+    nat = _backend.use_native_legendre("bench_legendre")
     if spin == 0:
         plan = build_recursion_plan(x, 0, lmax)
-        syn = jax.jit(lambda c: synth_contract_eo(plan, xj, c, kb))
-        adj = jax.jit(lambda vn, vs: adjoint_contract_eo(plan, xj, vn, vs, kb))
+        syn = jax.jit(lambda c: synth_eo(plan, xj, c, kb, native=nat))
+        adj = jax.jit(lambda vn, vs: adjoint_eo(plan, xj, vn, vs, kb, native=nat))
         return syn, adj, 1
     pp, pm = build_recursion_plan(x, 2, lmax), build_recursion_plan(x, -2, lmax)
-    syn = jax.jit(lambda cp, cm: synth_contract_ns(pp, pm, xj, cp, cm, kb))
-    adj = jax.jit(lambda a, b, c, d: adjoint_contract_ns(pp, pm, xj, a, b, c, d, kb))
+    syn = jax.jit(lambda cp, cm: synth_ns(pp, pm, xj, cp, cm, kb, native=nat))
+    adj = jax.jit(lambda a, b, c, d: adjoint_ns(pp, pm, xj, a, b, c, d, kb, native=nat))
     return syn, adj, 2
 
 
