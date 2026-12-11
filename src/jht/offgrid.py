@@ -32,15 +32,8 @@ import numpy as np
 
 from . import _backend, _nufft
 from ._nufft import NufftPlan, PreparedPoints, _next_size, nufft2d1, nufft_plan
-from ._recursion import (
-    RecursionPlan,
-    adjoint_contract_eo,
-    adjoint_contract_ns,
-    build_recursion_plan,
-    get_ell_block,
-    synth_contract_eo,
-    synth_contract_ns,
-)
+from ._native_legendre import adjoint_eo, adjoint_ns, synth_eo, synth_ns
+from ._recursion import RecursionPlan, build_recursion_plan, get_ell_block
 from .healpix import _tri_dense_maps, alm_metric_weight, alm_size
 
 TWO_PI = 2.0 * np.pi
@@ -187,10 +180,11 @@ def _alm_to_Fkm(p: _OffgridPrep, alm):
     a, b = _channels(p, alm)
     kb = get_ell_block()
     x = jnp.asarray(p.x_cc[: p.t_half])
+    nat = _backend.use_native_legendre("the off-grid harmonic stage")
     if p.spin == 0:  # plan_neg is plan_pos and a == b: one recursion serves both channels
-        Cpos = _half_to_full(p, *synth_contract_eo(p.plan_pos, x, a, kb))
+        Cpos = _half_to_full(p, *synth_eo(p.plan_pos, x, a, kb, native=nat))
         return _coeffs_to_Fkm(p, Cpos, Cpos)
-    FpN, FpS, FmN, FmS = synth_contract_ns(p.plan_pos, p.plan_neg, x, a, b, kb)
+    FpN, FpS, FmN, FmS = synth_ns(p.plan_pos, p.plan_neg, x, a, b, kb, native=nat)
     return _coeffs_to_Fkm(p, _half_to_full(p, FpN, FpS), _half_to_full(p, FmN, FmS))
 
 
@@ -198,12 +192,13 @@ def _Fkm_to_alm(p: _OffgridPrep, G):
     Cpos_cot, Cneg_cot = _Fkm_to_coeffs(p, G)
     kb = get_ell_block()
     x = jnp.asarray(p.x_cc[: p.t_half])
+    nat = _backend.use_native_legendre("the off-grid harmonic stage")
     if p.spin == 0:  # both channels share the recursion: contract their sum once
         Vn, Vs = _fold_south(p, Cpos_cot + Cneg_cot)
-        return _dense_to_tri(p, adjoint_contract_eo(p.plan_pos, x, Vn, Vs, kb))
+        return _dense_to_tri(p, adjoint_eo(p.plan_pos, x, Vn, Vs, kb, native=nat))
     Vpn, Sp = _fold_south(p, Cpos_cot)
     Vmn, Sm = _fold_south(p, Cneg_cot)
-    p_cot, n_cot = adjoint_contract_ns(p.plan_pos, p.plan_neg, x, Vpn, Sp, Vmn, Sm, kb)
+    p_cot, n_cot = adjoint_ns(p.plan_pos, p.plan_neg, x, Vpn, Sp, Vmn, Sm, kb, native=nat)
     return _channels_adjoint(p, p_cot, n_cot)
 
 

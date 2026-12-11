@@ -180,6 +180,287 @@ auto lambda_binding() {
       .Attr<int64_t>("lmax");
 }
 
+// --------------------------------------------------------------------------- //
+// Half-grid contraction (the native counterpart of jht._recursion's synth_contract_eo /
+// synth_contract_ns and their adjoints).
+//
+// x holds the north-half colatitudes (with an equator ring, if any). Spin 0 has one
+// channel (nch = 1) and one recursion; spin s != 0 has the +s and -s channels (nch = 2), each
+// with its own recursion, run together. With par = (-1)^l, per order m and ring t:
+//   s == 0:  out[0][0] = sum_l c pref lambda          (F_total)
+//            out[0][1] = sum_l par c pref lambda      (F_signed)
+//   s != 0:  out[0][0] = sum_l cp pref lambda+        (Fp north)
+//            out[0][1] = sum_l par cp pref lambda-    (Fp south, before (-1)^m)
+//            out[1][0] = sum_l cm pref lambda-        (Fm north)
+//            out[1][1] = sum_l par cm pref lambda+    (Fm south, before (-1)^m)
+// The adjoint is the exact transpose: from V with the layout of out to b[ch][l]. As in jht,
+// synthesis multiplies the coefficients by pref_l and the adjoint the ring sums. Each order m is one task and owns its rows of the output,
+// so results do not depend on the thread count.
+// --------------------------------------------------------------------------- //
+constexpr int kBlock = 8;  // rings per block: one recursion state per ring
+
+// Recursion state of up to kBlock rings for one (m, spin). lam is the recursion's value without
+// pref_l (lambda for s == 0, d^l for s != 0): synthesis puts pref_l on the coefficients and
+// the adjoint applies it after the ring sum, as jht._recursion does.
+struct Lanes {
+  double p[kBlock], q[kBlock], lam[kBlock];
+  int scale[kBlock];
+
+  void start(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const double* x, int n) {
+    for (int i = 0; i < kBlock; ++i) {
+      q[i] = 0.0;
+      if (i < n) {
+        seed(sd, m, s, x[i], &p[i], &scale[i]);
+      } else {
+        p[i] = 0.0;
+        scale[i] = 0;
+      }
+      lam[i] = scale[i] == 0 ? p[i] : 0.0;
+    }
+  }
+
+  void step(const Coeffs& c, int64_t l, const double* x, int n) {
+    const double a = c.alpha[l], b = c.beta[l], g = c.gamma[l];
+    for (int i = 0; i < n; ++i) {
+      const double r = (a * x[i] + b) * p[i] - g * q[i];
+      q[i] = p[i];
+      p[i] = r;
+      if (std::fabs(r) > kBig) {
+        p[i] *= kSmall;
+        q[i] *= kSmall;
+        ++scale[i];
+      }
+      lam[i] = scale[i] == 0 ? p[i] : 0.0;
+    }
+  }
+};
+
+struct Shape {
+  int64_t B, nch, M, L1, T, spin, lmax;
+};
+
+// Synthesis of order m: coef (B, nch, M, L1) complex -> out (B, nch, 2, M, T) complex.
+void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const double* coef,
+             double* out) {
+  const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
+  Coeffs cp, cm;
+  cp.build(m, s, sh.lmax);
+  if (s != 0) cm.build(m, -s, sh.lmax);
+  const int64_t lmin = cp.lmin;
+  std::vector<double> acc(B * nch * 2 * 2 * kBlock);  // (b, ch, north/south, re/im, lane)
+  for (int64_t t0 = 0; t0 < T; t0 += kBlock) {
+    const int n = static_cast<int>(std::min<int64_t>(kBlock, T - t0));
+    const double* xb = x + t0;
+    std::fill(acc.begin(), acc.end(), 0.0);
+    Lanes lp, lm;
+    for (int64_t l = lmin; l <= sh.lmax; ++l) {
+      if (l == lmin) {
+        lp.start(sd[0], cp, m, s, xb, n);
+        if (s != 0) lm.start(sd[1], cm, m, -s, xb, n);
+      } else {
+        lp.step(cp, l, xb, n);
+        if (s != 0) lm.step(cm, l, xb, n);
+      }
+      const double par = (l & 1) ? -1.0 : 1.0, pref = cp.pref[l];
+      for (int64_t b = 0; b < B; ++b) {
+        if (s == 0) {
+          const double* c = coef + 2 * ((b * M + m) * L1 + l);
+          const double cr = c[0], ci = c[1], sr = par * cr, si = par * ci;  // pref = 1
+          double* a = acc.data() + b * 4 * kBlock;  // [ns][re/im][lane]
+          for (int i = 0; i < n; ++i) {
+            a[i] += cr * lp.lam[i];
+            a[kBlock + i] += ci * lp.lam[i];
+            a[2 * kBlock + i] += sr * lp.lam[i];
+            a[3 * kBlock + i] += si * lp.lam[i];
+          }
+        } else {
+          const double* c0 = coef + 2 * (((b * 2 + 0) * M + m) * L1 + l);
+          const double* c1 = coef + 2 * (((b * 2 + 1) * M + m) * L1 + l);
+          const double pr = c0[0] * pref, pi = c0[1] * pref, mr = c1[0] * pref, mi = c1[1] * pref;
+          double* a = acc.data() + b * 8 * kBlock;  // [ch][ns][re/im][lane]
+          for (int i = 0; i < n; ++i) {
+            const double up = lp.lam[i], um = lm.lam[i];
+            a[0 * kBlock + i] += pr * up;  // Fp north
+            a[1 * kBlock + i] += pi * up;
+            a[2 * kBlock + i] += par * pr * um;  // Fp south
+            a[3 * kBlock + i] += par * pi * um;
+            a[4 * kBlock + i] += mr * um;  // Fm north
+            a[5 * kBlock + i] += mi * um;
+            a[6 * kBlock + i] += par * mr * up;  // Fm south
+            a[7 * kBlock + i] += par * mi * up;
+          }
+        }
+      }
+    }
+    for (int64_t b = 0; b < B; ++b)
+      for (int64_t ch = 0; ch < nch; ++ch)
+        for (int ns = 0; ns < 2; ++ns) {
+          const double* a = acc.data() + ((b * nch + ch) * 2 + ns) * 2 * kBlock;
+          double* o = out + 2 * ((((b * nch + ch) * 2 + ns) * M + m) * T + t0);
+          for (int i = 0; i < n; ++i) {
+            o[2 * i] = a[i];
+            o[2 * i + 1] = a[kBlock + i];
+          }
+        }
+  }
+}
+
+// Adjoint of order m: V (B, nch, 2, M, T) complex -> out (B, nch, M, L1) complex.
+void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const double* V,
+               double* out) {
+  const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
+  Coeffs cp, cm;
+  cp.build(m, s, sh.lmax);
+  if (s != 0) cm.build(m, -s, sh.lmax);
+  const int64_t lmin = cp.lmin;
+  std::vector<double> sum(B * nch * L1 * 2, 0.0);  // (b, ch, l, re/im), before pref
+  std::vector<double> v(B * nch * 2 * 2 * kBlock);  // (b, ch, ns, re/im, lane)
+  for (int64_t t0 = 0; t0 < T; t0 += kBlock) {
+    const int n = static_cast<int>(std::min<int64_t>(kBlock, T - t0));
+    const double* xb = x + t0;
+    std::fill(v.begin(), v.end(), 0.0);
+    for (int64_t b = 0; b < B; ++b)
+      for (int64_t ch = 0; ch < nch; ++ch)
+        for (int ns = 0; ns < 2; ++ns) {
+          const double* src = V + 2 * ((((b * nch + ch) * 2 + ns) * M + m) * T + t0);
+          double* d = v.data() + ((b * nch + ch) * 2 + ns) * 2 * kBlock;
+          for (int i = 0; i < n; ++i) {
+            d[i] = src[2 * i];
+            d[kBlock + i] = src[2 * i + 1];
+          }
+        }
+    Lanes lp, lm;
+    for (int64_t l = lmin; l <= sh.lmax; ++l) {
+      if (l == lmin) {
+        lp.start(sd[0], cp, m, s, xb, n);
+        if (s != 0) lm.start(sd[1], cm, m, -s, xb, n);
+      } else {
+        lp.step(cp, l, xb, n);
+        if (s != 0) lm.step(cm, l, xb, n);
+      }
+      const double par = (l & 1) ? -1.0 : 1.0;
+      for (int64_t b = 0; b < B; ++b) {
+        if (s == 0) {
+          const double* w = v.data() + b * 4 * kBlock;  // [ns][re/im][lane]
+          double re = 0.0, im = 0.0;
+          for (int i = 0; i < n; ++i) {
+            const double u = lp.lam[i];
+            re += u * (w[i] + par * w[2 * kBlock + i]);
+            im += u * (w[kBlock + i] + par * w[3 * kBlock + i]);
+          }
+          double* o = sum.data() + 2 * (b * L1 + l);
+          o[0] += re;
+          o[1] += im;
+        } else {
+          const double* w = v.data() + b * 8 * kBlock;  // [ch][ns][re/im][lane]
+          double pr = 0.0, pi = 0.0, mr = 0.0, mi = 0.0;
+          for (int i = 0; i < n; ++i) {
+            const double up = lp.lam[i], um = lm.lam[i];
+            pr += up * w[i] + par * um * w[2 * kBlock + i];             // lam+ Vpn + par lam- Sp
+            pi += up * w[kBlock + i] + par * um * w[3 * kBlock + i];
+            mr += um * w[4 * kBlock + i] + par * up * w[6 * kBlock + i];  // lam- Vmn + par lam+ Sm
+            mi += um * w[5 * kBlock + i] + par * up * w[7 * kBlock + i];
+          }
+          double* o0 = sum.data() + 2 * ((b * 2 + 0) * L1 + l);
+          double* o1 = sum.data() + 2 * ((b * 2 + 1) * L1 + l);
+          o0[0] += pr;
+          o0[1] += pi;
+          o1[0] += mr;
+          o1[1] += mi;
+        }
+      }
+    }
+  }
+  for (int64_t b = 0; b < B; ++b)
+    for (int64_t ch = 0; ch < nch; ++ch) {
+      double* o = out + 2 * ((b * nch + ch) * M + m) * L1;
+      const double* src = sum.data() + 2 * (b * nch + ch) * L1;
+      for (int64_t l = 0; l < L1; ++l) {
+        const double pref = l < lmin ? 0.0 : cp.pref[l];
+        o[2 * l] = pref * src[2 * l];
+        o[2 * l + 1] = pref * src[2 * l + 1];
+      }
+    }
+}
+
+using SeedArg = ffi::Buffer<ffi::F64, 1>;
+using PowArg = ffi::Buffer<ffi::S64, 1>;
+
+ffi::Error check_seeds(int64_t M, const SeedArg& a, const SeedArg& b, const PowArg& c,
+                       const PowArg& d) {
+  if (a.dimensions()[0] != M || b.dimensions()[0] != M || c.dimensions()[0] != M ||
+      d.dimensions()[0] != M)
+    return ffi::Error::InvalidArgument("seed vectors must have lmax + 1 entries");
+  return ffi::Error::Success();
+}
+
+ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
+                     ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
+                     PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                     ffi::ResultBuffer<ffi::C128, 5> out, int64_t spin, int64_t lmax) {
+  const auto cd = coef.dimensions();
+  const Shape sh{cd[0], cd[1], cd[2], cd[3], x.dimensions()[0], spin, lmax};
+  if (spin < 0 || spin > 3) return ffi::Error::InvalidArgument("spin must be 0 .. 3");
+  if (sh.nch != (spin == 0 ? 1 : 2) || sh.M != lmax + 1 || sh.L1 != lmax + 1)
+    return ffi::Error::InvalidArgument("coefficients must be (B, 1 or 2, lmax + 1, lmax + 1)");
+  const auto od = out->dimensions();
+  if (od[0] != sh.B || od[1] != sh.nch || od[2] != 2 || od[3] != sh.M || od[4] != sh.T)
+    return ffi::Error::InvalidArgument("output must be (B, nch, 2, lmax + 1, len(x))");
+  if (auto e = check_seeds(sh.M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
+  if (auto e = check_seeds(sh.M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
+  const Seeds sd[2] = {{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
+                       {sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data()}};
+  const auto* c = reinterpret_cast<const double*>(coef.typed_data());
+  auto* o = reinterpret_cast<double*>(out->typed_data());
+  const double* xv = x.typed_data();
+  parallel_for(pool, sh.M, [&](int64_t m) { synth_m(sd, sh, m, xv, c, o); });
+  return ffi::Error::Success();
+}
+
+ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
+                       ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
+                       PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                       ffi::ResultBuffer<ffi::C128, 4> out, int64_t spin, int64_t lmax) {
+  const auto vd = V.dimensions();
+  const Shape sh{vd[0], vd[1], vd[3], lmax + 1, x.dimensions()[0], spin, lmax};
+  if (spin < 0 || spin > 3) return ffi::Error::InvalidArgument("spin must be 0 .. 3");
+  if (sh.nch != (spin == 0 ? 1 : 2) || vd[2] != 2 || sh.M != lmax + 1 || vd[4] != sh.T)
+    return ffi::Error::InvalidArgument("data must be (B, 1 or 2, 2, lmax + 1, len(x))");
+  const auto od = out->dimensions();
+  if (od[0] != sh.B || od[1] != sh.nch || od[2] != sh.M || od[3] != sh.L1)
+    return ffi::Error::InvalidArgument("output must be (B, nch, lmax + 1, lmax + 1)");
+  if (auto e = check_seeds(sh.M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
+  if (auto e = check_seeds(sh.M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
+  const Seeds sd[2] = {{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
+                       {sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data()}};
+  const auto* v = reinterpret_cast<const double*>(V.typed_data());
+  auto* o = reinterpret_cast<double*>(out->typed_data());
+  const double* xv = x.typed_data();
+  parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m(sd, sh, m, xv, v, o); });
+  return ffi::Error::Success();
+}
+
+template <int RankIn, int RankOut>
+auto contract_binding() {
+  return ffi::Ffi::Bind()
+      .Ctx<ffi::ThreadPool>()
+      .template Arg<ffi::Buffer<ffi::C128, RankIn>>()
+      .template Arg<ffi::Buffer<ffi::F64, 1>>()
+      .template Arg<SeedArg>()
+      .template Arg<SeedArg>()
+      .template Arg<PowArg>()
+      .template Arg<PowArg>()
+      .template Arg<SeedArg>()
+      .template Arg<SeedArg>()
+      .template Arg<PowArg>()
+      .template Arg<PowArg>()
+      .template Ret<ffi::Buffer<ffi::C128, RankOut>>()
+      .template Attr<int64_t>("spin")
+      .template Attr<int64_t>("lmax");
+}
+
 }  // namespace
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_legendre_lambda, LambdaImpl, lambda_binding());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_legendre_synth, SynthImpl, (contract_binding<4, 5>()));
+XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_legendre_adjoint, AdjointImpl, (contract_binding<5, 4>()));

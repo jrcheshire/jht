@@ -18,6 +18,15 @@ import jht  # noqa: E402
 from jht import _recursion as R  # noqa: E402
 from jht import healpix  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _jax_backend():
+    """The l-block applies to the JAX contraction only: pinned to the JAX implementation (the native one has its own tests)."""
+    old = jht.get_backend()
+    jht.set_backend("jax")
+    yield
+    jht.set_backend(old)
+
 TOL = 1e-13  # a-priori: summation reordering only (lambda rows are identical)
 TOL_T = 1e-12  # transform level (FFTs / packing on top)
 LMAX = 40

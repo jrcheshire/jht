@@ -24,6 +24,15 @@ import pytest  # noqa: E402
 
 import jht  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _jax_backend():
+    """Stored tables are read by the JAX contraction only: pinned to the JAX implementation (the native one has its own tests)."""
+    old = jht.get_backend()
+    jht.set_backend("jax")
+    yield
+    jht.set_backend(old)
+
 pytestmark = pytest.mark.filterwarnings("ignore:jht. lmax=.*exceeds the HEALPix band-limit")
 
 ALG_TOL = 1e-12  # a-priori: same values, same contraction order

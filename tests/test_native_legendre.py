@@ -144,3 +144,246 @@ def test_lambda_rejects_bad_arguments():
         _native_legendre.lambda_table(np.zeros(3), [0], 4, 8)
     with pytest.raises(Exception):
         _native_legendre.lambda_table(np.zeros(3), [9], 0, 8)  # m > lmax: the kernel refuses
+
+
+# --------------------------------------------------------------------------- #
+# The half-grid contraction (synthesis / adjoint kernels) and the transforms built on it.
+#
+# CONTRACT_TOL = 1e-12 of the largest output against the JAX contraction, on the grids the
+# transforms use (HEALPix north half with the equator, Clenshaw-Curtis north half); ADJ_TOL =
+# 1e-14 for the transpose identity on the scale sum |f| |v| of its rounding. A batch is one
+# kernel call that loops over its members with the same arithmetic as a single call, so batch
+# and loop agree bitwise, as do repeated calls (each order m is one task).
+# --------------------------------------------------------------------------- #
+import contextlib  # noqa: E402
+import warnings  # noqa: E402
+
+import jax.numpy as jnp  # noqa: E402
+
+import jht  # noqa: E402
+from jht import offgrid  # noqa: E402
+from jht._recursion import build_recursion_plan  # noqa: E402
+from jht.healpix import RingInfo, alm_size  # noqa: E402
+
+CONTRACT_TOL = 1e-12
+ADJ_TOL = 1e-14
+
+
+@contextlib.contextmanager
+def backend(name):
+    old = jht.get_backend()
+    jht.set_backend(name)
+    try:
+        yield
+    finally:
+        jht.set_backend(old)
+
+
+def _rel(a, b):
+    return float(jnp.max(jnp.abs(jnp.asarray(a) - jnp.asarray(b))) / jnp.max(jnp.abs(jnp.asarray(b))))
+
+
+def _half_grid(kind, lmax, spin):
+    if kind == "healpix":
+        nside = (lmax + 1) * 2 // 3  # lmax = 1.5 nside - 1
+        return RingInfo(nside).z[: 2 * nside]
+    p = offgrid._prepare(lmax, spin, 1e-10)
+    return p.x_cc[: p.t_half]
+
+
+GEOMETRIES = [("healpix", 11, 0), ("healpix", 23, 0), ("healpix", 47, 2), ("healpix", 23, 2),
+              ("cc", 12, 0), ("cc", 23, 1), ("cc", 30, 2), ("cc", 31, 3)]
+
+
+def _random(rng, *shape):
+    return jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
+
+
+def _contract_args(kind, lmax, spin, seed=0):
+    from jht import _native_legendre as NL
+
+    x = _half_grid(kind, lmax, spin)
+    rng = np.random.default_rng(seed)
+    M, T = lmax + 1, x.shape[0]
+    plans = (build_recursion_plan(x, spin, lmax), build_recursion_plan(x, -spin, lmax))
+    if spin == 0:
+        def synth(c, native):
+            return NL.synth_eo(plans[0], jnp.asarray(x), c[0], native=native)
+
+        def adj(V, native):
+            return (NL.adjoint_eo(plans[0], jnp.asarray(x), *V, native=native),)
+
+        return synth, adj, [_random(rng, M, M)], [_random(rng, M, T) for _ in range(2)]
+
+    def synth(c, native):
+        return NL.synth_ns(*plans, jnp.asarray(x), *c, native=native)
+
+    def adj(V, native):
+        return NL.adjoint_ns(*plans, jnp.asarray(x), *V, native=native)
+
+    return synth, adj, [_random(rng, M, M) for _ in range(2)], [_random(rng, M, T) for _ in range(4)]
+
+
+@pytest.mark.parametrize("kind,lmax,spin", GEOMETRIES)
+def test_contraction_matches_jax(kind, lmax, spin):
+    synth, adj, c, V = _contract_args(kind, lmax, spin)
+    for got, want in zip(synth(c, True), synth(c, False)):
+        assert _rel(got, want) <= CONTRACT_TOL
+    for got, want in zip(adj(V, True), adj(V, False)):
+        assert _rel(got, want) <= CONTRACT_TOL
+
+
+@pytest.mark.parametrize("kind,lmax,spin", GEOMETRIES)
+def test_contraction_transpose_identity(kind, lmax, spin):
+    synth, adj, c, V = _contract_args(kind, lmax, spin, seed=1)
+    F, G = synth(c, True), adj(V, True)
+    lhs = sum(jnp.sum(f * v) for f, v in zip(F, V))
+    rhs = sum(jnp.sum(ci * g) for ci, g in zip(c, G))
+    scale = sum(jnp.sum(jnp.abs(f) * jnp.abs(v)) for f, v in zip(F, V))
+    assert float(jnp.abs(lhs - rhs) / scale) <= ADJ_TOL
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_contraction_batch_and_repeat_bitwise(spin):
+    from jht import _native_legendre as NL
+
+    lmax, x = 23, _half_grid("healpix", 23, spin)
+    kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x))
+    rng = np.random.default_rng(2)
+    nch, M, T = (1 if spin == 0 else 2), lmax + 1, x.shape[0]
+    c = _random(rng, 3, nch, M, M)
+    V = _random(rng, 3, nch, 2, M, T)
+    synth = jax.vmap(lambda ci: NL.synth_p.bind(ci, **kw))
+    adj = jax.vmap(lambda Vi: NL.adj_p.bind(Vi, **kw))
+    Fb, Gb = synth(c), adj(V)
+    for b in range(3):
+        assert bool(jnp.all(Fb[b] == NL.synth_p.bind(c[b], **kw)))
+        assert bool(jnp.all(Gb[b] == NL.adj_p.bind(V[b], **kw)))
+    assert bool(jnp.all(synth(c) == Fb)) and bool(jnp.all(adj(V) == Gb))
+
+
+def test_contraction_lmax_below_spin_is_zero():
+    synth, adj, c, V = _contract_args("healpix", 1, 2)  # no order is active: lmin = 2 > lmax
+    assert all(not bool(jnp.any(f)) for f in synth(c, True))
+    assert all(not bool(jnp.any(g)) for g in adj(V, True))
+
+
+def test_fallback_lowering_matches_native():
+    """The JAX contraction the primitives lower to off CPU, checked on CPU."""
+    from jht import _native_legendre as NL
+
+    for spin in (0, 2):
+        lmax, x = 23, _half_grid("healpix", 23, spin)
+        kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x))
+        rng = np.random.default_rng(3)
+        nch, M, T = (1 if spin == 0 else 2), lmax + 1, x.shape[0]
+        c, V = _random(rng, 2, nch, M, M), _random(rng, 2, nch, 2, M, T)
+        assert _rel(NL._synth_jax(c, **kw), NL.synth_p.bind(c, **kw)) <= CONTRACT_TOL
+        assert _rel(NL._adj_jax(V, **kw), NL.adj_p.bind(V, **kw)) <= CONTRACT_TOL
+
+
+def _alm(rng, lmax, spin):
+    shape = (alm_size(lmax),) if spin == 0 else (2, alm_size(lmax))
+    return _random(rng, *shape)
+
+
+def _maps(rng, nside, spin):
+    shape = (12 * nside**2,) if spin == 0 else (2, 12 * nside**2)
+    return jnp.asarray(rng.standard_normal(shape))
+
+
+@pytest.mark.parametrize("nside,lmax", [(16, 23), (32, 47)])
+@pytest.mark.parametrize("spin", [0, 2])
+def test_transforms_native_vs_jax(nside, lmax, spin):
+    rng = np.random.default_rng(4)
+    a, m = _alm(rng, lmax, spin), _maps(rng, nside, spin)
+    out = {}
+    for name in ("native", "jax"):
+        with backend(name):
+            out[name] = (jht.synthesis(a, nside, lmax, spin),
+                         jht.adjoint_synthesis(m, nside, lmax, spin),
+                         jht.analysis(m, nside, lmax, spin))
+    for got, want in zip(out["native"], out["jax"]):
+        assert _rel(got, want) <= CONTRACT_TOL
+
+
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
+def test_offgrid_harmonic_stage_native_vs_jax(spin):
+    lmax = 30
+    rng = np.random.default_rng(5)
+    p = offgrid._prepare(lmax, spin, 1e-10)
+    a = _alm(rng, lmax, spin)
+    out = {}
+    for name in ("native", "jax"):
+        with backend(name):
+            F = offgrid._alm_to_Fkm(p, a)
+            out[name] = (F, offgrid._Fkm_to_alm(p, F))
+    for got, want in zip(out["native"], out["jax"]):
+        assert _rel(got, want) <= CONTRACT_TOL
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_derivatives_native_vs_jax(spin):
+    """grad (reverse), jvp (forward) and a scanned reverse pass through the native kernels."""
+    nside, lmax = 16, 23
+    rng = np.random.default_rng(6)
+    a, da, m = _alm(rng, lmax, spin), _alm(rng, lmax, spin), _maps(rng, nside, spin)
+    w = jnp.asarray(rng.standard_normal(m.shape))
+
+    def loss(a):
+        return jnp.sum(w * jht.synthesis(a, nside, lmax, spin)) + jnp.sum(
+            jnp.abs(jht.synthesis(a, nside, lmax, spin)) ** 2)
+
+    def scanned(a):  # reverse mode through a scan of transforms (the lax.map pattern)
+        return jnp.sum(jax.lax.map(lambda s: jnp.sum(jht.synthesis(s * a, nside, lmax, spin) ** 2),
+                                   jnp.arange(1.0, 3.0)))
+
+    out = {}
+    for name in ("native", "jax"):
+        with backend(name):
+            out[name] = (jax.grad(loss)(a),
+                         jax.jvp(lambda v: jht.adjoint_synthesis(v, nside, lmax, spin), (m,), (m,))[1],
+                         jax.jvp(lambda b: jht.synthesis(b, nside, lmax, spin), (a,), (da,))[1],
+                         jax.grad(scanned)(a))
+    for got, want in zip(out["native"], out["jax"]):
+        assert _rel(got, want) <= CONTRACT_TOL
+
+
+def test_backend_switch_takes_effect_after_compiling():
+    a = jnp.zeros(alm_size(23), jnp.complex128)
+
+    def jaxpr():
+        return str(jax.make_jaxpr(lambda a: jht.synthesis(a, 16, 23, 0))(a))
+
+    with backend("jax"):
+        assert "jht_native_legendre_synth" not in jaxpr()
+    with backend("native"):
+        assert "jht_native_legendre_synth" in jaxpr()
+    with backend("jax"):
+        assert "jht_native_legendre_synth" not in jaxpr()
+
+
+def test_stored_tables_unused_natively_warn_once():
+    from jht import healpix
+
+    rng = np.random.default_rng(7)
+    a = _alm(rng, 23, 0)
+    tables = jht.legendre_tables(16, 23, 0)
+    healpix._warned_tables_unused.clear()
+    with backend("native"):
+        with pytest.warns(UserWarning, match="does not read stored tables"):
+            got = jht.synthesis(a, 16, 23, 0, tables=tables)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            jht.synthesis(a, 16, 23, 0, tables=tables)  # once per process
+        assert _rel(got, jht.synthesis(a, 16, 23, 0)) == 0.0
+
+
+def test_lowering_for_other_platforms():
+    a = jnp.zeros((2, alm_size(23)), jnp.complex128)
+    f = jax.jit(lambda a: jht.synthesis(a, 16, 23, 2))
+    with backend("native"):
+        traced = f.trace(a)
+        assert "jht_legendre_synth" in traced.lower(lowering_platforms=("cpu",)).as_text()
+        assert "jht_legendre_synth" not in traced.lower(lowering_platforms=("cuda",)).as_text()
+        traced.lower(lowering_platforms=("cpu", "cuda"))  # every branch lowers everywhere

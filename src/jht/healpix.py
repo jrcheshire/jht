@@ -43,17 +43,15 @@ from ._azimuth import (
     get_azimuth_fft_mode,
     get_cap_chunk,
 )
+from . import _backend
+from ._native_legendre import adjoint_eo, adjoint_ns, synth_eo, synth_ns
 from ._recursion import (
-    adjoint_contract_eo,
-    adjoint_contract_ns,
     _fold_np,
     build_recursion_plan,
     get_ell_block,
     lambda_blocks_one,
     lambda_blocks_two,
     resolve_ell_block,
-    synth_contract_eo,
-    synth_contract_ns,
 )
 
 
@@ -216,12 +214,15 @@ def _prepare(
     fft_mode: str = "unrolled",
     ell_block: int | str = "auto",
     cap_chunk: int | str = "auto",
+    native: bool = False,
 ) -> _Prepared:
-    # ``fft_mode``, ``ell_block`` and ``cap_chunk`` are part of the cache key: :func:`synthesis` /
-    # :func:`adjoint_synthesis` read the process-global azimuth mode / l-block / cap chunk and forward
-    # them here, so flipping one compiles a fresh kernel (both variants coexist) rather than silently returning a
-    # stale one.  Do NOT read the global inside this cached body -- that is the
-    # ``jax_enable_x64`` hazard below (a global read here is invisible to the key).
+    # ``fft_mode``, ``ell_block``, ``cap_chunk`` and ``native`` are part of the cache key:
+    # :func:`synthesis` / :func:`adjoint_synthesis` read the process-global azimuth mode / l-block /
+    # cap chunk / backend and forward them here, so flipping one compiles a fresh kernel (both
+    # variants coexist) rather than silently returning a stale one.  Do NOT read the global inside
+    # this cached body -- that is the ``jax_enable_x64`` hazard below (a global read here is
+    # invisible to the key).  ``native``: the Legendre contraction runs the native CPU kernels on
+    # CPU (``jht._native_legendre``; other platforms keep the JAX contraction).
     if spin not in (0, 2):
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
     # lru_cache => each warning fires once per (nside, lmax, spin), not per call.
@@ -316,7 +317,7 @@ def _prepare(
 
         @jax.jit
         def synth(alm, lam):
-            Ftot, Fsig = synth_contract_eo(plan, x_half, tri_to_dense(alm), ell_block, lam)
+            Ftot, Fsig = synth_eo(plan, x_half, tri_to_dense(alm), ell_block, lam, native=native)
             G = build_full(Ftot, Fsig) * phase_table()  # (M, nrings)
             cols = [jnp.real(cap_synth(cap_plan, G, G))] if looped else []
             for g in azimuth_groups:
@@ -341,7 +342,7 @@ def _prepare(
                 cols.append((fr[:, g.g_plus] * ph).T)  # (M, n_g)
             V = jnp.concatenate(cols, axis=1)[:, ring_to_col]  # (M, nrings), one gather
             Vn, Vs = fold_south(V)
-            return dense_to_tri(adjoint_contract_eo(plan, x_half, Vn, Vs, ell_block, lam))
+            return dense_to_tri(adjoint_eo(plan, x_half, Vn, Vs, ell_block, lam, native=native))
 
         return _Prepared(_opaque(synth), _opaque(adj))
 
@@ -352,8 +353,8 @@ def _prepare(
     def synth2(alm2d, lam):  # (2, K) -> (2, npix)
         aE = tri_to_dense(alm2d[0])
         aB = tri_to_dense(alm2d[1])
-        FpN, FpS, FmN, FmS = synth_contract_ns(
-            plan_p, plan_m, x_half, -(aE + 1j * aB), -(aE - 1j * aB), ell_block, lam
+        FpN, FpS, FmN, FmS = synth_ns(
+            plan_p, plan_m, x_half, -(aE + 1j * aB), -(aE - 1j * aB), ell_block, lam, native=native
         )
         phase = phase_table()
         Fp = build_full(FpN, FpS) * phase
@@ -390,8 +391,8 @@ def _prepare(
         Vm = jnp.concatenate(colsm, axis=1)[:, ring_to_col]
         Vpn, Sp = fold_south(Vp)
         Vmn, Sm = fold_south(Vm)
-        p2, m2 = adjoint_contract_ns(
-            plan_p, plan_m, x_half, Vpn, Sp, Vmn, Sm, ell_block, lam
+        p2, m2 = adjoint_ns(
+            plan_p, plan_m, x_half, Vpn, Sp, Vmn, Sm, ell_block, lam, native=native
         )
         aE = 0.5 * (-p2 - m2)
         aB = 0.5 * (1j * p2 - 1j * m2)
@@ -504,6 +505,24 @@ def _under_jit() -> bool:
     return bool(f()) if f is not None else False
 
 
+_warned_tables_unused: list[bool] = []
+
+
+def _native_for(what: str, tables: Any) -> bool:
+    """Whether the transform's Legendre contraction runs natively (:mod:`jht._backend`); warns
+    once per process when stored ``tables`` go unused (native on a CPU default device)."""
+    native = _backend.use_native_legendre(what)
+    if native and tables is not None and jax.default_backend() == "cpu" and not _warned_tables_unused:
+        _warned_tables_unused.append(True)
+        warnings.warn(
+            "jht: the native CPU Legendre contraction recomputes the recursion and does not "
+            "read stored tables (tables=); they are used only by the JAX implementation "
+            '(jht.set_backend("jax"), or off CPU).',
+            stacklevel=3,
+        )
+    return native
+
+
 def _lam_arg(tables: Any, nside: int, lmax: int, spin: int):
     """Validate ``tables`` for one transform; return the contraction's ``lam`` argument."""
     if tables is None:
@@ -554,7 +573,10 @@ def synthesis(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> jax.
             "(a wrong-size alm would otherwise be silently clamped by the gather)"
         )
     lam = _lam_arg(tables, nside, lmax, spin)
-    prep = _prepare(nside, lmax, spin, get_azimuth_fft_mode(), get_ell_block(), get_cap_chunk())
+    native = _native_for("synthesis", tables)
+    prep = _prepare(
+        nside, lmax, spin, get_azimuth_fft_mode(), get_ell_block(), get_cap_chunk(), native
+    )
     return prep.synth(alm, lam)
 
 
@@ -582,5 +604,8 @@ def adjoint_synthesis(m, nside: int, lmax: int, spin: int = 0, *, tables=None) -
             "(a wrong-size map would otherwise be silently clamped by the gather)"
         )
     lam = _lam_arg(tables, nside, lmax, spin)
-    prep = _prepare(nside, lmax, spin, get_azimuth_fft_mode(), get_ell_block(), get_cap_chunk())
+    native = _native_for("adjoint_synthesis", tables)
+    prep = _prepare(
+        nside, lmax, spin, get_azimuth_fft_mode(), get_ell_block(), get_cap_chunk(), native
+    )
     return prep.adj(m, lam)
