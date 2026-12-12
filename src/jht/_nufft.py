@@ -116,6 +116,7 @@ class NufftPlan(NamedTuple):
     mbins: np.ndarray  # (Nm,)  centered modes mod nm
     fill_src: np.ndarray  # (nk*nm,) gather index: oversampled cell -> source mode in c.ravel()
     fill_mask: np.ndarray  # (nk*nm,) True where a centered mode lands on this cell
+    fill_src_t: np.ndarray  # (nk*nm,) the same gather into modes laid out (Nm, Nk)
 
 
 @lru_cache(maxsize=None)
@@ -135,12 +136,14 @@ def nufft_plan(Nk: int, Nm: int, eps: float) -> NufftPlan:
         raise ValueError("NUFFT grid-build indices collide; gather build invalid")
     flat = np.full(nk * nm, -1, dtype=np.int64)
     flat[dest] = np.arange(Nk * Nm)
+    flat_t = np.full(nk * nm, -1, dtype=np.int64)
+    flat_t[dest] = (np.arange(Nm)[None, :] * Nk + np.arange(Nk)[:, None]).ravel()
     return NufftPlan(
         Nk, Nm, nk, nm, W, bk, bm,
         _correction(Nk, nk, W, bk),
         _correction(Nm, nm, W, bm),
         kbins, mbins,
-        np.where(flat >= 0, flat, 0), flat >= 0,
+        np.where(flat >= 0, flat, 0), flat >= 0, np.where(flat_t >= 0, flat_t, 0),
     )
 
 
@@ -170,27 +173,37 @@ def _stencil(coord, n: int, W: int, beta: float):
     return ell % n, w
 
 
-def _modes_to_grid(plan: NufftPlan, coeffs):
+def _modes_to_grid(plan: NufftPlan, coeffs, *, theta_last: bool = False):
     """Centered modes ``(Nk, Nm)`` -> the oversampled spatial grid ``(nk, nm)``.
 
     Deconvolves by the kernel's Fourier transform, places the modes on the oversampled
     grid and inverse-FFTs (unnormalized): ``g[a, b] = sum_{k,m} c[k,m] e^{2 pi i (ka/nk + mb/nm)}``
-    with ``c = coeffs / corr``.  Hermitian adjoint: :func:`_grid_to_modes`.
+    with ``c = coeffs / corr``.  With ``theta_last`` the modes come as ``(Nm, Nk)``, the
+    layout whose producer FFTs along the last axis; the gather that builds the grid reads
+    them in either layout.  Hermitian adjoint: :func:`_grid_to_modes`.
     """
-    c = coeffs / jnp.asarray(plan.corr_k)[:, None] / jnp.asarray(plan.corr_m)[None, :]
+    ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
+    if theta_last:
+        c, src = coeffs / ck[None, :] / cm[:, None], plan.fill_src_t
+    else:
+        c, src = coeffs / ck[:, None] / cm[None, :], plan.fill_src
     # Build the oversampled grid by a GATHER (the inverse fill index lives in the plan),
     # not an fp64/complex `.at[].set` scatter, which is ~10^4x slower on GPU.
     C = jnp.where(
-        jnp.asarray(plan.fill_mask), c.ravel()[jnp.asarray(plan.fill_src)], 0.0 + 0.0j
+        jnp.asarray(plan.fill_mask), c.ravel()[jnp.asarray(src)], 0.0 + 0.0j
     ).reshape(plan.nk, plan.nm)
     return jnp.fft.ifft2(C) * (plan.nk * plan.nm)
 
 
-def _grid_to_modes(plan: NufftPlan, g):
-    """Hermitian adjoint of :func:`_modes_to_grid`: oversampled grid -> centered modes."""
+def _grid_to_modes(plan: NufftPlan, g, *, theta_last: bool = False):
+    """Hermitian adjoint of :func:`_modes_to_grid`: oversampled grid -> centered modes,
+    ``(Nk, Nm)`` or with ``theta_last`` ``(Nm, Nk)``."""
     C = jnp.fft.fft2(g)
-    cc = C[jnp.asarray(plan.kbins)[:, None], jnp.asarray(plan.mbins)[None, :]]
-    return cc / jnp.asarray(plan.corr_k)[:, None] / jnp.asarray(plan.corr_m)[None, :]
+    ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
+    kb, mb = jnp.asarray(plan.kbins), jnp.asarray(plan.mbins)
+    if theta_last:
+        return C[kb[None, :], mb[:, None]] / ck[None, :] / cm[:, None]
+    return C[kb[:, None], mb[None, :]] / ck[:, None] / cm[None, :]
 
 
 def _stencil_sum(wk, wm, gg):
@@ -323,17 +336,19 @@ def _spread_points_jax(plan: NufftPlan, vals, x, y):
     )
 
 
-def nufft2d2(plan: NufftPlan, coeffs, x, y):
+def nufft2d2(plan: NufftPlan, coeffs, x, y, *, theta_last: bool = False):
     """Type-2: ``f_j = sum_{k,m} coeffs[k,m] exp(i(k x_j + m y_j))``.
 
-    ``coeffs`` (Nk, Nm) complex (centered modes); ``x, y`` (Npts,) on ``[0,2pi)``.
+    ``coeffs`` (Nk, Nm) complex (centered modes; ``(Nm, Nk)`` with ``theta_last``);
+    ``x, y`` (Npts,) on ``[0,2pi)``.
     """
-    return _interp_points(plan, _modes_to_grid(plan, coeffs), x, y)
+    return _interp_points(plan, _modes_to_grid(plan, coeffs, theta_last=theta_last), x, y)
 
 
-def nufft2d1(plan: NufftPlan, vals, x, y):
-    """Type-1: ``coeffs[k,m] = sum_j vals_j exp(-i(k x_j + m y_j))`` -- transpose of type-2."""
-    return _grid_to_modes(plan, _spread_points(plan, vals, x, y))
+def nufft2d1(plan: NufftPlan, vals, x, y, *, theta_last: bool = False):
+    """Type-1: ``coeffs[k,m] = sum_j vals_j exp(-i(k x_j + m y_j))`` -- transpose of type-2
+    (``(Nm, Nk)`` with ``theta_last``)."""
+    return _grid_to_modes(plan, _spread_points(plan, vals, x, y), theta_last=theta_last)
 
 
 # --------------------------------------------------------------------------- #

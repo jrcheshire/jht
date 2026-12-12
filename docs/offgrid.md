@@ -82,7 +82,10 @@ arXiv:2304.10431), clean-roomed in pure JAX. Per helicity component:
    recursions run together (`synth_contract_ns`; spin 0 needs one, `synth_contract_eo`).
 2. **DFS θ-extension** (`→ 2D Fourier coefficients F(k,m)`): extend θ from `[0,π]`
    to `[0,2π)` (the double-Fourier-sphere doubling, `2·ntheta_s−2` samples) with the
-   spin parity `_sf̃(2π−θ,φ) = (−1)^s _sf(θ,φ+π)`, then FFT in θ.
+   spin parity `_sf̃(2π−θ,φ) = (−1)^s _sf(θ,φ+π)`, then FFT in θ. The array is laid
+   out `(m, θ)` so the FFT runs along its last axis (on CPU, XLA's FFT along a leading
+   axis transposes around the transform); the NUFFT reads this layout through the gather
+   index that builds its oversampled grid.
 3. **2D type-2 NUFFT** (`F(k,m) → field at (θ_j,φ_j)`): grid-correct (deconvolve by
    the kernel FT), zero-pad to the σ-oversampled grid, IFFT2, then **ES-kernel**
    (`exp(β(√(1−(2t/W)²)−1))`, Barnett+ 2019) separable interpolation onto the

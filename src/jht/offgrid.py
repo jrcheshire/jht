@@ -52,8 +52,6 @@ class _OffgridPrep(NamedTuple):
     sign_mpos: np.ndarray  # (lmax+1, 1) (-1)^m, m = 0..lmax: the south reflection parity
     nplan: NufftPlan
     sign_m: np.ndarray  # (2lmax+1,) DFS parity (-1)^m * (-1)^s over m=-lmax..lmax
-    south_i: np.ndarray  # (ntheta_d - ntheta_s,) doubled-grid south indices
-    refl: np.ndarray  # their reflected north indices
     gather: np.ndarray  # tri<->dense index maps
     valid: np.ndarray
     pack: np.ndarray  # dense.ravel() -> tri gather index (dense_to_tri)
@@ -84,12 +82,10 @@ def _prepare(lmax: int, spin: int, epsilon: float) -> _OffgridPrep:
     nplan = nufft_plan(ntheta_d, 2 * lmax + 1, epsilon)
     mvals = np.arange(-lmax, lmax + 1)
     sign_m = ((-1.0) ** np.abs(mvals)) * ((-1.0) ** spin)
-    south_i = np.arange(ntheta_s, ntheta_d)
-    refl = ntheta_d - south_i
     gather, valid, pack = _tri_dense_maps(lmax)
     return _OffgridPrep(
         lmax, spin, 1 if spin == 0 else 2, ntheta_s, ntheta_d, x_cc, t_half,
-        plan_pos, plan_neg, ((-1.0) ** np.arange(lmax + 1))[:, None], nplan, sign_m, south_i, refl,
+        plan_pos, plan_neg, ((-1.0) ** np.arange(lmax + 1))[:, None], nplan, sign_m,
         gather, valid, pack, alm_metric_weight(lmax),
     )
 
@@ -129,29 +125,31 @@ def _channels_adjoint(p: _OffgridPrep, p_cot, n_cot):
 
 
 def _coeffs_to_Fkm(p: _OffgridPrep, Cpos, Cneg):
-    """+spin / -spin per-m field coeffs (m>=0) -> DFS-extended 2D Fourier coeffs F(k,m)."""
+    """+spin / -spin per-m field coeffs (m>=0) -> DFS-extended 2D Fourier coeffs F(k,m),
+    laid out ``(2 lmax + 1, ntheta_d)``: m rows, theta modes last.
+
+    The theta FFT runs along the last axis: XLA's CPU FFT along a leading axis transposes
+    around the transform, 4-20x the time; the NUFFT grid build reads this layout through
+    its gather index (``theta_last``).
+    """
     lmax = p.lmax
     Cfull = jnp.zeros((2 * lmax + 1, p.ntheta_s), dtype=jnp.complex128)
     Cfull = Cfull.at[lmax:].set(Cpos)  # m = 0..lmax (the +spin field)
     Cfull = Cfull.at[:lmax].set(jnp.conj(Cneg[1:][::-1]))  # m = -lmax..-1 = conj(-spin field)
-    Dd = jnp.zeros((p.ntheta_d, 2 * lmax + 1), dtype=jnp.complex128)
-    Dd = Dd.at[: p.ntheta_s].set(Cfull.T)  # north hemisphere [0, pi]
-    Dd = Dd.at[jnp.asarray(p.south_i)].set(
-        jnp.asarray(p.sign_m)[None, :] * Cfull.T[jnp.asarray(p.refl)]
-    )
-    return jnp.fft.fftshift(jnp.fft.fft(Dd, axis=0), axes=0) / p.ntheta_d
+    # theta in [0, pi] (north), then the DFS reflection theta_d - i of rings i = ntheta_s - 2 .. 1
+    south = jnp.asarray(p.sign_m)[:, None] * Cfull[:, p.ntheta_s - 2 : 0 : -1]
+    Dd = jnp.concatenate([Cfull, south], axis=1)
+    return jnp.fft.fftshift(jnp.fft.fft(Dd, axis=-1), axes=-1) / p.ntheta_d
 
 
 def _Fkm_to_coeffs(p: _OffgridPrep, G):
-    """Hermitian adjoint of :func:`_coeffs_to_Fkm`: F(k,m) cotangent -> (Cpos_cot, Cneg_cot)."""
+    """Hermitian adjoint of :func:`_coeffs_to_Fkm`: F(k,m) cotangent ``(2 lmax + 1,
+    ntheta_d)`` -> (Cpos_cot, Cneg_cot)."""
     lmax = p.lmax
-    dDd = jnp.fft.ifft(jnp.fft.ifftshift(G, axes=0), axis=0)  # adj of fftshift(fft)/Nd
-    dCfullT = jnp.zeros((p.ntheta_s, 2 * lmax + 1), dtype=jnp.complex128)
-    dCfullT = dCfullT.at[:].add(dDd[: p.ntheta_s])
-    dCfullT = dCfullT.at[jnp.asarray(p.refl)].add(
-        jnp.asarray(p.sign_m)[None, :] * dDd[jnp.asarray(p.south_i)]
-    )
-    dCfull = dCfullT.T  # (2lmax+1, ntheta_s)
+    dDd = jnp.fft.ifft(jnp.fft.ifftshift(G, axes=-1), axis=-1)  # adj of fftshift(fft)/Nd
+    # rings ntheta_s - 2 .. 1 receive their DFS reflections (a padded add, no scatter)
+    south = jnp.asarray(p.sign_m)[:, None] * dDd[:, p.ntheta_s :]
+    dCfull = dDd[:, : p.ntheta_s] + jnp.pad(south[:, ::-1], ((0, 0), (1, 1)))  # (2lmax+1, ntheta_s)
     Cpos_cot = dCfull[lmax:]  # m = 0..lmax
     Cneg_cot = jnp.zeros((lmax + 1, p.ntheta_s), dtype=jnp.complex128)
     Cneg_cot = Cneg_cot.at[1:].set(jnp.conj(dCfull[:lmax][::-1]))  # m = 1..lmax
@@ -247,7 +245,7 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
         raise ValueError(f"loc must have shape (npts, 2) [theta, phi]; got {loc.shape}")
     alm = _check_alm(alm, lmax, spin)
     theta, phi = loc[:, 0], loc[:, 1]
-    g = _nufft._modes_to_grid(p.nplan, _alm_to_Fkm(p, alm))
+    g = _nufft._modes_to_grid(p.nplan, _alm_to_Fkm(p, alm), theta_last=True)
     if p.spin == 0:
         return _nufft._interp_points_real(p.nplan, g, theta, phi)
     field = _nufft._interp_points(p.nplan, g, theta, phi)
@@ -279,7 +277,7 @@ def adjoint_synthesis_general(field, loc, *, spin: int = 0, lmax: int, epsilon: 
     theta, phi = loc[:, 0], loc[:, 1]
     # transpose of the (Re) / (Re, Im) field reduction; spin-0 spreads a real grid
     fc = field if p.spin == 0 else (field[0] + 1j * field[1])
-    fkm_cot = nufft2d1(p.nplan, fc, theta, phi)
+    fkm_cot = nufft2d1(p.nplan, fc, theta, phi, theta_last=True)
     # _Fkm_to_alm is the raw C^K Hermitian transpose (== conj(vjp)); the strict
     # adjoint in jht's (2 - delta_m0) metric divides by G (m<0 modes are implicit).
     return _Fkm_to_alm(p, fkm_cot) / jnp.asarray(p.gmetric)
@@ -418,7 +416,7 @@ def sky_to_grid(alm, *, spin: int = 0, lmax: int, epsilon: float = 1e-10):
     """
     p = _prepare(lmax, spin, epsilon)
     alm = _check_alm(alm, lmax, spin)
-    g = _nufft._modes_to_grid(p.nplan, _alm_to_Fkm(p, alm))
+    g = _nufft._modes_to_grid(p.nplan, _alm_to_Fkm(p, alm), theta_last=True)
     return jnp.real(g) if spin == 0 else g
 
 
@@ -432,7 +430,7 @@ def grid_to_sky(grid, *, spin: int = 0, lmax: int, epsilon: float = 1e-10):
     """
     p = _prepare(lmax, spin, epsilon)
     grid = _check_grid(grid, p.nplan, spin)
-    return _Fkm_to_alm(p, _nufft._grid_to_modes(p.nplan, grid)) / jnp.asarray(p.gmetric)
+    return _Fkm_to_alm(p, _nufft._grid_to_modes(p.nplan, grid, theta_last=True)) / jnp.asarray(p.gmetric)
 
 
 def grid_to_points(grid, points: PreparedPoints, loc=None, *, spin: int = 0):

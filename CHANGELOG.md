@@ -38,6 +38,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `native/third_party/pocketfft/`); `jaxht-native` is licensed MIT AND BSD-3-Clause.
 
 ### Changed
+- Off-grid harmonic stage: the DFS θ FFT runs along the last axis of an `(m, θ)` array
+  (XLA's CPU FFT along a leading axis transposes around the transform, 4-20x the time),
+  and the south reflection is built by slices instead of a scatter. Results unchanged
+  (bitwise); the point-independent stage (`sky_to_grid` / `grid_to_sky`) is 9-17% faster
+  at lmax 1000-2000 on a 16-core Apple M4 Max.
 - **Requires jax >= 0.12.1 and Python >= 3.12** (jax 0.12.1's own floor). The
   `jaxht-native` wheels are built against jax 0.12.1: a native library built with newer
   FFI headers does not register under an older jaxlib.
