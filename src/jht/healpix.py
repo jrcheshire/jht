@@ -45,6 +45,7 @@ from ._azimuth import (
 )
 from . import _backend
 from ._native_legendre import adjoint_eo, adjoint_ns, synth_eo, synth_ns
+from ._native_ring import ring_adjoint, ring_synth
 from ._recursion import (
     _fold_np,
     build_recursion_plan,
@@ -221,8 +222,9 @@ def _prepare(
     # cap chunk / backend and forward them here, so flipping one compiles a fresh kernel (both
     # variants coexist) rather than silently returning a stale one.  Do NOT read the global inside
     # this cached body -- that is the ``jax_enable_x64`` hazard below (a global read here is
-    # invisible to the key).  ``native``: the Legendre contraction runs the native CPU kernels on
-    # CPU (``jht._native_legendre``; other platforms keep the JAX contraction).
+    # invisible to the key).  ``native``: the Legendre contraction and the ring stage run the native
+    # CPU kernels on CPU (``jht._native_legendre``, ``jht._native_ring``; other platforms keep the
+    # JAX implementation).
     if spin not in (0, 2):
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
     # lru_cache => each warning fires once per (nside, lmax, spin), not per call.
@@ -246,7 +248,9 @@ def _prepare(
     # (UnexpectedTracerError) when the returned closures run under a later trace. Same
     # cold-cache-under-trace hazard as in _ring_stage and _recursion._wigner_seed_np.
     gather, valid, pack = _tri_dense_maps(lmax)
+    # ring stage: native on CPU when ``native`` (fft_mode / cap_chunk then apply off CPU only)
     ring = _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
+    rkw = dict(nside=nside, lmax=lmax, spin=spin, native=native)
     # the recursion runs on the north half + equator: rings 0..2*nside-1
     x_half = geo.z[: 2 * nside]
 
@@ -262,11 +266,11 @@ def _prepare(
         @jax.jit
         def synth(alm, lam):
             Ftot, Fsig = synth_eo(plan, x_half, tri_to_dense(alm), ell_block, lam, native=native)
-            return ring.synth(jnp.stack([Ftot, Fsig])[None])
+            return ring_synth(ring, jnp.stack([Ftot, Fsig])[None], **rkw)
 
         @jax.jit
         def adj(m, lam):
-            V = ring.adj(m)  # (1, 2, M, T)
+            V = ring_adjoint(ring, m, **rkw)  # (1, 2, M, T)
             return dense_to_tri(adjoint_eo(plan, x_half, V[0, 0], V[0, 1], ell_block, lam,
                                            native=native))
 
@@ -282,11 +286,11 @@ def _prepare(
         FpN, FpS, FmN, FmS = synth_ns(
             plan_p, plan_m, x_half, -(aE + 1j * aB), -(aE - 1j * aB), ell_block, lam, native=native
         )
-        return ring.synth(jnp.stack([jnp.stack([FpN, FpS]), jnp.stack([FmN, FmS])]))
+        return ring_synth(ring, jnp.stack([jnp.stack([FpN, FpS]), jnp.stack([FmN, FmS])]), **rkw)
 
     @jax.jit
     def adj2(maps2d, lam):  # (2, npix) -> (2, K)
-        V = ring.adj(maps2d)  # (2, 2, M, T)
+        V = ring_adjoint(ring, maps2d, **rkw)  # (2, 2, M, T)
         p2, m2 = adjoint_ns(
             plan_p, plan_m, x_half, V[0, 0], V[0, 1], V[1, 0], V[1, 1], ell_block, lam,
             native=native,
