@@ -6,7 +6,8 @@
 Per ``(nside, lmax, spin)``: best-of steady-state time of jht's ``synthesis`` and
 ``adjoint_synthesis`` (whole transform: contraction, FFTs, ring assembly), of the bare
 half-grid Legendre contraction alone, and of ducc0's ``synthesis`` / ``adjoint_synthesis``
-on the same HEALPix geometry at the same thread count; plus jht vs ducc0 agreement and
+and its Legendre stage alone (``alm2leg`` / ``leg2alm``, one map) on the same HEALPix
+geometry at the same thread count; plus jht vs ducc0 agreement and
 the process peak RSS. ``--batch B`` transforms ``B`` maps per call (``vmap`` for jht, a
 loop over ducc0 calls). ``--threads N`` limits XLA's CPU pool (and the native kernels) to
 ``N`` threads (XLA: only ``N = 1`` is enforced, through
@@ -144,6 +145,16 @@ def run_case(nside, lmax, spin, rng):
 
     out["ducc_synth_s"] = best(dsyn, reps=A.reps)
     out["ducc_adjoint_s"] = best(dadj, reps=A.reps)
+
+    # ducc0's Legendre stage alone, one map, on the half-grid colatitudes (ducc0 pairs
+    # north/south rings itself, so this is the counterpart of the bare contraction)
+    th = np.arccos(np.asarray(healpix.RingInfo(nside).z[: 2 * nside]))
+    leg = ducc0.sht.experimental.alm2leg(alm=a_np[0], lmax=lmax, theta=th, spin=spin,
+                                         nthreads=nthreads)
+    out["ducc_alm2leg_s"] = best(lambda: ducc0.sht.experimental.alm2leg(
+        alm=a_np[0], lmax=lmax, theta=th, spin=spin, nthreads=nthreads), reps=A.reps)
+    out["ducc_leg2alm_s"] = best(lambda: ducc0.sht.experimental.leg2alm(
+        leg=leg, lmax=lmax, theta=th, spin=spin, nthreads=nthreads), reps=A.reps)
     out["synth_vs_ducc"] = rel(np.asarray(maps).reshape(B, ncomp, -1), np.stack(dsyn()))
     adj_j = np.asarray(adj(maps)).reshape(B, ncomp, -1)
     adj_d = np.stack(dadj())
@@ -165,6 +176,7 @@ def main():
                   f"jht synth {1e3 * r['jht_synth_s']:9.2f} adj {1e3 * r['jht_adjoint_s']:9.2f} ms | "
                   f"contract synth {1e3 * r['contract_synth_s']:9.2f} adj "
                   f"{1e3 * r['contract_adjoint_s']:9.2f} ms | "
+                  f"ducc leg {1e3 * r['ducc_alm2leg_s']:8.2f} / {1e3 * r['ducc_leg2alm_s']:8.2f} ms | "
                   f"ducc synth {1e3 * r['ducc_synth_s']:8.2f} adj {1e3 * r['ducc_adjoint_s']:8.2f} ms | "
                   f"vs ducc {r['synth_vs_ducc']:.1e} / {r['adjoint_vs_ducc']:.1e} | "
                   f"RSS {r['peak_rss_gb']:.2f} GB", flush=True)
