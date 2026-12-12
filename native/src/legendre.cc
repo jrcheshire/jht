@@ -269,7 +269,7 @@ constexpr int kBlock = kVW * kNV;
 // Results do not depend on the synthesis group or the pairing; the adjoint groups set the
 // order of its sums over rings. Overridable at build time (-DJHT_LEG_...) for tuning.
 #if defined(__AVX__) && !defined(__AVX512F__)
-#define JHT_LEG_DEFAULTS_ 2, 2, 1, 0
+#define JHT_LEG_DEFAULTS_ 2, 4, 2, 0
 #else
 #define JHT_LEG_DEFAULTS_ 4, 4, 2, 1
 #endif
