@@ -506,12 +506,13 @@ auto spread_binding() {
 //   deconvolution (wk, wm = 1 / corr) and the zero padding. extract: its transpose,
 //   out[b, m, k] = grid[b, kb[k], mb[m]] wk[k] wm[m]. Both are pure data movement:
 // the work is spread over XLA's pool in kGridTile x kGridTile tiles of (theta mode, phi
-// mode): a tile reads and writes runs of kGridTile contiguous values on both sides (the
-// modes are stored transposed to the grid), so it stays in cache. Every output element is
-// written by one task.
+// mode), each staged through a local buffer: read in contiguous runs on one side, written
+// in contiguous runs on the other (the modes are stored transposed to the grid). Every output element is
+// written once, by one task: the placement writes its zeros (rows no theta mode maps to,
+// and the columns of the other rows no phi mode maps to) apart from the tiles.
 // --------------------------------------------------------------------------- //
-constexpr int64_t kGridTile = 64;
-constexpr int64_t kZeroRows = 64;
+constexpr int64_t kGridTile = 32;
+constexpr int64_t kZeroRows = 16;
 
 ffi::Error check_grid_tables(int64_t Nk, int64_t Nm, int64_t nk, int64_t nm,
                              const ffi::Buffer<ffi::F64, 1>& wk, const ffi::Buffer<ffi::F64, 1>& wm,
@@ -540,10 +541,30 @@ ffi::Error GridPlaceImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 3> c,
   double* g = reinterpret_cast<double*>(out->typed_data());
   const double *wkv = wk.typed_data(), *wmv = wm.typed_data();
   const int64_t *kbv = kb.typed_data(), *mbv = mb.typed_data();
+  // the zeros: whole rows no theta mode maps to; in the others, the column runs (gaps)
+  // no phi mode maps to
+  std::vector<char> krow(nk, 0), mcol(nm, 0);
+  for (int64_t k = 0; k < Nk; ++k) krow[kbv[k]] = 1;
+  for (int64_t m = 0; m < Nm; ++m) mcol[mbv[m]] = 1;
+  std::vector<std::pair<int64_t, int64_t>> gaps;  // [c0, c1) column runs without a mode
+  for (int64_t c0 = 0; c0 < nm;) {
+    if (mcol[c0]) { ++c0; continue; }
+    int64_t c1 = c0;
+    while (c1 < nm && !mcol[c1]) ++c1;
+    gaps.emplace_back(c0, c1);
+    c0 = c1;
+  }
   const int64_t rows = B * nk, nz = (rows + kZeroRows - 1) / kZeroRows;
   parallel_for(pool, nz, [&](int64_t t) {
     const int64_t r0 = t * kZeroRows, r1 = std::min(rows, r0 + kZeroRows);
-    std::fill(g + 2 * r0 * nm, g + 2 * r1 * nm, 0.0);
+    for (int64_t r = r0; r < r1; ++r) {
+      double* row = g + 2 * r * nm;
+      if (!krow[r % nk]) {
+        std::fill(row, row + 2 * nm, 0.0);
+        continue;
+      }
+      for (const auto& [c0, c1] : gaps) std::fill(row + 2 * c0, row + 2 * c1, 0.0);
+    }
   });
   const int64_t tk = (Nk + kGridTile - 1) / kGridTile, tm = (Nm + kGridTile - 1) / kGridTile;
   parallel_for(pool, B * tk * tm, [&](int64_t t) {
@@ -551,11 +572,16 @@ ffi::Error GridPlaceImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 3> c,
     const int64_t k1 = std::min(Nk, k0 + kGridTile), m1 = std::min(Nm, m0 + kGridTile);
     const double* sb = src + 2 * b * Nm * Nk;
     double* gb = g + 2 * b * nk * nm;
+    double buf[kGridTile][2 * kGridTile];  // [m - m0][2 (k - k0) + re / im]
+    for (int64_t m = m0; m < m1; ++m) {  // modes: rows of phi mode m, contiguous in k
+      const double* s = sb + 2 * (m * Nk + k0);
+      std::copy(s, s + 2 * (k1 - k0), buf[m - m0]);
+    }
     for (int64_t k = k0; k < k1; ++k) {  // one grid row per theta mode, written along phi
       double* row = gb + 2 * kbv[k] * nm;
       const double wkk = wkv[k];
       for (int64_t m = m0; m < m1; ++m) {
-        const double* s = sb + 2 * (m * Nk + k);
+        const double* s = buf[m - m0] + 2 * (k - k0);
         double* d = row + 2 * mbv[m];
         d[0] = s[0] * wkk * wmv[m];
         d[1] = s[1] * wkk * wmv[m];
@@ -583,12 +609,19 @@ ffi::Error GridExtractImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 3> grid,
     const int64_t k1 = std::min(Nk, k0 + kGridTile), m1 = std::min(Nm, m0 + kGridTile);
     const double* gb = g + 2 * b * nk * nm;
     double* db = dst + 2 * b * Nm * Nk;
+    double buf[kGridTile][2 * kGridTile];  // [k - k0][2 (m - m0) + re / im]
+    for (int64_t k = k0; k < k1; ++k) {  // grid row of theta mode k, read along phi
+      const double* grow = gb + 2 * kbv[k] * nm;
+      for (int64_t m = m0; m < m1; ++m) {
+        buf[k - k0][2 * (m - m0)] = grow[2 * mbv[m]];
+        buf[k - k0][2 * (m - m0) + 1] = grow[2 * mbv[m] + 1];
+      }
+    }
     for (int64_t m = m0; m < m1; ++m) {  // one output row per phi mode, written along theta
       double* row = db + 2 * m * Nk;
       const double wmm = wmv[m];
-      const int64_t col = mbv[m];
       for (int64_t k = k0; k < k1; ++k) {
-        const double* s = gb + 2 * (kbv[k] * nm + col);
+        const double* s = buf[k - k0] + 2 * (m - m0);
         row[2 * k] = s[0] * wkv[k] * wmm;
         row[2 * k + 1] = s[1] * wkv[k] * wmm;
       }
