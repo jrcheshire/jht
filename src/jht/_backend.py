@@ -1,9 +1,10 @@
 """Backend selection: jht's JAX implementation or its native CPU kernels.
 
 Some kernels have a compiled CPU implementation (``jht._native``, built from
-``native/``) next to the JAX one: the Legendre contraction of the on-grid transforms
-(``synthesis``, ``adjoint_synthesis`` and everything built on them) and of the off-grid
-harmonic stage, and the off-grid stencil read and its transpose (``synthesis_general``,
+``native/``) next to the JAX one: the Legendre contraction and the ring stage (per-ring
+FFTs and assembly) of the on-grid transforms (``synthesis``, ``adjoint_synthesis`` and
+everything built on them), the Legendre contraction of the off-grid harmonic stage, and
+the off-grid stencil read and its transpose (``synthesis_general``,
 ``adjoint_synthesis_general``, ``grid_to_points``, ``points_to_grid`` and their real-DOF
 wrappers). :func:`set_backend` chooses between them; on other platforms (GPU) the JAX
 implementation always runs.
@@ -83,8 +84,9 @@ def use_native(what: str, plan, data, *coords) -> bool:
 
 
 def use_native_legendre(what: str) -> bool:
-    """Whether the Legendre contraction of ``what`` takes the native CPU branch: the kernels
-    are available and float64 is enabled. Under ``"native"``, raises where it cannot."""
+    """Whether the Legendre contraction (and, for the on-grid transforms, the ring stage) of
+    ``what`` takes the native CPU branch: the kernels are available and float64 is enabled.
+    Under ``"native"``, raises where it cannot."""
     if _BACKEND == "jax":
         return False
     import jax

@@ -6,13 +6,13 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "jaxht-native"
 dynamic = ["version"]
-description = "Native CPU kernels for jaxht: the off-grid stencil read and spread, through the XLA FFI."
+description = "Native CPU kernels for jaxht: the on-grid Legendre contraction and ring FFTs, and the off-grid stencil read and spread, through the XLA FFI."
 authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 requires-python = ">=3.11"
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
+license = "MIT AND BSD-3-Clause"   # BSD-3-Clause: the vendored pocketfft (third_party/)
+license-files = ["LICENSE", "third_party/pocketfft/LICENSE.md"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
@@ -50,7 +50,7 @@ audit-command = ""   # abi3audit is for Python extensions; this wheel holds none
 # Test the built wheel with jaxht from this checkout, the native backend forced so that
 # a library that fails to load errors instead of skipping.
 test-requires = ["pytest"]
-test-command = "pip install {project} && JHT_TEST_BACKEND=native python -m pytest -q -p no:cacheprovider {project}/tests/test_native.py {project}/tests/test_api.py"
+test-command = "pip install {project} && JHT_TEST_BACKEND=native python -m pytest -q -p no:cacheprovider {project}/tests/test_native.py {project}/tests/test_native_ring.py {project}/tests/test_api.py"
 
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

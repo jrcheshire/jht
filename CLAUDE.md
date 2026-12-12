@@ -7,7 +7,8 @@ Guidance for Claude Code when working in this repository.
 JAX-native spherical harmonic transforms for **spin-0 and spin-2** fields on the
 **HEALPix RING** grid: GPU-capable, fully differentiable, JAX + NumPy at runtime (no
 third-party SHT library). Optional native CPU kernels (`native/`, XLA FFI) replace the
-off-grid stencil step on CPU; everything works without them. Validated to nside ≤ 4096 /
+Legendre contraction, the on-grid ring stage and the off-grid stencil step on CPU;
+everything works without them. Validated to nside ≤ 4096 /
 ℓ_max ≲ 6000. Published on PyPI as `jaxht`; the import name is `jht`.
 
 Out of scope: arbitrary spin, non-HEALPix samplings, and drop-in replacement of a
@@ -27,7 +28,10 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `masked.py` | `pseudo_alm`, `deconvolve`, `wiener`, `constrained_realization`, `wiener_preconditioner`, `SolveInfo` |
 | `_cache.py` | opt-in persistent compilation cache |
 | `_backend.py` | `set_backend` / `get_backend`: JAX or native CPU kernels, decided at trace time |
-| `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread: FFI primitives with derivative, transpose and batching rules; kernel polynomial fits |
+| `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread: FFI primitives with derivative, transpose and batching rules; kernel polynomial fits; loads and registers every FFI target |
+| `_native_legendre.py`, `native/src/legendre.cc` | native half-grid Legendre / Wigner-d contraction (on-grid spin 0/2, off-grid harmonic stage spin 0–3); dispatch via `platform_dependent` |
+| `_native_ring.py`, `native/src/ring.cc` | native on-grid ring stage (assembly, exact phase, m-fold, per-ring FFTs); real-linear primitives whose non-CPU lowering is `healpix._ring_stage` |
+| `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` |
 
 Docs: `docs/design.md` (design, conventions, differentiability), `docs/accuracy.md`
 (the accuracy contract and the measured HEALPix floor), `docs/masked.md`,
@@ -70,8 +74,8 @@ operator seam a downstream depends on).
 - Native kernels: `pixi run build-native` (development build into `native/build/`, or
   `JHT_NATIVE_LIB`). With them built, the test tasks run the native path under `"auto"`;
   `pixi run test-fast-jax` runs the fast subset on the JAX implementation
-  (`JHT_TEST_BACKEND`, `tests/conftest.py`). Build with `-ffp-contract=off`: the stencil
-  base must round as in jht.
+  (`JHT_TEST_BACKEND`, `tests/conftest.py`). Build `offgrid.cc` with `-ffp-contract=off`
+  (the stencil base must round as in jht); `legendre.cc` and `ring.cc` contract freely.
 - Runtime dependencies are `jax` + `numpy` only; healpy / ducc0 are test oracles in
   the pixi env, never `[project.dependencies]`.
 - GPU env: `pixi run -e gpu ...` on an NVIDIA machine (see `docs/gpu.md`).

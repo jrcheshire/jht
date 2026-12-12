@@ -72,6 +72,9 @@ def set_azimuth_fft_mode(mode: str) -> None:
     The mode is a process-global flip (like :func:`jht.enable_compilation_cache`):
     set it once before the first transform compiles.  It is part of the transform
     cache key, so flipping it compiles a fresh kernel and both variants coexist.
+
+    It applies to the JAX ring stage: off CPU, or under ``jht.set_backend("jax")``.  The
+    native CPU ring stage transforms each ring at its exact length in one compiled kernel.
     """
     if mode not in _LEGAL_MODES:
         raise ValueError(f"unknown azimuth FFT mode {mode!r}; expected one of {_LEGAL_MODES}")

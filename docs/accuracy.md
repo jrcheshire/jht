@@ -48,6 +48,11 @@ weighted result matches/beats healpy's ring-weighted `map2alm`.
 | Recursion | `λ_{ℓ,m}` vs scipy, all m, ℓ → 512 | 1e-12 (scipy NaNs at ℓ=1000, m≪ℓ; jht stays finite) | ≤1e-12 |
 | Synthesis, spin 0 / 2 | vs healpy **and** ducc0 | ≤1e-13 | ≤1e-10 |
 | Adjoint, spin 0 / 2 | `⟨Sa,v⟩ = ⟨a,Sᵀv⟩`; `== (Npix/4π)·map2alm(iter=0)` | 1e-16 / 3–4e-14 | ≤1e-10 |
+| Native contraction | vs the JAX contraction, θ ≥ 0.03 from the poles to ℓ 1000, θ ≥ 0.05 to ℓ 4000 (`tests/test_native_legendre.py`) | within the gate | ≤1e-12 |
+| Native recursion toward the poles | worst error vs 50-digit values, θ 1e-6–0.5, ℓ ≤ 4000, relative to the JAX recursion's | within ~20% (`DISCREPANCIES.md`) | ≤2× |
+| Native ring stage | vs the JAX ring stage, nside 1–512, lmax up to 3·nside (`tests/test_native_ring.py`) | ≤1.5e-14 | ≤1e-12 |
+| Native ring-stage transposes | transpose identities in JAX's pairing `Re Σ x·y` | ≤1.2e-16 | ≤1e-14 |
+| Native transforms | every healpy / ducc0 gate above, on both backends (`pixi run test-fast`, `test-fast-jax`) | as above | as above |
 
 A single E-mode injected at `(ℓ0, m0)`, synthesized to (Q, U) and analyzed back
 (unweighted, bare), max error over all modes and channels; `nside=32, lmax=40`, below

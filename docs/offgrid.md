@@ -132,8 +132,9 @@ DFS grid (`nk·nm` complex, ~0.26 GB at lmax=1000, σ=2):
 ## Native CPU kernels
 
 The stencil read and its transpose, the per-point half of every off-grid transform, also
-have a compiled CPU implementation (`native/src/offgrid.cc`, through the XLA FFI).
-`jht.set_backend` chooses between it and the JAX implementation:
+have a compiled CPU implementation (`native/src/offgrid.cc`, through the XLA FFI), as does
+the harmonic stage's Legendre contraction (`docs/design.md`, "Native CPU kernels").
+`jht.set_backend` chooses between them and the JAX implementation:
 
 - `"auto"` (default): the native kernels on CPU when they are installed and cover the
   call, the JAX implementation otherwise; `"jax"`: always JAX; `"native"`: the native
