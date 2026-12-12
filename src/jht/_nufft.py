@@ -101,11 +101,18 @@ def _correction(N: int, n: int, W: int, beta: float) -> np.ndarray:
 
 
 class NufftPlan(NamedTuple):
-    """Static (host-side) tables for a 2D NUFFT at a given (Nk, Nm, eps)."""
+    """Static (host-side) tables for a 2D NUFFT at a given (Nk, Nm, eps).
+
+    The grid is periodic on both axes (``window`` False), or holds the rows ``k0 .. k0 + nr -
+    1`` of the ``k`` period without wrapping (``window`` True: the off-grid theta window,
+    :func:`jht.offgrid.offgrid_grid_shape`). A windowed grid's stencils index rows ``base -
+    k0 + a``; points whose stencil leaves the window are clamped to its edge, and the caller
+    rejects them (``in_window``).
+    """
 
     Nk: int
     Nm: int
-    nk: int  # oversampled grid size (theta/k axis)
+    nk: int  # oversampled grid size (theta/k axis): the period
     nm: int  # oversampled grid size (phi/m axis)
     W: int
     beta_k: float
@@ -116,11 +123,15 @@ class NufftPlan(NamedTuple):
     mbins: np.ndarray  # (Nm,)  centered modes mod nm
     fill_src: np.ndarray  # (nk*nm,) gather index: oversampled cell -> source mode in c.ravel()
     fill_mask: np.ndarray  # (nk*nm,) True where a centered mode lands on this cell
-    fill_src_t: np.ndarray  # (nk*nm,) the same gather into modes laid out (Nm, Nk)
+    window: bool  # rows k0 .. k0 + nr - 1 of the k period, unwrapped
+    k0: int  # first stored row (0 for the periodic grid)
+    nr: int  # stored rows (nk for the periodic grid)
 
 
 @lru_cache(maxsize=None)
-def nufft_plan(Nk: int, Nm: int, eps: float) -> NufftPlan:
+def nufft_plan(Nk: int, Nm: int, eps: float, window: bool = False) -> NufftPlan:
+    """The plan at ``(Nk, Nm, eps)``. ``window``: store the k rows ``-W/2 - 1 .. nk/2 + W/2``
+    only, the stencils of coordinates ``x`` in ``(-2 dk, pi + dk]`` (``dk = 2 pi / nk``)."""
     W, sigma = _eps_to_w_sigma(eps)
     nk, nm = _next_size(sigma * Nk), _next_size(sigma * Nm)
     bk, bm = _beta(W, sigma), _beta(W, sigma)
@@ -136,15 +147,43 @@ def nufft_plan(Nk: int, Nm: int, eps: float) -> NufftPlan:
         raise ValueError("NUFFT grid-build indices collide; gather build invalid")
     flat = np.full(nk * nm, -1, dtype=np.int64)
     flat[dest] = np.arange(Nk * Nm)
-    flat_t = np.full(nk * nm, -1, dtype=np.int64)
-    flat_t[dest] = (np.arange(Nm)[None, :] * Nk + np.arange(Nk)[:, None]).ravel()
+    k0, nr = (-(W // 2) - 1, nk // 2 + W + 2) if window else (0, nk)
     return NufftPlan(
         Nk, Nm, nk, nm, W, bk, bm,
         _correction(Nk, nk, W, bk),
         _correction(Nm, nm, W, bm),
         kbins, mbins,
-        np.where(flat >= 0, flat, 0), flat >= 0, np.where(flat_t >= 0, flat_t, 0),
+        np.where(flat >= 0, flat, 0), flat >= 0, bool(window), k0, nr,
     )
+
+
+def in_window(plan: NufftPlan, x):
+    """True where the stencil of k-coordinate ``x`` lies inside a windowed plan's rows: the
+    base ``ceil(x nk / 2pi) - W/2`` (computed as :func:`_stencil` does) in ``[k0, k0 + nr -
+    W]``."""
+    c = jnp.ceil(x * (plan.nk / TWO_PI))
+    lo = plan.k0 + plan.W // 2
+    return (c >= lo) & (c <= lo + plan.nr - plan.W)
+
+
+def _rows(plan: NufftPlan, ell):
+    """Grid rows of the un-wrapped k indices ``ell``: modulo ``nk``, or (windowed) offset by
+    ``k0`` and clamped into the window."""
+    if plan.window:
+        return jnp.clip(ell - plan.k0, 0, plan.nr - 1)
+    return ell % plan.nk
+
+
+def _stencil_base(coord, n: int, W: int, beta: float):
+    """``(ell (Npts, W) un-wrapped grid coordinates, weights (Npts, W))`` of the W-wide ES
+    stencil (``W`` even); see :func:`_stencil`."""
+    if W % 2:
+        raise ValueError(f"stencil width must be even; got {W}")
+    xi = coord * (n / TWO_PI)
+    base = jax.lax.stop_gradient(jnp.ceil(xi)).astype(jnp.int64) - W // 2
+    off = jnp.arange(W)
+    ell = base[:, None] + off[None, :]  # (Npts, W) true grid coords (un-wrapped)
+    return ell, _es_kernel(xi[:, None] - ell, beta, W)
 
 
 def _stencil(coord, n: int, W: int, beta: float):
@@ -163,69 +202,32 @@ def _stencil(coord, n: int, W: int, beta: float):
     the indices moved by one cell while the weights did not.  The ceiling of one
     correctly-rounded multiply has no second way to be evaluated.
     """
-    if W % 2:
-        raise ValueError(f"stencil width must be even; got {W}")
-    xi = coord * (n / TWO_PI)
-    base = jax.lax.stop_gradient(jnp.ceil(xi)).astype(jnp.int64) - W // 2
-    off = jnp.arange(W)
-    ell = base[:, None] + off[None, :]  # (Npts, W) true grid coords (un-wrapped)
-    w = _es_kernel(xi[:, None] - ell, beta, W)
+    ell, w = _stencil_base(coord, n, W, beta)
     return ell % n, w
 
 
-def _modes_to_grid(plan: NufftPlan, coeffs, *, theta_last: bool = False):
-    """Centered modes ``(Nk, Nm)`` -> the oversampled spatial grid ``(nk, nm)``.
+def _modes_to_grid(plan: NufftPlan, coeffs):
+    """Centered modes ``(Nk, Nm)`` -> the oversampled periodic grid ``(nk, nm)``.
 
     Deconvolves by the kernel's Fourier transform, places the modes on the oversampled
     grid and inverse-FFTs (unnormalized): ``g[a, b] = sum_{k,m} c[k,m] e^{2 pi i (ka/nk + mb/nm)}``
-    with ``c = coeffs / corr``.  With ``theta_last`` the modes come as ``(Nm, Nk)``, the
-    layout whose producer FFTs along the last axis; the gather that builds the grid reads
-    them in either layout.  Hermitian adjoint: :func:`_grid_to_modes`.
+    with ``c = coeffs / corr``.  Hermitian adjoint: :func:`_grid_to_modes`.
     """
-    if theta_last and _backend.use_native_grid("the NUFFT grid build", coeffs):
-        from . import _native
-
-        C = jax.lax.platform_dependent(
-            coeffs, cpu=lambda c: _native.grid_place(plan, c),
-            default=lambda c: _place_jax(plan, c, True))
-    else:
-        C = _place_jax(plan, coeffs, theta_last)
+    ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
+    c = coeffs / ck[:, None] / cm[None, :]
+    # Build the oversampled grid by a GATHER (the inverse fill index lives in the plan),
+    # not an fp64/complex `.at[].set` scatter, which is ~10^4x slower on GPU.
+    C = jnp.where(
+        jnp.asarray(plan.fill_mask), c.ravel()[jnp.asarray(plan.fill_src)], 0.0 + 0.0j
+    ).reshape(plan.nk, plan.nm)
     return jnp.fft.ifft2(C) * (plan.nk * plan.nm)
 
 
-def _place_jax(plan: NufftPlan, coeffs, theta_last: bool):
-    """The deconvolved modes on the zero-padded oversampled grid ``(nk, nm)`` (no FFT)."""
-    ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
-    if theta_last:
-        c, src = coeffs / ck[None, :] / cm[:, None], plan.fill_src_t
-    else:
-        c, src = coeffs / ck[:, None] / cm[None, :], plan.fill_src
-    # Build the oversampled grid by a GATHER (the inverse fill index lives in the plan),
-    # not an fp64/complex `.at[].set` scatter, which is ~10^4x slower on GPU.
-    return jnp.where(
-        jnp.asarray(plan.fill_mask), c.ravel()[jnp.asarray(src)], 0.0 + 0.0j
-    ).reshape(plan.nk, plan.nm)
-
-
-def _grid_to_modes(plan: NufftPlan, g, *, theta_last: bool = False):
-    """Hermitian adjoint of :func:`_modes_to_grid`: oversampled grid -> centered modes,
-    ``(Nk, Nm)`` or with ``theta_last`` ``(Nm, Nk)``."""
+def _grid_to_modes(plan: NufftPlan, g):
+    """Hermitian adjoint of :func:`_modes_to_grid`: oversampled grid -> centered modes."""
     C = jnp.fft.fft2(g)
-    if theta_last and _backend.use_native_grid("the NUFFT grid extraction", C):
-        from . import _native
-
-        return jax.lax.platform_dependent(
-            C, cpu=lambda C: _native.grid_extract(plan, C),
-            default=lambda C: _extract_jax(plan, C, True))
-    return _extract_jax(plan, C, theta_last)
-
-
-def _extract_jax(plan: NufftPlan, C, theta_last: bool):
-    """Transpose of :func:`_place_jax`: the oversampled grid's modes, deconvolved."""
     ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
     kb, mb = jnp.asarray(plan.kbins), jnp.asarray(plan.mbins)
-    if theta_last:
-        return C[kb[None, :], mb[:, None]] / ck[None, :] / cm[:, None]
     return C[kb[:, None], mb[None, :]] / ck[:, None] / cm[None, :]
 
 
@@ -259,25 +261,26 @@ def _interp_points(plan: NufftPlan, g, x, y):
     return _interp_points_jax(plan, g, x, y)
 
 
-def _interp_points_real(plan: NufftPlan, g, x, y):
-    """The real part of :func:`_interp_points` of the complex grid ``g``. The native
-    kernel reads the real part of the grid (the weights are real); the JAX path reads
-    the complex grid, its faster gather."""
-    if _backend.use_native("the off-grid read", plan, g, x, y):
-        from . import _native
+def _complex_read(read):
+    """Read a real grid through its complex cast: XLA's CPU gather of a real grid does not
+    fuse into the stencil sum and materializes ``(N, W, W)`` (about 5x the fused read's
+    memory and time); a complex gather fuses. The cast costs one grid-sized temporary."""
 
-        return jax.lax.platform_dependent(
-            g, x, y,
-            cpu=lambda g, x, y: _native.read(plan, jnp.real(g), x, y),
-            default=lambda g, x, y: jnp.real(_interp_points_jax(plan, g, x, y)),
-        )
-    return jnp.real(_interp_points_jax(plan, g, x, y))
+    def wrapped(plan, g, *args):
+        if jnp.iscomplexobj(g):
+            return read(plan, g, *args)
+        return jnp.real(read(plan, g.astype(jnp.result_type(g.dtype, jnp.complex64)), *args))
+
+    wrapped.__doc__ = read.__doc__
+    return wrapped
 
 
+@_complex_read
 def _interp_points_jax(plan: NufftPlan, g, x, y):
     """:func:`_interp_points` in JAX."""
-    lk, wk = _stencil(x, plan.nk, plan.W, plan.beta_k)
+    ek, wk = _stencil_base(x, plan.nk, plan.W, plan.beta_k)
     lm, wm = _stencil(y, plan.nm, plan.W, plan.beta_m)
+    lk = _rows(plan, ek)
     gg = g[lk[:, :, None], lm[:, None, :]]  # (Npts, W, W)
     return _stencil_sum(wk, wm, gg)
 
@@ -303,25 +306,36 @@ def _fold_axis(gp, n: int, axis: int):
     return gp.reshape(shape).sum(axis=axis)
 
 
-def _spread_blocks(plan: NufftPlan, blocks, starts):
-    """Add ``(G, W, W)`` blocks onto the periodic ``(nk, nm)`` grid at ``starts`` (G, 2).
+def _block_starts(plan: NufftPlan, ek0, em0):
+    """``(G, 2)`` block starts on the stored grid from un-wrapped stencil bases: the k start
+    modulo ``nk`` (periodic) or offset into the window (clamped), the m start modulo ``nm``."""
+    sk = jnp.clip(ek0 - plan.k0, 0, plan.nr - plan.W) if plan.window else ek0 % plan.nk
+    return jnp.stack([sk, em0 % plan.nm], axis=1)
 
-    One window write per block on a grid padded by ``W - 1`` (so no window wraps), then
-    the padding is folded back.  ``starts`` must lie in ``[0, nk) x [0, nm)``.
+
+def _spread_blocks(plan: NufftPlan, blocks, starts):
+    """Add ``(G, W, W)`` blocks onto the stored ``(nr, nm)`` grid at ``starts`` (G, 2).
+
+    One window write per block on a grid padded by ``W - 1`` along each periodic axis (so no
+    window wraps), then the padding is folded back.  ``starts`` must lie in ``[0, nk) x [0,
+    nm)`` (periodic) or ``[0, nr - W] x [0, nm)`` (windowed).
     """
     W = plan.W
-    gp = jnp.zeros((plan.nk + W - 1, plan.nm + W - 1), dtype=blocks.dtype)
+    rows = plan.nr if plan.window else plan.nk + W - 1
+    gp = jnp.zeros((rows, plan.nm + W - 1), dtype=blocks.dtype)
     gp = jax.lax.scatter_add(
         gp, starts, blocks, _WINDOW_DIMS, mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS
     )
-    return _fold_axis(_fold_axis(gp, plan.nk, 0), plan.nm, 1)
+    if not plan.window:
+        gp = _fold_axis(gp, plan.nk, 0)
+    return _fold_axis(gp, plan.nm, 1)
 
 
 def _scatter_cells(plan: NufftPlan, blocks, lk, lm):
     """Add per-point ``(N, W, W)`` blocks onto the grid cell by cell (``lk``, ``lm``:
-    ``(N, W)`` wrapped indices).  The spread used off CPU: on GPU its atomic adds beat
+    ``(N, W)`` stored-grid indices).  The spread used off CPU: on GPU its atomic adds beat
     the window and grouped forms (measured on an RTX 3050; ``docs/performance.md``)."""
-    g = jnp.zeros((plan.nk, plan.nm), dtype=blocks.dtype)
+    g = jnp.zeros((plan.nr, plan.nm), dtype=blocks.dtype)
     return g.at[lk[:, :, None], lm[:, None, :]].add(blocks)
 
 
@@ -348,30 +362,28 @@ def _spread_points_jax(plan: NufftPlan, vals, x, y):
     (:func:`_scatter_cells`), the platform chosen when the program is lowered (the two
     agree to roundoff).
     """
-    lk, wk = _stencil(x, plan.nk, plan.W, plan.beta_k)
-    lm, wm = _stencil(y, plan.nm, plan.W, plan.beta_m)
+    ek, wk = _stencil_base(x, plan.nk, plan.W, plan.beta_k)
+    em, wm = _stencil_base(y, plan.nm, plan.W, plan.beta_m)
     vals = jnp.asarray(vals)
     blocks = (wk[:, :, None] * wm[:, None, :]) * vals[:, None, None]
     return jax.lax.platform_dependent(
-        blocks, lk, lm,
-        cpu=lambda b, k, m: _spread_blocks(plan, b, jnp.stack([k[:, 0], m[:, 0]], axis=1)),
-        default=lambda b, k, m: _scatter_cells(plan, b, k, m),
+        blocks, ek, em,
+        cpu=lambda b, k, m: _spread_blocks(plan, b, _block_starts(plan, k[:, 0], m[:, 0])),
+        default=lambda b, k, m: _scatter_cells(plan, b, _rows(plan, k), m % plan.nm),
     )
 
 
-def nufft2d2(plan: NufftPlan, coeffs, x, y, *, theta_last: bool = False):
-    """Type-2: ``f_j = sum_{k,m} coeffs[k,m] exp(i(k x_j + m y_j))``.
+def nufft2d2(plan: NufftPlan, coeffs, x, y):
+    """Type-2: ``f_j = sum_{k,m} coeffs[k,m] exp(i(k x_j + m y_j))`` on a periodic plan.
 
-    ``coeffs`` (Nk, Nm) complex (centered modes; ``(Nm, Nk)`` with ``theta_last``);
-    ``x, y`` (Npts,) on ``[0,2pi)``.
+    ``coeffs`` (Nk, Nm) complex (centered modes); ``x, y`` (Npts,) on ``[0,2pi)``.
     """
-    return _interp_points(plan, _modes_to_grid(plan, coeffs, theta_last=theta_last), x, y)
+    return _interp_points(plan, _modes_to_grid(plan, coeffs), x, y)
 
 
-def nufft2d1(plan: NufftPlan, vals, x, y, *, theta_last: bool = False):
-    """Type-1: ``coeffs[k,m] = sum_j vals_j exp(-i(k x_j + m y_j))`` -- transpose of type-2
-    (``(Nm, Nk)`` with ``theta_last``)."""
-    return _grid_to_modes(plan, _spread_points(plan, vals, x, y), theta_last=theta_last)
+def nufft2d1(plan: NufftPlan, vals, x, y):
+    """Type-1: ``coeffs[k,m] = sum_j vals_j exp(-i(k x_j + m y_j))`` -- transpose of type-2."""
+    return _grid_to_modes(plan, _spread_points(plan, vals, x, y))
 
 
 # --------------------------------------------------------------------------- #
@@ -388,14 +400,15 @@ class PreparedPoints:
     * ``buckets``: a tuple of ``(slots (G, K) int32, starts (G, 2) int32)``, one per
       group size ``K``.  A group is up to ``K`` points sharing one base cell; ``slots``
       index the points (``N`` pads a short group: it addresses an appended zero row),
-      ``starts`` is the cell modulo the grid;
+      ``starts`` is the cell on the stored grid (:func:`_block_starts`);
     * ``wk``, ``wm`` ``(N, W)`` float64 kernel weights, or ``None`` unless stored.
 
-    Static: ``plan_key = (Nk, Nm, eps)`` of the :func:`nufft_plan` it was prepared for,
-    and ``npts``.
+    Static: ``plan_key = (Nk, Nm, eps, window)`` of the :func:`nufft_plan` it was prepared
+    for, and ``npts``.
     """
 
-    def __init__(self, base, buckets, wk, wm, *, plan_key: tuple[int, int, float], npts: int):
+    def __init__(self, base, buckets, wk, wm, *, plan_key: tuple[int, int, float, bool],
+                 npts: int):
         self.base, self.buckets, self.wk, self.wm = base, buckets, wk, wm
         self.plan_key, self.npts = plan_key, npts
 
@@ -454,9 +467,10 @@ def _group_cells(cell: np.ndarray, k_max: int):
 
 
 def prepare_points_plan(
-    plan_key: tuple[int, int, float], x, y, *, group_size: int, store_weights: bool
+    plan_key: tuple, x, y, *, group_size: int, store_weights: bool
 ) -> PreparedPoints:
-    """Prepare points ``x, y`` (NumPy, torus coordinates) for ``nufft_plan(*plan_key)``; host side."""
+    """Prepare points ``x, y`` (NumPy, torus coordinates) for ``nufft_plan(*plan_key)``; host
+    side. On a windowed plan every point's stencil must lie in the window (raises)."""
     if group_size < 1:
         raise ValueError(f"group_size must be >= 1; got {group_size}")
     plan = nufft_plan(*plan_key)
@@ -465,7 +479,15 @@ def prepare_points_plan(
     # Same correctly-rounded product as _stencil; the in-call weights use this base.
     bk = np.ceil(x * (plan.nk / TWO_PI)).astype(np.int64) - W // 2
     bm = np.ceil(y * (plan.nm / TWO_PI)).astype(np.int64) - W // 2
-    sk, sm = bk % plan.nk, bm % plan.nm
+    if plan.window:
+        sk = bk - plan.k0
+        bad = (sk < 0) | (sk > plan.nr - W)
+        if np.any(bad):
+            raise ValueError(f"{int(np.sum(bad))} of {x.size} points have a k stencil outside "
+                             f"the grid window (x outside (-2, nk/2 + 1] cells)")
+    else:
+        sk = bk % plan.nk
+    sm = bm % plan.nm
     buckets = tuple(
         (jnp.asarray(slots), jnp.asarray(np.stack([sk[p], sm[p]], axis=1).astype(np.int32)))
         for _, slots, p in _group_cells(sk * plan.nm + sm, group_size)
@@ -502,10 +524,11 @@ def _in_prepared_cell(coord, base, n: int, W: int):
     return (d >= -1.0 - tol) & (d <= tol)
 
 
+@_complex_read
 def _interp_prepared(plan: NufftPlan, g, wk, wm, base):
     """:func:`_interp_points` with the stencil bases and weights supplied."""
     off = jnp.arange(plan.W)
-    lk = (base[:, 0, None] + off[None, :]) % plan.nk
+    lk = _rows(plan, base[:, 0, None] + off[None, :])
     lm = (base[:, 1, None] + off[None, :]) % plan.nm
     gg = g[lk[:, :, None], lm[:, None, :]]
     return _stencil_sum(wk, wm, gg)
@@ -522,7 +545,7 @@ def _spread_grouped(plan: NufftPlan, vals, wk, wm, buckets):
     vals = jnp.asarray(vals)
     dtype = jnp.result_type(vals, wk)
     if not buckets:
-        return jnp.zeros((plan.nk, plan.nm), dtype=dtype)
+        return jnp.zeros((plan.nr, plan.nm), dtype=dtype)
     A = jnp.concatenate([wk * vals[:, None], jnp.zeros((1, W), dtype)])
     M = jnp.concatenate([wm, jnp.zeros((1, W), wm.dtype)])
     blocks = [jnp.sum(A[s][:, :, :, None] * M[s][:, :, None, :], axis=1) for s, _ in buckets]
@@ -533,7 +556,7 @@ def _spread_grouped(plan: NufftPlan, vals, wk, wm, buckets):
 def _spread_prepared_cells(plan: NufftPlan, vals, wk, wm, base):
     """Transpose of :func:`_interp_prepared` by the per-cell scatter-add (off CPU)."""
     off = jnp.arange(plan.W)
-    lk = (base[:, 0, None] + off[None, :]) % plan.nk
+    lk = _rows(plan, base[:, 0, None] + off[None, :])
     lm = (base[:, 1, None] + off[None, :]) % plan.nm
     blocks = (wk[:, :, None] * wm[:, None, :]) * jnp.asarray(vals)[:, None, None]
     return _scatter_cells(plan, blocks, lk, lm)

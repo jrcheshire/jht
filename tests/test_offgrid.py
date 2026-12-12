@@ -288,14 +288,14 @@ def test_half_grid_harmonic_stage_matches_full_grid(spin, lmax):
     a, b = offgrid._channels(p, alm)
     Cpos = synth_contract(pos, x, a)
     Cneg = Cpos if spin == 0 else synth_contract(neg, x, b)
-    ref = offgrid._coeffs_to_Fkm(p, Cpos, Cneg)
-    got = offgrid._alm_to_Fkm(p, alm)
-    assert float(jnp.max(jnp.abs(got - ref)) / jnp.max(jnp.abs(ref))) <= HALF_TOL
+    gp, gn = offgrid._alm_to_cc(p, alm)
+    for got, ref in ((gp, Cpos), (gn, Cneg)):
+        assert float(jnp.max(jnp.abs(got - ref)) / jnp.max(jnp.abs(ref))) <= HALF_TOL
 
-    G = jnp.asarray(rng.standard_normal(ref.shape) + 1j * rng.standard_normal(ref.shape))
-    Cpc, Cnc = offgrid._Fkm_to_coeffs(p, G)
+    Cpc, Cnc = (jnp.asarray(rng.standard_normal(Cpos.shape) + 1j * rng.standard_normal(Cpos.shape))
+                for _ in range(2))
     ref_a = offgrid._channels_adjoint(p, adjoint_contract(pos, x, Cpc), adjoint_contract(neg, x, Cnc))
-    got_a = offgrid._Fkm_to_alm(p, G)
+    got_a = offgrid._cc_to_alm(p, Cpc + Cnc) if spin == 0 else offgrid._cc_to_alm(p, Cpc, Cnc)
     assert float(jnp.max(jnp.abs(got_a - ref_a)) / jnp.max(jnp.abs(ref_a))) <= HALF_TOL
 
 

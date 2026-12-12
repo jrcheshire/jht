@@ -3,10 +3,9 @@
 A read gathers a ``W x W`` stencil of grid values per point and sums it against
 separable weights. Compiled, gather, product, and sum fuse into one loop, so the read
 holds no per-point ``(W, W)`` block: its temporary memory stays below one float64
-``(N, W, W)`` array. Gated for ``synthesis_general`` (spin 0 and 2, a complex grid
-either way) and ``grid_to_points`` on the spin-2 (complex) grid. The real spin-0
-prepared grid is not gated: XLA materializes its gather indices whatever the product's
-form.
+``(N, W, W)`` array. Gated for ``synthesis_general`` (spin 0 and 2) and ``grid_to_points``
+(spin 0 and 2). The spin-0 grid is real; the JAX read gathers from its complex cast,
+since XLA's gather of a real grid does not fuse.
 
 The case this guards: a real-by-complex product split into real and imaginary parts
 gives the gather two consumers, and XLA then builds the full ``(N, W, W, 2)`` index
@@ -55,12 +54,13 @@ def test_synthesis_general_read_is_fused(spin):
     assert temp < _block_bytes(spin), (temp, _block_bytes(spin))
 
 
-def test_prepared_spin2_read_is_fused():
+@pytest.mark.parametrize("spin", [0, 2])
+def test_prepared_read_is_fused(spin):
     loc = _loc()
     points = prepare_points(loc, lmax=LMAX, epsilon=EPS)
-    x = jnp.asarray(np.random.default_rng(1).standard_normal(n_dof(LMAX, 2)))
-    grid = sky_to_grid_real(x, spin=2, lmax=LMAX, epsilon=EPS)
+    x = jnp.asarray(np.random.default_rng(1).standard_normal(n_dof(LMAX, spin)))
+    grid = sky_to_grid_real(x, spin=spin, lmax=LMAX, epsilon=EPS)
     temp = _temp_bytes(
-        lambda g, p, loc: grid_to_points(g, p, loc, spin=2), grid, points, jnp.asarray(loc)
+        lambda g, p, loc: grid_to_points(g, p, loc, spin=spin), grid, points, jnp.asarray(loc)
     )
-    assert temp < _block_bytes(2), (temp, _block_bytes(2))
+    assert temp < _block_bytes(spin), (temp, _block_bytes(spin))

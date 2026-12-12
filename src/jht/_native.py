@@ -6,11 +6,6 @@ library: the ``jaxht-native`` package, ``$JHT_NATIVE_LIB``, or ``native/build/``
 source checkout (``native/build.sh``). ``available()`` says whether it loaded; not on a
 CPU the build does not support, or with a ``jaxht-native`` of another version.
 
-``grid_place(plan, c)`` / ``grid_extract(plan, g)`` are the NUFFT's step between the
-centered modes (theta modes last) and the oversampled grid: deconvolution by the kernel's
-Fourier transform and zero padding, and its transpose (what ``_nufft._place_jax`` /
-``_extract_jax`` compute; XLA's gather runs that on one thread).
-
 The read and spread are JAX primitives, linear in the grid / the point values, with rules for
 forward and reverse differentiation and for ``vmap``. Derivatives with respect to the
 points are first order: the derivative rule uses the kernel's derivative weights
@@ -44,7 +39,8 @@ from ._nufft import TWO_PI, NufftPlan
 _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128",
             "jht_legendre_lambda", "jht_legendre_synth", "jht_legendre_adjoint",
             "jht_ring_synth", "jht_ring_adjoint", "jht_ring_geometry",
-            "jht_grid_place", "jht_grid_extract")
+            "jht_sgrid_synth_f64", "jht_sgrid_synth_c128", "jht_sgrid_adjoint_f64",
+            "jht_sgrid_adjoint_c128")
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
@@ -204,7 +200,8 @@ def _edge_poly(W: int, beta: float, De: int) -> np.ndarray:
 def supports(plan: NufftPlan) -> bool:
     """Whether the kernels cover ``plan``: a supported stencil width no wider than the
     grid, one kernel shape on both axes."""
-    if not available() or plan.beta_k != plan.beta_m or plan.W > min(plan.nk, plan.nm):
+    if (not available() or plan.beta_k != plan.beta_m
+            or plan.W > min(plan.nr, plan.nm)):
         return False
     D, De = ctypes.c_int64(), ctypes.c_int64()
     assert _lib is not None
@@ -217,13 +214,17 @@ def _require():
 
 
 def _params(plan: NufftPlan) -> dict:
+    """Primitive parameters: the k period ``nk`` (its scale), the stored rows ``nr`` from
+    ``k0`` (``window``: unwrapped; else ``nr == nk``, ``k0 == 0``, periodic), ``nm``, the
+    kernel."""
     if plan.beta_k != plan.beta_m:
         raise ValueError("native kernels assume one kernel shape on both axes")
-    return dict(nk=plan.nk, nm=plan.nm, W=plan.W, beta=float(plan.beta_k))
+    return dict(nk=plan.nk, nr=plan.nr, k0=plan.k0, window=plan.window, nm=plan.nm, W=plan.W,
+                beta=float(plan.beta_k))
 
 
-def _ffi(kind: str, data, x, y, out_shape, *, nk, nm, W, beta, order):
-    """The FFI call on a batch-major ``data`` (``(B, nk, nm)`` grids or ``(B, N)`` values)."""
+def _ffi(kind: str, data, x, y, out_shape, *, nk, k0, window, W, nm, beta, order, **_):
+    """The FFI call on a batch-major ``data`` (``(B, nr, nm)`` grids or ``(B, N)`` values)."""
     _require()
     D, De = _degrees(W)
     name = f"jht_{kind}_{'c128' if jnp.iscomplexobj(data) else 'f64'}"
@@ -232,33 +233,34 @@ def _ffi(kind: str, data, x, y, out_shape, *, nk, nm, W, beta, order):
         jnp.asarray(_kernel_poly(W, beta, D)), jnp.asarray(_edge_poly(W, beta, De)),
         jnp.asarray(_kernel_poly(W, beta, D + 1, derivative=True)),
         W=np.int64(W), scale_k=np.float64(nk / TWO_PI), scale_m=np.float64(nm / TWO_PI),
-        beta=np.float64(beta), order=np.int64(order),
+        beta=np.float64(beta), order=np.int64(order), k0=np.int64(k0),
+        window=np.int64(window),
     )
 
 
-def _read_impl(g, x, y, *, nk, nm, W, beta, order):
+def _read_impl(g, x, y, *, nr, nm, **p):
     batch = g.shape[:-2]
     B = math.prod(batch)
-    out = _ffi("read", g.reshape((B, nk, nm)), x, y, (B, x.shape[0]),
-               nk=nk, nm=nm, W=W, beta=beta, order=order)
+    out = _ffi("read", g.reshape((B, nr, nm)), x, y, (B, x.shape[0]), nm=nm, **p)
     return out.reshape(batch + x.shape)
 
 
-def _spread_impl(v, x, y, *, nk, nm, W, beta, order):
+def _spread_impl(v, x, y, *, nr, nm, **p):
     batch = v.shape[:-1]
     B = math.prod(batch)
-    out = _ffi("spread", v.reshape((B, x.shape[0])), x, y, (B, nk, nm),
-               nk=nk, nm=nm, W=W, beta=beta, order=order)
-    return out.reshape(batch + (nk, nm))
+    out = _ffi("spread", v.reshape((B, x.shape[0])), x, y, (B, nr, nm), nm=nm, **p)
+    return out.reshape(batch + (nr, nm))
 
 
-read_p = Primitive("jht_native_read")  # (*batch, nk, nm) grids, (N,) points -> (*batch, N)
-spread_p = Primitive("jht_native_spread")  # (*batch, N) values, (N,) points -> (*batch, nk, nm)
+read_p = Primitive("jht_native_read")  # (*batch, nr, nm) grids, (N,) points -> (*batch, N)
+spread_p = Primitive("jht_native_spread")  # (*batch, N) values, (N,) points -> (*batch, nr, nm)
 read_p.def_impl(_read_impl)
 spread_p.def_impl(_spread_impl)
 read_p.def_abstract_eval(lambda g, x, y, **p: ShapedArray(g.shape[:-2] + x.shape, g.dtype))
 spread_p.def_abstract_eval(
-    lambda v, x, y, *, nk, nm, **p: ShapedArray(v.shape[:-1] + (nk, nm), v.dtype))
+    lambda v, x, y, *, nr, nm, **p: ShapedArray(v.shape[:-1] + (nr, nm), v.dtype))
+
+
 class _Shape(NamedTuple):
     """The fields of a NUFFT plan the JAX stencil functions use."""
 
@@ -267,14 +269,17 @@ class _Shape(NamedTuple):
     W: int
     beta_k: float
     beta_m: float
+    window: bool
+    k0: int
+    nr: int
 
 
-def _read_jax(g, x, y, *, nk, nm, W, beta, order):
+def _read_jax(g, x, y, *, nk, nr, k0, window, nm, W, beta, order):
     """:func:`_read_impl` in JAX (``_nufft._interp_points_jax``; derivative orders by
     ``jvp`` in the points: each output depends on its own point only)."""
     from ._nufft import _interp_points_jax
 
-    shape = _Shape(nk, nm, W, beta, beta)
+    shape = _Shape(nk, nm, W, beta, beta, window, k0, nr)
     batch = g.shape[:-2]
 
     def one(g2):
@@ -284,21 +289,21 @@ def _read_jax(g, x, y, *, nk, nm, W, beta, order):
             return jax.jvp(lambda x: _interp_points_jax(shape, g2, x, y), (x,), (jnp.ones_like(x),))[1]
         return jax.jvp(lambda y: _interp_points_jax(shape, g2, x, y), (y,), (jnp.ones_like(y),))[1]
 
-    out = jax.vmap(one)(g.reshape((-1, nk, nm)))
+    out = jax.vmap(one)(g.reshape((-1, nr, nm)))
     return out.reshape(batch + x.shape)
 
 
-def _spread_jax(v, x, y, *, nk, nm, W, beta, order):
+def _spread_jax(v, x, y, *, nr, nm, order, **p):
     """:func:`_spread_impl` in JAX: the exact transpose of :func:`_read_jax`."""
     batch = v.shape[:-1]
-    zero = jnp.zeros((nk, nm), v.dtype)
+    zero = jnp.zeros((nr, nm), v.dtype)
 
     def one(v1):
-        read = lambda g: _read_jax(g, x, y, nk=nk, nm=nm, W=W, beta=beta, order=order)  # noqa: E731
+        read = lambda g: _read_jax(g, x, y, nr=nr, nm=nm, order=order, **p)  # noqa: E731
         return jax.linear_transpose(read, zero)(v1)[0]
 
     out = jax.vmap(one)(v.reshape((-1, x.shape[0])))
-    return out.reshape(batch + (nk, nm))
+    return out.reshape(batch + (nr, nm))
 
 
 # CPU: the native kernels. Elsewhere the JAX implementation, so that a program holding
@@ -422,137 +427,22 @@ def _points(x, y):
 
 
 def read(plan: NufftPlan, g, x, y, order: int = 0):
-    """Stencil read of the grid ``g`` ``(*batch, nk, nm)`` (float64 or complex128) at the
+    """Stencil read of the grid ``g`` ``(*batch, nr, nm)`` (float64 or complex128) at the
     points ``x, y`` ``(N,)``: ``(*batch, N)``. ``order`` 1 / 2: with the kernel's d/dx /
-    d/dy weights."""
+    d/dy weights. On a windowed plan a point whose stencil leaves the window reads NaN."""
     _require()
     g = jnp.asarray(g)
-    if g.shape[-2:] != (plan.nk, plan.nm):
-        raise ValueError(f"grid must end in ({plan.nk}, {plan.nm}); got {g.shape}")
+    if g.shape[-2:] != (plan.nr, plan.nm):
+        raise ValueError(f"grid must end in ({plan.nr}, {plan.nm}); got {g.shape}")
     return read_p.bind(g, *_points(x, y), **_params(plan), order=order)
 
 
 def spread(plan: NufftPlan, vals, x, y, order: int = 0):
-    """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nk, nm)`` grids."""
+    """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nr, nm)`` grids. On a
+    windowed plan a point whose stencil leaves the window adds nothing."""
     _require()
     vals = jnp.asarray(vals)
     x, y = _points(x, y)
     if vals.shape[-1:] != x.shape:
         raise ValueError(f"values must end in ({x.shape[0]},); got {vals.shape}")
     return spread_p.bind(vals, x, y, **_params(plan), order=order)
-
-
-# --------------------------------------------------------------------------- #
-# the NUFFT's mode <-> oversampled-grid step (deconvolution and zero padding)
-# --------------------------------------------------------------------------- #
-def grid_key(plan: NufftPlan) -> tuple:
-    """The static parameters of a plan's mode <-> grid step: ``(Nk, Nm, nk, nm, W, beta_k,
-    beta_m)`` (hashable, a primitive parameter)."""
-    return (plan.Nk, plan.Nm, plan.nk, plan.nm, plan.W, float(plan.beta_k), float(plan.beta_m))
-
-
-@lru_cache(maxsize=None)
-def _grid_tables_np(key: tuple) -> tuple[np.ndarray, ...]:
-    """``1 / corr_k``, ``1 / corr_m``, ``kbins``, ``mbins`` of :func:`jht._nufft.nufft_plan`,
-    rebuilt from :func:`grid_key` by the same functions."""
-    from ._nufft import _correction
-
-    Nk, Nm, nk, nm, W, bk, bm = key
-    kbins = np.arange(-(Nk // 2), -(Nk // 2) + Nk) % nk
-    mbins = np.arange(-(Nm // 2), -(Nm // 2) + Nm) % nm
-    return (1.0 / _correction(Nk, nk, W, bk), 1.0 / _correction(Nm, nm, W, bm),
-            kbins.astype(np.int64), mbins.astype(np.int64))
-
-
-def _grid_tables(key: tuple):
-    return tuple(jnp.asarray(t) for t in _grid_tables_np(key))
-
-
-def _place_impl(c, *, key):
-    _require()
-    Nk, Nm, nk, nm = key[:4]
-    batch = c.shape[:-2]
-    B = math.prod(batch)
-    out = jax.ffi.ffi_call("jht_grid_place", jax.ShapeDtypeStruct((B, nk, nm), jnp.complex128))(
-        c.reshape((B, Nm, Nk)), *_grid_tables(key))
-    return out.reshape(batch + (nk, nm))
-
-
-def _extract_impl(g, *, key):
-    _require()
-    Nk, Nm, nk, nm = key[:4]
-    batch = g.shape[:-2]
-    B = math.prod(batch)
-    out = jax.ffi.ffi_call("jht_grid_extract", jax.ShapeDtypeStruct((B, Nm, Nk), jnp.complex128))(
-        g.reshape((B, nk, nm)), *_grid_tables(key))
-    return out.reshape(batch + (Nm, Nk))
-
-
-place_p = Primitive("jht_native_grid_place")  # (*batch, Nm, Nk) modes -> (*batch, nk, nm) grid
-extract_p = Primitive("jht_native_grid_extract")  # its transpose
-place_p.def_impl(_place_impl)
-extract_p.def_impl(_extract_impl)
-place_p.def_abstract_eval(lambda c, *, key: ShapedArray(c.shape[:-2] + (key[2], key[3]),
-                                                       jnp.complex128))
-extract_p.def_abstract_eval(lambda g, *, key: ShapedArray(g.shape[:-2] + (key[1], key[0]),
-                                                         jnp.complex128))
-mlir.register_lowering(place_p, mlir.lower_fun(_place_impl, multiple_results=False),
-                       platform="cpu")
-mlir.register_lowering(extract_p, mlir.lower_fun(_extract_impl, multiple_results=False),
-                       platform="cpu")
-
-
-def _grid_jvp(prim):
-    def jvp(primals, tangents, **p):
-        out = prim.bind(*primals, **p)
-        (t,) = tangents
-        if type(t) is ad.Zero:
-            return out, ad.Zero.from_primal_value(out)
-        return out, prim.bind(t, **p)
-
-    return jvp
-
-
-def _grid_transpose(other):  # real weights and a 0/1 placement: the transpose is the other
-    def transpose(ct, x, **p):
-        if type(ct) is ad.Zero:
-            return (ad.Zero(x.aval),)
-        return (other.bind(ct, **p),)
-
-    return transpose
-
-
-def _grid_batch(prim):
-    def rule(args, dims, **p):
-        (a,), (d,) = args, dims
-        return prim.bind(jnp.moveaxis(a, d, 0), **p), 0
-
-    return rule
-
-
-ad.primitive_jvps[place_p] = _grid_jvp(place_p)
-ad.primitive_jvps[extract_p] = _grid_jvp(extract_p)
-ad.primitive_transposes[place_p] = _grid_transpose(extract_p)
-ad.primitive_transposes[extract_p] = _grid_transpose(place_p)
-batching.primitive_batchers[place_p] = _grid_batch(place_p)
-batching.primitive_batchers[extract_p] = _grid_batch(extract_p)
-
-
-def grid_place(plan: NufftPlan, c):
-    """Centered modes ``c`` ``(*batch, Nm, Nk)`` (theta modes last) -> the zero-padded,
-    deconvolved oversampled grid ``(*batch, nk, nm)``: ``grid[kbins[k], mbins[m]] = c[m, k]
-    (1 / corr_k[k]) (1 / corr_m[m])``, zero elsewhere."""
-    _require()
-    c = jnp.asarray(c).astype(jnp.complex128)
-    if c.shape[-2:] != (plan.Nm, plan.Nk):
-        raise ValueError(f"modes must end in ({plan.Nm}, {plan.Nk}); got {c.shape}")
-    return place_p.bind(c, key=grid_key(plan))
-
-
-def grid_extract(plan: NufftPlan, g):
-    """Transpose of :func:`grid_place`: grid ``(*batch, nk, nm)`` -> modes ``(*batch, Nm, Nk)``."""
-    _require()
-    g = jnp.asarray(g).astype(jnp.complex128)
-    if g.shape[-2:] != (plan.nk, plan.nm):
-        raise ValueError(f"grid must end in ({plan.nk}, {plan.nm}); got {g.shape}")
-    return extract_p.bind(g, key=grid_key(plan))

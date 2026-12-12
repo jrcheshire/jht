@@ -89,7 +89,8 @@ def test_map2alm_gpu_matches_cpu(nside, lmax, spin):
 def _offgrid_loc(lmax, n, seed):
     """Uniform points, a dense clump (grouped spreader), grid nodes and the poles."""
     rng = np.random.default_rng(seed)
-    nk, nm = jht.offgrid_grid_shape(lmax)
+    plan = jht.offgrid._prepare(lmax, 0, 1e-10).nplan
+    nk, nm = plan.nk, plan.nm
     uni = np.stack([np.arccos(rng.uniform(-1, 1, n)), rng.uniform(0, 2 * np.pi, n)], 1)
     clump = np.stack([1.1 + 0.004 * rng.random(n), 4.0 + 0.004 * rng.random(n)], 1)
     nodes = np.stack([2 * np.pi * rng.integers(1, nk // 2, n // 4) / nk,

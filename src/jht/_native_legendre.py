@@ -268,3 +268,43 @@ def adjoint_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block="auto", lam=None, 
 
     out = _on_cpu(native_fn, jax_fn, *(_complex(v) for v in (Vpn, Sp, Vmn, Sm)))
     return out[0], out[1]
+
+
+def synth_legs(plan_p, plan_m, x, bp, bm, ell_block="auto", *, native=False):
+    """The half-grid contraction stacked as ``(nch, 2, M, T)`` (per channel: north values,
+    south sums): :func:`synth_eo` of ``bp`` (spin 0, ``nch = 1``; ``plan_m`` and ``bm``
+    unused) or :func:`synth_ns` (``nch = 2``). Natively one kernel output, unsplit."""
+    spin0 = plan_p.spin == 0
+
+    def jax_fn(cp, cm):
+        if spin0:
+            return jnp.stack(synth_contract_eo(plan_p, x, cp, ell_block))[None]
+        FpN, FpS, FmN, FmS = synth_contract_ns(plan_p, plan_m, x, cp, cm, ell_block)
+        return jnp.stack([jnp.stack([FpN, FpS]), jnp.stack([FmN, FmS])])
+
+    if not native:
+        return jax_fn(bp, bm)
+    if plan_p.spin < 0:
+        raise ValueError("synth_legs: plan_p must be the +s plan")
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    return _on_cpu(lambda cp, cm: synth_p.bind(cp[None] if spin0 else jnp.stack([cp, cm]), **kw),
+                   jax_fn, _complex(bp), _complex(bm))
+
+
+def adjoint_legs(plan_p, plan_m, x, V, ell_block="auto", *, native=False):
+    """Transpose of :func:`synth_legs`: ``V`` ``(nch, 2, M, T)`` -> ``(nch, M, L1)`` dense
+    coefficient cotangents (:func:`adjoint_eo` / :func:`adjoint_ns`)."""
+    spin0 = plan_p.spin == 0
+
+    def jax_fn(V):
+        if spin0:
+            return adjoint_contract_eo(plan_p, x, V[0, 0], V[0, 1], ell_block)[None]
+        return jnp.stack(adjoint_contract_ns(plan_p, plan_m, x, V[0, 0], V[0, 1], V[1, 0],
+                                             V[1, 1], ell_block))
+
+    if not native:
+        return jax_fn(V)
+    if plan_p.spin < 0:
+        raise ValueError("adjoint_legs: plan_p must be the +s plan")
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    return _on_cpu(lambda V: adj_p.bind(V, **kw), jax_fn, _complex(V))

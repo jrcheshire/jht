@@ -50,7 +50,8 @@ def backend(name):
 
 
 def _plan(eps, lmax=24):
-    return offgrid._prepare(lmax, 0, eps).nplan
+    """The periodic NUFFT plan of the off-grid modes at ``(lmax, eps)``."""
+    return _nufft.nufft_plan(offgrid._prepare(lmax, 0, eps).ntheta_d, 2 * lmax + 1, eps)
 
 
 def _points(plan, n, seed):
@@ -86,6 +87,57 @@ def test_read_and_spread_match_jax(eps, complex_):
     assert read.dtype == g.dtype and spread.dtype == v.dtype
     assert _rel(read, _nufft._interp_points_jax(plan, g, x, y)) <= VALUE_TOL
     assert _rel(spread, _nufft._spread_points_jax(plan, v, x, y)) <= VALUE_TOL
+
+
+def _window_points(plan, n, seed):
+    """Points whose k stencils lie in a windowed plan's rows: theta in [0, pi], the poles,
+    the margins beyond them, grid nodes; phi anywhere (periodic)."""
+    rng = np.random.default_rng(seed)
+    d = TWO_PI / plan.nk
+    x = np.concatenate([rng.uniform(0.0, np.pi, n), d * rng.integers(0, plan.nk // 2 + 1, n),
+                        [0.0, np.pi, -1.9 * d, np.pi + 0.99 * d, -1e-15]])
+    y = np.concatenate([rng.uniform(-1.0, TWO_PI + 1.0, 2 * n), [0.0, TWO_PI - 1e-15, 3.0, 7.0, -0.1]])
+    return jnp.asarray(x), jnp.asarray(y)
+
+
+@pytest.mark.parametrize("complex_", [False, True])
+@pytest.mark.parametrize("eps", [1e-4, 1e-10])
+@pytest.mark.parametrize("npts", [300, 6000])  # unsorted and tile-sorted
+def test_window_read_and_spread_match_jax(eps, complex_, npts):
+    plan = offgrid._prepare(24, 0, eps).nplan
+    assert plan.window
+    x, y = _window_points(plan, npts, 31)
+    assert bool(jnp.all(_nufft.in_window(plan, x)))
+    rng = np.random.default_rng(32)
+    g, v = _data(rng, (plan.nr, plan.nm), complex_), _data(rng, x.shape, complex_)
+    read = jax.jit(lambda g, x, y: _native.read(plan, g, x, y))(g, x, y)
+    spread = jax.jit(lambda v, x, y: _native.spread(plan, v, x, y))(v, x, y)
+    assert spread.shape == (plan.nr, plan.nm)
+    assert _rel(read, _nufft._interp_points_jax(plan, g, x, y)) <= VALUE_TOL
+    assert _rel(spread, _nufft._spread_points_jax(plan, v, x, y)) <= VALUE_TOL
+    lhs, rhs = jnp.sum(v * read), jnp.sum(spread * g)
+    assert float(jnp.abs(lhs - rhs) / jnp.sum(jnp.abs(v) * jnp.abs(read))) <= ADJ_TOL
+    for order in (1, 2):
+        got = _native.read(plan, g, x, y, order=order)
+        want = _native._read_jax(g, x, y, **_native._params(plan), order=order)
+        assert _rel(got, want) <= POINT_DERIV_TOL
+
+
+@pytest.mark.parametrize("npts", [300, 6000])
+def test_window_points_outside_read_nan_and_spread_nothing(npts):
+    plan = offgrid._prepare(24, 0, 1e-10).nplan
+    x, y = _window_points(plan, npts, 33)
+    d = TWO_PI / plan.nk
+    bad = jnp.asarray([-2.0 * d - 1e-9, np.pi + d + 1e-9, 4.0, -3.0])
+    xb = jnp.concatenate([x, bad])
+    yb = jnp.concatenate([y, jnp.asarray([1.0, 2.0, 3.0, 4.0])])
+    rng = np.random.default_rng(34)
+    g = _data(rng, (plan.nr, plan.nm), True)
+    v = _data(rng, xb.shape, True)
+    f = _native.read(plan, g, xb, yb)
+    assert bool(jnp.all(jnp.isnan(f[-4:]))) and bool(jnp.all(jnp.isfinite(f[:-4])))
+    np.testing.assert_array_equal(np.asarray(f[:-4]), np.asarray(_native.read(plan, g, x, y)))
+    assert _rel(_native.spread(plan, v, xb, yb), _native.spread(plan, v[:-4], x, y)) <= VALUE_TOL
 
 
 @pytest.mark.parametrize("complex_", [False, True])

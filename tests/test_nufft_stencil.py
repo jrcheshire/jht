@@ -99,7 +99,8 @@ POINT_DERIV_TOL = 1e-12
 
 @pytest.mark.parametrize("eps", [1e-4, 1e-10])
 def test_point_derivative_near_support_edge(eps):
-    plan = _prepare(24, 0, eps).nplan
+    p = _prepare(24, 0, eps)
+    plan = _nufft.nufft_plan(p.ntheta_d, 2 * 24 + 1, eps)  # the periodic grid of these modes
     rng = np.random.default_rng(31)
     x, y = near_edge_points(plan, 40, rng)
     g = jnp.asarray(rng.standard_normal((plan.nk, plan.nm)))

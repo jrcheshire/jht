@@ -316,8 +316,8 @@ def test_offgrid_harmonic_stage_native_vs_jax(spin):
     out = {}
     for name in ("native", "jax"):
         with backend(name):
-            F = offgrid._alm_to_Fkm(p, a)
-            out[name] = (F, offgrid._Fkm_to_alm(p, F))
+            legs = offgrid._alm_to_legs(p, a)
+            out[name] = (legs, offgrid._legs_to_alm(p, legs))
     for got, want in zip(out["native"], out["jax"]):
         assert _rel(got, want) <= CONTRACT_TOL
 
