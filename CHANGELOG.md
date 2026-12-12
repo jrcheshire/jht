@@ -13,6 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (spread) the JAX implementation per point on CPU, on a par with ducc0; no
   `(Npts, W, W)` intermediates. Differentiable (first order in the points), batched under
   `vmap`, deterministic. Results agree with the JAX implementation to ~1e-14.
+- The native Legendre kernels fit their hot loops to the vector registers of each ISA (16
+  with AVX2, 32 on arm64 and with AVX-512); built for AVX-512, the spin-1-3 kernels use
+  8-double vectors (spin 0 keeps 4). On one thread at nside 512 the on-grid transforms take
+  0.87-1.09x ducc0's time on x86-64 (AVX2 and AVX-512 builds).
 - Native CPU kernels for the NUFFT's step between the 2D Fourier modes and the
   oversampled grid (kernel deconvolution and zero padding, in both directions), which
   XLA's gather runs on one thread; agree with the JAX path to ~2e-16.

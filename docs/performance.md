@@ -96,6 +96,15 @@ stage alone (`alm2leg` / `leg2alm`, also printed by the script), the contraction
 contraction run as separate passes over a block of rings, which lets a batch of maps share
 one recursion; ducc0 fuses the two.
 
+On x86-64 (one thread, nside 512 / lmax 768, jht / ducc0 whole-transform time, synthesis /
+adjoint): with AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.00 / 1.01–1.02 for
+spin 2 and 0.91–0.94 / 0.93–0.94 for spin 0 on an AMD Zen 5 workstation, 1.05–1.09 /
+1.00–1.02 and 0.91–0.97 / 0.89–0.92 on an Intel i7-14700; built for AVX-512 (`x86-64-v4`, e.g. `pixi
+run build-native` on such a machine) 0.89 / 0.87 and 0.87 / 0.90 on the Zen 5. AVX2 keeps
+the kernels' hot loops within its 16 vector registers (smaller register groups than on
+arm64; `native/src/legendre_kernels.inc`); with AVX-512 the spin-s kernels use 8-double
+vectors and spin 0 keeps 4 (its synthesis is slower at 8).
+
 Compile and first call do not grow with nside, since the program is the same few kernel
 calls: at nside 1024 / lmax 1536 the first call (trace, compile and run) takes 0.17–0.44
 s and a steady call 0.05–0.13 s (JAX implementation: 13–20 s and 6.7–9.2 s); at nside

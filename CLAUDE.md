@@ -29,7 +29,7 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `_cache.py` | opt-in persistent compilation cache |
 | `_backend.py` | `set_backend` / `get_backend`: JAX or native CPU kernels, decided at trace time |
 | `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread and the NUFFT mode <-> grid step (deconvolution, zero padding): FFI primitives with derivative, transpose and batching rules; kernel polynomial fits; loads and registers every FFI target |
-| `_native_legendre.py`, `native/src/legendre.cc` | native half-grid Legendre / Wigner-d contraction (on-grid spin 0/2, off-grid harmonic stage spin 0–3); dispatch via `platform_dependent` |
+| `_native_legendre.py`, `native/src/legendre.cc`, `legendre_kernels.inc` | native half-grid Legendre / Wigner-d contraction (on-grid spin 0/2, off-grid harmonic stage spin 0–3); dispatch via `platform_dependent`; the `.inc` holds the vector-width-dependent kernels, compiled once per width (AVX-512: 4 doubles for spin 0, 8 for spin s) |
 | `_native_ring.py`, `native/src/ring.cc` | native on-grid ring stage (assembly, exact phase, m-fold, per-ring FFTs); real-linear primitives whose non-CPU lowering is `healpix._ring_stage` |
 | `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` |
 
