@@ -2,6 +2,7 @@
 
     pixi run python scripts/bench_legendre.py [--threads 1] [--cases 128:192 512:768]
         [--spins 0 2] [--batch 1] [--backend jax|native] [--out results.jsonl]
+    pixi run python scripts/bench_legendre.py --offgrid 2000 --spins 0 1 2 3 [--threads 1]
 
 Per ``(nside, lmax, spin)``: best-of steady-state time of jht's ``synthesis`` and
 ``adjoint_synthesis`` (whole transform: contraction, FFTs, ring assembly), of the bare
@@ -13,6 +14,10 @@ loop over ducc0 calls). ``--threads N`` limits XLA's CPU pool (and the native ke
 ``N`` threads (XLA: only ``N = 1`` is enforced, through
 ``--xla_cpu_multi_thread_eigen=false``); it is fixed per process, so compare thread
 counts in separate runs.
+
+``--offgrid LMAX`` instead times the off-grid harmonic stage's bare contraction (one sky,
+the north half of its Clenshaw-Curtis grid) for each of ``--spins`` (0..3), next to ducc0's
+Legendre stage on the same colatitudes.
 """
 
 from __future__ import annotations
@@ -34,6 +39,9 @@ def _args():
     ap.add_argument("--backend", default="jax", choices=["auto", "jax", "native"])
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--out", default=None, help="append one JSON line per case")
+    ap.add_argument("--offgrid", type=int, default=None, metavar="LMAX",
+                    help="instead: the off-grid harmonic stage's contraction (Clenshaw-Curtis "
+                         "north half) at this lmax, for --spins (0..3)")
     return ap.parse_args()
 
 
@@ -54,7 +62,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
 import jht  # noqa: E402
-from jht import healpix  # noqa: E402
+from jht import healpix, offgrid  # noqa: E402
 from jht import _backend  # noqa: E402
 from jht._native_legendre import adjoint_eo, adjoint_ns, synth_eo, synth_ns  # noqa: E402
 from jht._recursion import build_recursion_plan  # noqa: E402
@@ -164,9 +172,58 @@ def run_case(nside, lmax, spin, rng):
     return out
 
 
+def run_offgrid(lmax, spin, rng):
+    """The off-grid harmonic stage's bare contraction (native primitives or the JAX
+    contraction, per ``--backend``) and ducc0's Legendre stage on the same colatitudes."""
+    nthreads = A.threads or os.cpu_count()
+    p = offgrid._prepare(lmax, spin, 1e-10)
+    x = np.asarray(p.x_cc[: p.t_half])
+    M, T, nch = lmax + 1, len(x), 1 if spin == 0 else 2
+    out = dict(offgrid=True, lmax=lmax, spin=spin, rings=T, threads=nthreads,
+               backend=jht.get_backend())
+    c = rng.standard_normal((nch, M, M)) + 1j * rng.standard_normal((nch, M, M))
+    c = jnp.asarray(np.where(np.arange(M)[None, None, :] >= np.arange(M)[None, :, None], c, 0))
+    V = jnp.asarray(rng.standard_normal((nch, 2, M, T)) + 1j * rng.standard_normal((nch, 2, M, T)))
+    xj = jnp.asarray(x)
+    nat = _backend.use_native_legendre("bench_legendre")
+    kb = jht.get_ell_block()
+    pp = build_recursion_plan(x, spin, lmax)
+    if spin == 0:
+        syn = jax.jit(lambda c: jnp.stack(synth_eo(pp, xj, c[0], kb, native=nat)))
+        adj = jax.jit(lambda V: adjoint_eo(pp, xj, V[0, 0], V[0, 1], kb, native=nat))
+    else:
+        pm = build_recursion_plan(x, -spin, lmax)
+        syn = jax.jit(lambda c: jnp.stack(synth_ns(pp, pm, xj, c[0], c[1], kb, native=nat)))
+        adj = jax.jit(lambda V: jnp.stack(adjoint_ns(pp, pm, xj, V[0, 0], V[0, 1], V[1, 0],
+                                                     V[1, 1], kb, native=nat)))
+    out["contract_synth_s"] = best(syn, c, reps=A.reps)
+    out["contract_adjoint_s"] = best(adj, V, reps=A.reps)
+    th = np.arccos(x)
+    alm = rng.standard_normal((nch, healpix.alm_size(lmax))) + 0j
+    leg = ducc0.sht.experimental.alm2leg(alm=alm, lmax=lmax, theta=th, spin=spin,
+                                         nthreads=nthreads)
+    out["ducc_alm2leg_s"] = best(lambda: ducc0.sht.experimental.alm2leg(
+        alm=alm, lmax=lmax, theta=th, spin=spin, nthreads=nthreads), reps=A.reps)
+    out["ducc_leg2alm_s"] = best(lambda: ducc0.sht.experimental.leg2alm(
+        leg=leg, lmax=lmax, theta=th, spin=spin, nthreads=nthreads), reps=A.reps)
+    return out
+
+
 def main():
     jht.set_backend(A.backend)
     rng = np.random.default_rng(0)
+    if A.offgrid is not None:
+        for spin in A.spins:
+            r = run_offgrid(A.offgrid, spin, rng)
+            print(f"offgrid lmax {r['lmax']:5d} spin {spin} rings {r['rings']} thr {r['threads']:2d} "
+                  f"[{r['backend']}]  contract synth {1e3 * r['contract_synth_s']:9.2f} adj "
+                  f"{1e3 * r['contract_adjoint_s']:9.2f} ms | ducc leg "
+                  f"{1e3 * r['ducc_alm2leg_s']:8.2f} / {1e3 * r['ducc_leg2alm_s']:8.2f} ms",
+                  flush=True)
+            if A.out:
+                with open(A.out, "a") as f:
+                    f.write(json.dumps(r) + "\n")
+        return
     for case in A.cases:
         nside, lmax = (int(v) for v in case.split(":"))
         for spin in A.spins:
