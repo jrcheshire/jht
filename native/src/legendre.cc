@@ -18,6 +18,11 @@
 // jht's JAX recursion (tests/test_native_legendre.py). Folding pref_l into the recurrence
 // coefficients instead costs accuracy near the poles (~2x).
 //
+// Signs: the kernels hold nu_l = eps_k mu_l, k = l - lmin, eps = +, -, -, + for k mod 4, and
+// store alpha', beta' negated at odd k, so that every step is one multiply-add chain with no
+// negation, nu_l = nu_{l-2} + (alpha'_l x + beta'_l) nu_{l-1} (NEON has no vector a b - c);
+// pref carries eps. Negation is exact, so the values are those of the unsigned recursion.
+//
 // Range: a value is a mantissa times 2^(kExp * scale), scale an integer. The seed's scale
 // puts its mantissa in [2^-kExp/2, 2^kExp/2); whenever a mantissa exceeds 2^(kExp/2) the
 // pair (lambda_l, lambda_{l-1}) is multiplied by 2^-kExp and the scale incremented. A value
@@ -53,8 +58,9 @@ struct Seeds {
   const int64_t* pow_sin;   // (M,) exponent of sin(theta/2) (s != 0)
 };
 
-// Recurrence coefficients of one (m, s): index l produces mu_l, l = lmin+1 .. lmax (after
-// rescale(), gamma_l = 1); pref[l] = pref_l f_l turns mu_l into lambda_l.
+// Recurrence coefficients of one (m, s): index l produces nu_l, l = lmin+1 .. lmax (after
+// rescale(), gamma_l = 1, alpha and beta signed); pref[l] = eps pref_l f_l turns nu_l into
+// lambda_l.
 struct Coeffs {
   int64_t lmin = 0;
   std::vector<double> alpha, beta, gamma, pref;
@@ -96,17 +102,32 @@ struct Coeffs {
   }
 
   // mu_l = lambda_l / f_l with f_lmin = f_lmin+1 = 1, f_l = gamma_l f_{l-2}: the recursion
-  // becomes mu_l = (alpha'_l x + beta'_l) mu_{l-1} - mu_{l-2}; f_l goes into pref.
+  // becomes mu_l = (alpha'_l x + beta'_l) mu_{l-1} - mu_{l-2}; f_l goes into pref. Then the
+  // signs of the header: alpha', beta' negated at odd k = l - lmin, pref times eps_k.
   void rescale(int64_t lmax) {
     std::vector<double> f(lmax + 1, 1.0);
     for (int64_t l = lmin + 2; l <= lmax; ++l) f[l] = gamma[l] * f[l - 2];
     for (int64_t l = lmin + 1; l <= lmax; ++l) {
       const double r = f[l - 1] / f[l];
-      alpha[l] *= r;
-      beta[l] *= r;
+      const double sg = (l - lmin) & 1 ? -1.0 : 1.0;
+      alpha[l] *= sg * r;
+      beta[l] *= sg * r;
       gamma[l] = 1.0;
     }
-    for (int64_t l = lmin; l <= lmax; ++l) pref[l] *= f[l];
+    for (int64_t l = lmin; l <= lmax; ++l) {
+      const int64_t k = (l - lmin) & 3;
+      pref[l] *= (k == 1 || k == 2) ? -f[l] : f[l];
+    }
+  }
+
+  // The coefficients of (m, -s) from those of (m, s): beta changes sign, nothing else.
+  void negate_spin_of(const Coeffs& c) {
+    lmin = c.lmin;
+    alpha = c.alpha;
+    gamma = c.gamma;
+    pref = c.pref;
+    beta.resize(c.beta.size());
+    for (size_t l = 0; l < beta.size(); ++l) beta[l] = -c.beta[l];
   }
 };
 
@@ -159,7 +180,7 @@ void column(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, int64_t lmax
     seed(sd, m, s, rl, t, &p, &scale);
     out[lmin * T + t] = scale == 0 ? c.pref[lmin] * p : 0.0;
     for (int64_t l = lmin + 1; l <= lmax; ++l) {
-      const double r = (c.alpha[l] * x[t] + c.beta[l]) * p - q;
+      const double r = q + (c.alpha[l] * x[t] + c.beta[l]) * p;
       q = p;
       p = r;
       if (std::fabs(p) > kBig) {
@@ -244,7 +265,11 @@ constexpr int kBlock = kVW * kNV;
 typedef double vd __attribute__((vector_size(8 * kVW)));
 typedef int64_t vi __attribute__((vector_size(8 * kVW)));
 
-inline vd splat(double a) { return vd{} + a; }
+inline vd splat(double a) {  // a broadcast (vd{} + a would be an add: -0 + 0 = +0)
+  vd r;
+  for (int i = 0; i < kVW; ++i) r[i] = a;
+  return r;
+}
 
 inline double lane(const vd* v, int i) { return v[i / kVW][i % kVW]; }
 
@@ -286,30 +311,6 @@ struct Block {
     flags();
   }
 
-  // The step to l, with the range check unless the block is ready.
-  void step(const Coeffs& c, int64_t l) {
-    const vd a = splat(c.alpha[l]), b = splat(c.beta[l]), g = splat(c.gamma[l]);
-    const vd big = splat(kBig), nbig = splat(-kBig);
-    vi over = vi{};
-    for (int k = 0; k < kNV; ++k) {
-      const vd r = (a * x[k] + b) * p[k] - q[k];
-      q[k] = p[k];
-      p[k] = r;
-      over |= (r > big) | (r < nbig);
-    }
-    if (ready) return;
-    int64_t any = 0;
-    for (int i = 0; i < kVW; ++i) any |= over[i];
-    if (!any) return;
-    for (int i = 0; i < kBlock; ++i)
-      if (std::fabs(lane(p, i)) > kBig) {
-        p[i / kVW][i % kVW] *= kSmall;
-        q[i / kVW][i % kVW] *= kSmall;
-        ++scale[i];
-      }
-    flags();
-  }
-
   // The values that count at the current l.
   void values(vd* lam) const {
     for (int k = 0; k < kNV; ++k) lam[k] = ready ? p[k] : cf[k] * p[k];
@@ -343,7 +344,8 @@ constexpr int kChunk = 32;  // l values per lambda buffer
 typedef vd Lam[kChunk][kNV];
 
 // Fill lam[j] with the values at l0 + j, j < nl, of a ready block (every lane in range): the
-// steps run on local copies of the state, which the compiler keeps in registers.
+// steps run on local copies of the state, which the compiler keeps in registers. Two steps
+// per iteration, so p and q trade roles instead of being moved.
 inline void fill_ready(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam)[kNV]) {
   vd x[kNV], p[kNV], q[kNV];
   for (int k = 0; k < kNV; ++k) {
@@ -351,11 +353,22 @@ inline void fill_ready(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam)
     p[k] = bk.p[k];
     q[k] = bk.q[k];
   }
-  for (int j = 0; j < nl; ++j) {
-    const int64_t l = l0 + j;
-    const vd a = splat(c.alpha[l]), b = splat(c.beta[l]), g = splat(c.gamma[l]);
+  const double* al = c.alpha.data() + l0;
+  const double* be = c.beta.data() + l0;
+  int j = 0;
+  for (; j + 1 < nl; j += 2) {
+    const vd a0 = splat(al[j]), b0 = splat(be[j]), a1 = splat(al[j + 1]), b1 = splat(be[j + 1]);
     for (int k = 0; k < kNV; ++k) {
-      const vd r = (a * x[k] + b) * p[k] - q[k];
+      q[k] += (a0 * x[k] + b0) * p[k];  // the value at l0 + j
+      lam[j][k] = q[k];
+      p[k] += (a1 * x[k] + b1) * q[k];  // at l0 + j + 1
+      lam[j + 1][k] = p[k];
+    }
+  }
+  if (j < nl) {
+    const vd a = splat(al[j]), b = splat(be[j]);
+    for (int k = 0; k < kNV; ++k) {
+      const vd r = q[k] + (a * x[k] + b) * p[k];
       q[k] = p[k];
       p[k] = r;
       lam[j][k] = r;
@@ -385,10 +398,10 @@ inline int fill_checked(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam
   *over = false;
   for (; j < nl; ++j) {
     const int64_t l = l0 + j;
-    const vd a = splat(c.alpha[l]), b = splat(c.beta[l]), g = splat(c.gamma[l]);
+    const vd a = splat(c.alpha[l]), b = splat(c.beta[l]);
     vi ov = vi{};
     for (int k = 0; k < kNV; ++k) {
-      const vd r = (a * x[k] + b) * p[k] - q[k];
+      const vd r = q[k] + (a * x[k] + b) * p[k];
       q[k] = p[k];
       p[k] = r;
       ov |= (r > big) | (r < nbig);
@@ -454,7 +467,7 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
   const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
   Coeffs cp, cm;
   cp.build(m, s, sh.lmax);
-  if (s != 0) cm.build(m, -s, sh.lmax);
+  if (s != 0) cm.negate_spin_of(cp);
   const int64_t lmin = cp.lmin;
   constexpr int K = kBlock, N = kNV;
   // per b, vectors: spin 0 [even re, even im, odd re, odd im][N]; spin s [FpN, FpS, FmN, FmS][re/im][N]
@@ -584,7 +597,7 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
   const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
   Coeffs cp, cm;
   cp.build(m, s, sh.lmax);
-  if (s != 0) cm.build(m, -s, sh.lmax);
+  if (s != 0) cm.negate_spin_of(cp);
   const int64_t lmin = cp.lmin;
   constexpr int K = kBlock, N = kNV;
   std::vector<double> sum(B * nch * L1 * 2, 0.0);  // (b, ch, l, re/im), before pref
