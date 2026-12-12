@@ -14,7 +14,8 @@ jht covers work they cannot serve:
 - **End-to-end differentiability:** gradients through the transform, and on the off-grid
   path through the evaluation pointings, which a compiled FFI does not expose.
 - **Dependency control:** pure JAX + NumPy installs with `pip` and needs no C++/CUDA
-  build toolchain.
+  build toolchain. Optional prebuilt native CPU kernels (below) speed up the CPU path; the
+  JAX implementation stays complete without them.
 
 The leading JAX-native alternative, s2fft, has a precision defect in spin-2 HEALPix
 analysis: single-mode errors of 3–28% at band limits well below the sampling ceiling
@@ -155,11 +156,51 @@ default: `jax.grad` / `vjp` / `jacrev` / `jacfwd` all work.
 - **Pointing differentiability** belongs to the off-grid transforms
   (`docs/offgrid.md`).
 
+## Native CPU kernels
+
+On CPU, compiled kernels (C++ through the XLA FFI; `native/`, shipped as the optional
+`jaxht-native` package) can replace three parts of the JAX implementation.
+`jht.set_backend` chooses: `"auto"` (default) uses them on CPU when installed and
+applicable, `"jax"` never, `"native"` raises where they do not apply. Off CPU the JAX
+implementation runs.
+
+- **Legendre contraction** (`native/src/legendre.cc`, `jht._native_legendre`): the
+  half-grid contraction of the on-grid transforms (spin 0, ±2) and of the off-grid
+  harmonic stage (spins 0–3). The recursion is the rescaled three-term form
+  μ_ℓ = (α'_ℓ x + β'_ℓ) μ_{ℓ−1} − μ_{ℓ−2} (two fused multiply-adds per step, as in
+  libsharp); each value is a mantissa times an integer power of 2^600, and values below
+  ~5e-91 count as zero. Seed constants come from `jht._recursion`. Vectorized over
+  colatitudes, parallel over m. Stored Legendre tables (`tables=`) are not read.
+- **Ring stage** (`native/src/ring.cc`, `jht._native_ring`): north / south assembly,
+  the azimuth phase, folding m into each ring's length, the per-ring FFTs and the pixel
+  layout. Every HEALPix ring has φ₀ = 0 or π/N, so with m = qN + r the phase is
+  (−1)^q e^{iπr/N}, exact in m. FFTs: pocketfft (vendored, BSD-3-Clause), one plan per
+  ring length cached for the process (≈ 2·nside² complex values at the largest nside
+  used). Tasks are blocks of 8 adjacent rings, so spectra are read and written in
+  contiguous runs. `set_azimuth_fft_mode` / `set_cap_chunk` do not apply.
+- **Off-grid stencil** (`native/src/offgrid.cc`, `jht._native`): `docs/offgrid.md`.
+
+Each kernel is a linear JAX primitive with JVP (the primitive on the tangent), transpose
+and batching rules; a `vmap` batch is one call. The contraction's synthesis and adjoint
+are each other's transposes. The ring stage is only real-linear (it conjugates the −m
+half and takes real parts), so in JAX's pairing Re Σ x·y its transposes are
+transpose(synth)(c) = D ⊙ conj(adj(c)), with D = 2 − δ_{m0} (spin 0) or 1 and [m ≥ 1]
+on the +2 and −2 channels (spin 2), and transpose(adj)(d) = synth(conj d) with the m = 0
+term of the −m half included (× ½ for spin 0).
+
+The contraction picks its branch per platform with `jax.lax.platform_dependent`; the
+ring-stage primitives lower to the native kernels on CPU and to the JAX ring stage on
+other platforms, so a CPU program never traces the ~nside-op JAX ring stage. Programs
+exported for several platforms lower on each. Each output element is written by one
+task: results are bitwise repeatable, the same for a batch as for a loop, and independent
+of the thread count (XLA's CPU pool, capped by `JHT_NATIVE_THREADS`). Accuracy gates:
+`docs/accuracy.md`; speed: `docs/performance.md`.
+
 ## Non-goals
 
 - Arbitrary spin; non-HEALPix samplings.
-- A compiled (C++/CUDA) kernel. Pure JAX is a deliberate property; changing it is a
-  major decision.
+- A required compiled kernel. The JAX implementation is complete on every platform;
+  the native CPU kernels are an optional package, and there are no CUDA kernels.
 
 ## Validation harness
 

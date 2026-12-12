@@ -24,6 +24,15 @@ import pytest  # noqa: E402
 
 import jht  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _jax_backend():
+    """Stored tables are read by the JAX contraction only: pinned to the JAX implementation (the native one has its own tests)."""
+    old = jht.get_backend()
+    jht.set_backend("jax")
+    yield
+    jht.set_backend(old)
+
 pytestmark = pytest.mark.filterwarnings("ignore:jht. lmax=.*exceeds the HEALPix band-limit")
 
 ALG_TOL = 1e-12  # a-priori: same values, same contraction order
@@ -165,10 +174,18 @@ def test_table_block_overrides_setting():
 
 
 _CONST = re.compile(r'dense<"0x([0-9A-Fa-f]+)">')
+# a closed-over array hoisted into a program argument (jax_use_simplified_jaxpr_constants)
+_CONST_ARG = re.compile(r"%arg\d+: tensor<((?:\d+x)+)(f64|complex<f64>)> \{jax\.const = true\}")
+_ITEMSIZE = {"f64": 8, "complex<f64>": 16}
 
 
 def _constant_bytes(lowered_text: str) -> int:
-    return sum(len(h) // 2 for h in _CONST.findall(lowered_text))
+    """Bytes of the arrays compiled into a lowered program: embedded literals plus closed-over
+    arrays hoisted into ``jax.const`` arguments."""
+    literal = sum(len(h) // 2 for h in _CONST.findall(lowered_text))
+    hoisted = sum(int(np.prod([int(d) for d in dims.rstrip("x").split("x")])) * _ITEMSIZE[t]
+                  for dims, t in _CONST_ARG.findall(lowered_text))
+    return literal + hoisted
 
 
 def test_table_argument_is_not_a_constant():

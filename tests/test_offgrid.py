@@ -256,3 +256,67 @@ def test_joint_alm_loc_grad_finite():
 
     ga, gl = jax.jit(jax.grad(loss, argnums=(0, 1)))(alm, loc)
     assert np.all(np.isfinite(np.asarray(ga))) and np.all(np.isfinite(np.asarray(gl)))
+
+
+# --------------------------------------------------------------------------- #
+# Half-grid harmonic stage: the recursion runs over the north half of the CC grid and
+# reflects; gated against the full-grid contraction over every ring.
+# --------------------------------------------------------------------------- #
+HALF_TOL = 1e-12  # a-priori: the two differ by recursion rounding only (~eps sqrt(l))
+
+
+def _full_grid_plans(p):
+    from jht._recursion import build_recursion_plan
+
+    pos = build_recursion_plan(p.x_cc, p.spin, p.lmax)
+    return pos, (pos if p.spin == 0 else build_recursion_plan(p.x_cc, -p.spin, p.lmax))
+
+
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
+@pytest.mark.parametrize("lmax", [12, 23])
+def test_half_grid_harmonic_stage_matches_full_grid(spin, lmax):
+    from jht import offgrid
+    from jht._recursion import adjoint_contract, synth_contract
+
+    p = offgrid._prepare(lmax, spin, 1e-10)
+    pos, neg = _full_grid_plans(p)
+    x = jnp.asarray(p.x_cc)
+    rng = np.random.default_rng(10 + spin)
+    shape = (alm_size(lmax),) if spin == 0 else (2, alm_size(lmax))
+    alm = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
+
+    a, b = offgrid._channels(p, alm)
+    Cpos = synth_contract(pos, x, a)
+    Cneg = Cpos if spin == 0 else synth_contract(neg, x, b)
+    ref = offgrid._coeffs_to_Fkm(p, Cpos, Cneg)
+    got = offgrid._alm_to_Fkm(p, alm)
+    assert float(jnp.max(jnp.abs(got - ref)) / jnp.max(jnp.abs(ref))) <= HALF_TOL
+
+    G = jnp.asarray(rng.standard_normal(ref.shape) + 1j * rng.standard_normal(ref.shape))
+    Cpc, Cnc = offgrid._Fkm_to_coeffs(p, G)
+    ref_a = offgrid._channels_adjoint(p, adjoint_contract(pos, x, Cpc), adjoint_contract(neg, x, Cnc))
+    got_a = offgrid._Fkm_to_alm(p, G)
+    assert float(jnp.max(jnp.abs(got_a - ref_a)) / jnp.max(jnp.abs(ref_a))) <= HALF_TOL
+
+
+@pytest.mark.parametrize("n", [7, 8])  # production grids are odd (an equator ring); even too
+def test_half_to_full_and_fold_south_are_transposes(n):
+    from jht import offgrid
+
+    p = offgrid._prepare(12, 0, 1e-10)._replace(ntheta_s=n, t_half=(n + 1) // 2)
+    M, t = 13, (n + 1) // 2
+    rng = np.random.default_rng(n)
+    north, south = (jnp.asarray(rng.standard_normal((M, t)) + 1j * rng.standard_normal((M, t)))
+                    for _ in range(2))
+    V = jnp.asarray(rng.standard_normal((M, n)) + 1j * rng.standard_normal((M, n)))
+    full = offgrid._half_to_full(p, north, south)
+    sign = (-1.0) ** np.arange(M)[:, None]
+    assert full.shape == (M, n)
+    assert bool(jnp.all(full[:, :t] == north))
+    for i in range(n // 2):
+        assert bool(jnp.all(full[:, n - 1 - i] == sign[:, 0] * south[:, i]))
+    Vn, Vs = offgrid._fold_south(p, V)
+    lhs = jnp.sum(full * V)
+    rhs = jnp.sum(north * Vn) + jnp.sum(south * Vs)
+    scale = jnp.sum(jnp.abs(full) * jnp.abs(V))
+    assert float(jnp.abs(lhs - rhs) / scale) <= 1e-15

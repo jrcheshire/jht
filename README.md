@@ -1,9 +1,9 @@
 # jht — JAX Harmonic Transforms
 
 JAX-native spherical harmonic transforms (map ↔ aₗₘ): **GPU-capable**, **fully
-differentiable**, and **minimal-dependency** — pure JAX + NumPy at runtime, no
-compiled C++ extension and no third-party SHT library, so it installs with `pip`
-and needs no build toolchain. Scoped to **spin-0 and spin-2** fields on the
+differentiable**, and **minimal-dependency** — pure JAX + NumPy at runtime and no
+third-party SHT library, so it installs with `pip` and needs no build toolchain
+(optional prebuilt native CPU kernels, below, make it faster on CPU). Scoped to **spin-0 and spin-2** fields on the
 **HEALPix RING** pixelization, validated to **nside ≤ 4096 / ℓ_max ≲ 6000** (the
 recursion is numerically exact far beyond; nside ≤ 2048 is the routine-gated
 regime, nside = 8192 the compile ceiling), with both **on-grid** (pixel) and
@@ -44,8 +44,9 @@ pip install jaxht        # then:  import jht
 ```
 
 Runtime dependencies are just `jax` + `numpy`. Optional native CPU kernels make the
-off-grid transforms several times faster on CPU (Linux x86-64 with AVX2 + FMA, Linux
-aarch64, macOS arm64); jht uses them when installed and its JAX implementation otherwise
+on-grid and off-grid transforms many times faster on CPU (on-grid at nside 512: 1.4–2.2x
+ducc0's time, single- and multi-threaded; Linux x86-64 with AVX2 + FMA, Linux aarch64,
+macOS arm64); jht uses them when installed and its JAX implementation otherwise
 (`jht.set_backend`):
 
 ```bash

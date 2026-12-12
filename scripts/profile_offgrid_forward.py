@@ -4,7 +4,7 @@
 *independent of N* (the number of evaluation points) -- so it is NOT the O(N) NUFFT
 interpolation, it is one of the N-independent stages.  The full forward is
 
-    _channels -> synth_contract(+spin) -> synth_contract(-spin) -> _coeffs_to_Fkm
+    _channels -> half-grid contraction (sc_pos) -> north/south assembly (sc_neg) -> _coeffs_to_Fkm
       -> nufft2d2[ C.at[].set (grid build) -> ifft2 -> stencil gather+sum ]
 
 This script times every stage so they *sum* to the real forward and the phantom is
@@ -72,9 +72,9 @@ def main() -> None:
 
     import jht  # noqa: E402
     from jht._nufft import _stencil  # noqa: E402
-    from jht._recursion import synth_contract  # noqa: E402
+    from jht._recursion import synth_contract_eo, synth_contract_ns  # noqa: E402
     from jht.healpix import alm_column_base, alm_size  # noqa: E402
-    from jht.offgrid import _channels, _coeffs_to_Fkm, _prepare  # noqa: E402
+    from jht.offgrid import _channels, _coeffs_to_Fkm, _half_to_full, _prepare  # noqa: E402
 
     lmax, spin, eps = args.lmax, args.spin, args.epsilon
     dev = next((d for d in jax.devices() if d.platform == "gpu"), jax.devices("cpu")[0])
@@ -114,7 +114,7 @@ def main() -> None:
         p = _prepare(lmax, spin, eps)
         Nk, Nm, nk, nm = p.nplan.Nk, p.nplan.Nm, p.nplan.nk, p.nplan.nm
         W = p.nplan.W
-        x_cc = jnp.asarray(p.x_cc)
+        x_half = jnp.asarray(p.x_cc[: p.t_half])
 
         # alm on device (real-constrained); shape (K,) spin-0 else (2, K)
         alm_np = rand_alm() if spin == 0 else np.stack([rand_alm(), rand_alm()])
@@ -126,11 +126,15 @@ def main() -> None:
         # --- chan: alm -> (alpha, beta) dense channels ---
         chan = jax.jit(lambda a: _channels(p, a))
 
-        # --- sc_pos / sc_neg: the two Legendre recursions (dense (M, lmax+1) input) ---
+        # --- sc_pos: the half-grid Legendre contraction, both channels (dense (M, lmax+1)
+        # input); sc_neg: the north/south assembly onto the full CC grid ---
         a_dense = cplx((M, lmax + 1))
-        b_dense = cplx((M, lmax + 1))
-        sc_pos = jax.jit(lambda d: synth_contract(p.plan_pos, x_cc, d))
-        sc_neg = jax.jit(lambda d: synth_contract(p.plan_neg, x_cc, d))
+        b_dense = cplx((M, p.t_half))
+        if spin == 0:
+            sc_pos = jax.jit(lambda d: synth_contract_eo(p.plan_pos, x_half, d))
+        else:
+            sc_pos = jax.jit(lambda d: synth_contract_ns(p.plan_pos, p.plan_neg, x_half, d, d))
+        sc_neg = jax.jit(lambda h: _half_to_full(p, h, h))
 
         # --- c2f: per-m coeffs -> DFS-extended F(k,m) ---
         Cpos = cplx((M, p.ntheta_s))

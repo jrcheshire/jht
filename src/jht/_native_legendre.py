@@ -1,0 +1,270 @@
+"""Native CPU Legendre contraction (``native/src/legendre.cc``) through the XLA FFI.
+
+The half-grid contraction of the on-grid transforms and of the off-grid harmonic stage:
+:func:`synth_eo` / :func:`adjoint_eo` (spin 0) and :func:`synth_ns` / :func:`adjoint_ns`
+(a +s / -s pair) take the arguments and return the values of their counterparts in
+:mod:`jht._recursion` (``synth_contract_eo`` etc.). With ``native=True`` they run the
+native kernels on CPU (other platforms: the JAX contraction, chosen when the program is
+lowered); otherwise the JAX contraction. The native path ignores ``ell_block`` and stored
+tables (``lam``).
+
+Two primitives carry the native kernels, ``synth_p`` (coefficients ``(*batch, nch, M,
+L1)`` -> ``(*batch, nch, 2, M, T)``) and ``adj_p`` (its exact transpose); both are linear,
+with JVP, transpose and batching rules (a batch is one kernel call, the recursion shared by
+all its members). :func:`lambda_table` evaluates the recursion alone, for tests. The library
+is loaded and registered by :mod:`jht._native`.
+"""
+
+from __future__ import annotations
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.core import ShapedArray
+from jax.extend.core import Primitive
+from jax.interpreters import ad, batching, mlir
+
+from . import _native
+from ._recursion import (
+    RecursionPlan,
+    _seed_vectors_np,
+    adjoint_contract_eo,
+    adjoint_contract_ns,
+    build_recursion_plan,
+    synth_contract_eo,
+    synth_contract_ns,
+)
+
+
+def _seed_args(spin: int, lmax: int):
+    sign, log_const, pow_cos, pow_sin = _seed_vectors_np(int(spin), int(lmax))
+    return (jnp.asarray(sign), jnp.asarray(log_const),
+            jnp.asarray(pow_cos, jnp.int64), jnp.asarray(pow_sin, jnp.int64))
+
+
+def lambda_table(x, ms, spin: int, lmax: int) -> jax.Array:
+    """``{}_s lambda_{l,m}(theta)`` for the orders ``ms`` at ``x = cos(theta)``: ``(len(ms),
+    lmax + 1, len(x))``, zero for ``l < max(m, |s|)``.
+
+    The functions of :func:`jht._recursion.spin_weighted_lambda` (``spin = 0``:
+    :func:`jht._recursion.normalized_legendre`), indexed by ``l`` from 0. Values below
+    ~5e-91 are returned as zero. Needs float64 (``jax_enable_x64``).
+    """
+    _native._require()
+    x = jnp.asarray(x, jnp.float64)
+    ms = jnp.asarray(ms, jnp.int64)
+    if x.ndim != 1 or ms.ndim != 1:
+        raise ValueError("x and ms must be 1-d")
+    if abs(int(spin)) > 3:
+        raise ValueError(f"|spin| must be <= 3, got {spin}")
+    out = jax.ShapeDtypeStruct((ms.shape[0], lmax + 1, x.shape[0]), jnp.float64)
+    return jax.ffi.ffi_call("jht_legendre_lambda", out)(
+        x, ms, *_seed_args(spin, lmax), spin=np.int64(spin), lmax=np.int64(lmax))
+
+
+# --------------------------------------------------------------------------- #
+# contraction primitives
+# --------------------------------------------------------------------------- #
+class _Colat:
+    """Hashable wrapper of the static north-half colatitudes ``x`` (a primitive parameter)."""
+
+    def __init__(self, x):
+        self.x = np.ascontiguousarray(np.asarray(x, dtype=np.float64))
+        self.x.setflags(write=False)
+        self._key = self.x.tobytes()
+
+    def __hash__(self):
+        return hash(self._key)
+
+    def __eq__(self, other):
+        return isinstance(other, _Colat) and self._key == other._key
+
+
+def _ffi_contract(name: str, data, out_shape, *, spin: int, lmax: int, x: _Colat):
+    _native._require()
+    seeds = _seed_args(spin, lmax) + _seed_args(-spin, lmax)
+    return jax.ffi.ffi_call(name, jax.ShapeDtypeStruct(out_shape, jnp.complex128))(
+        data, jnp.asarray(x.x), *seeds, spin=np.int64(spin), lmax=np.int64(lmax))
+
+
+def _nch(spin: int) -> int:
+    return 1 if spin == 0 else 2
+
+
+def _synth_impl(c, *, spin, lmax, x):
+    batch = c.shape[:-3]
+    B = math.prod(batch)
+    T = x.x.shape[0]
+    out = _ffi_contract("jht_legendre_synth", c.reshape((B,) + c.shape[-3:]),
+                        (B, _nch(spin), 2, lmax + 1, T), spin=spin, lmax=lmax, x=x)
+    return out.reshape(batch + out.shape[1:])
+
+
+def _adj_impl(V, *, spin, lmax, x):
+    batch = V.shape[:-4]
+    B = math.prod(batch)
+    out = _ffi_contract("jht_legendre_adjoint", V.reshape((B,) + V.shape[-4:]),
+                        (B, _nch(spin), lmax + 1, lmax + 1), spin=spin, lmax=lmax, x=x)
+    return out.reshape(batch + out.shape[1:])
+
+
+def _plans(spin: int, lmax: int, x: _Colat) -> tuple[RecursionPlan, RecursionPlan]:
+    pos = build_recursion_plan(x.x, spin, lmax)
+    return pos, (pos if spin == 0 else build_recursion_plan(x.x, -spin, lmax))
+
+
+def _synth_jax(c, *, spin, lmax, x):
+    """:func:`_synth_impl` by the JAX contraction (one batch member at a time)."""
+    pos, neg = _plans(spin, lmax, x)
+    xj = jnp.asarray(x.x)
+
+    def one(ci):
+        if spin == 0:
+            return jnp.stack(synth_contract_eo(pos, xj, ci[0]))[None]
+        FpN, FpS, FmN, FmS = synth_contract_ns(pos, neg, xj, ci[0], ci[1])
+        return jnp.stack([jnp.stack([FpN, FpS]), jnp.stack([FmN, FmS])])
+
+    batch = c.shape[:-3]
+    out = jax.vmap(one)(c.reshape((-1,) + c.shape[-3:]))
+    return out.reshape(batch + out.shape[1:])
+
+
+def _adj_jax(V, *, spin, lmax, x):
+    """:func:`_adj_impl` by the JAX contraction."""
+    pos, neg = _plans(spin, lmax, x)
+    xj = jnp.asarray(x.x)
+
+    def one(Vi):
+        if spin == 0:
+            return adjoint_contract_eo(pos, xj, Vi[0, 0], Vi[0, 1])[None]
+        return jnp.stack(adjoint_contract_ns(pos, neg, xj, Vi[0, 0], Vi[0, 1], Vi[1, 0], Vi[1, 1]))
+
+    batch = V.shape[:-4]
+    out = jax.vmap(one)(V.reshape((-1,) + V.shape[-4:]))
+    return out.reshape(batch + out.shape[1:])
+
+
+synth_p = Primitive("jht_native_legendre_synth")
+adj_p = Primitive("jht_native_legendre_adjoint")
+synth_p.def_impl(_synth_impl)
+adj_p.def_impl(_adj_impl)
+synth_p.def_abstract_eval(lambda c, *, spin, lmax, x: ShapedArray(
+    c.shape[:-2] + (2, lmax + 1, x.x.shape[0]), jnp.complex128))
+adj_p.def_abstract_eval(lambda V, *, spin, lmax, x: ShapedArray(
+    V.shape[:-3] + (lmax + 1, lmax + 1), jnp.complex128))
+
+mlir.register_lowering(synth_p, mlir.lower_fun(_synth_impl, multiple_results=False),
+                       platform="cpu")
+mlir.register_lowering(adj_p, mlir.lower_fun(_adj_impl, multiple_results=False), platform="cpu")
+for _platform in ("cuda", "rocm", "tpu"):
+    mlir.register_lowering(synth_p, mlir.lower_fun(_synth_jax, multiple_results=False),
+                           platform=_platform)
+    mlir.register_lowering(adj_p, mlir.lower_fun(_adj_jax, multiple_results=False),
+                           platform=_platform)
+
+
+def _linear_jvp(prim):
+    def jvp(primals, tangents, **p):
+        out = prim.bind(*primals, **p)
+        (t,) = tangents
+        if type(t) is ad.Zero:
+            return out, ad.Zero.from_primal_value(out)
+        return out, prim.bind(t, **p)
+
+    return jvp
+
+
+def _transpose_to(prim, in_aval_of):
+    def transpose(ct, operand, **p):
+        if type(ct) is ad.Zero:
+            return (ad.Zero(in_aval_of(operand)),)
+        return (prim.bind(ct, **p),)
+
+    return transpose
+
+
+def _batch(prim):
+    def rule(args, dims, **p):
+        (a,), (d,) = args, dims
+        return prim.bind(jnp.moveaxis(a, d, 0), **p), 0
+
+    return rule
+
+
+ad.primitive_jvps[synth_p] = _linear_jvp(synth_p)
+ad.primitive_jvps[adj_p] = _linear_jvp(adj_p)
+ad.primitive_transposes[synth_p] = _transpose_to(adj_p, lambda o: o.aval)
+ad.primitive_transposes[adj_p] = _transpose_to(synth_p, lambda o: o.aval)
+batching.primitive_batchers[synth_p] = _batch(synth_p)
+batching.primitive_batchers[adj_p] = _batch(adj_p)
+
+
+# --------------------------------------------------------------------------- #
+# dispatch: the half-grid contraction, native or JAX
+# --------------------------------------------------------------------------- #
+def _complex(a):
+    return jnp.asarray(a).astype(jnp.complex128)
+
+
+def _on_cpu(native_fn, jax_fn, *args):
+    return jax.lax.platform_dependent(*args, cpu=native_fn, default=jax_fn)
+
+
+def synth_eo(plan, x, alm_dense, ell_block="auto", lam=None, *, native=False):
+    """:func:`jht._recursion.synth_contract_eo`, native on CPU when ``native``."""
+    if not native:
+        return synth_contract_eo(plan, x, alm_dense, ell_block, lam)
+    kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
+    out = _on_cpu(lambda c: synth_p.bind(c[None], **kw)[0],
+                  lambda c: jnp.stack(synth_contract_eo(plan, x, c, ell_block, lam)),
+                  _complex(alm_dense))
+    return out[0], out[1]
+
+
+def adjoint_eo(plan, x, Vn, Vs, ell_block="auto", lam=None, *, native=False):
+    """:func:`jht._recursion.adjoint_contract_eo`, native on CPU when ``native``."""
+    if not native:
+        return adjoint_contract_eo(plan, x, Vn, Vs, ell_block, lam)
+    kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
+    return _on_cpu(lambda a, b: adj_p.bind(jnp.stack([a, b])[None], **kw)[0],
+                   lambda a, b: adjoint_contract_eo(plan, x, a, b, ell_block, lam),
+                   _complex(Vn), _complex(Vs))
+
+
+def synth_ns(plan_p, plan_m, x, bp, bm, ell_block="auto", lam=None, *, native=False):
+    """:func:`jht._recursion.synth_contract_ns`, native on CPU when ``native``."""
+    if not native:
+        return synth_contract_ns(plan_p, plan_m, x, bp, bm, ell_block, lam)
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    if plan_p.spin < 0:  # the kernel's first channel is +|s|
+        raise ValueError("synth_ns: plan_p must be the +s plan")
+
+    def native_fn(cp, cm):
+        F = synth_p.bind(jnp.stack([cp, cm]), **kw)  # (2, 2, M, T)
+        return jnp.stack([F[0, 0], F[0, 1], F[1, 0], F[1, 1]])
+
+    def jax_fn(cp, cm):
+        return jnp.stack(synth_contract_ns(plan_p, plan_m, x, cp, cm, ell_block, lam))
+
+    out = _on_cpu(native_fn, jax_fn, _complex(bp), _complex(bm))
+    return out[0], out[1], out[2], out[3]
+
+
+def adjoint_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block="auto", lam=None, *, native=False):
+    """:func:`jht._recursion.adjoint_contract_ns`, native on CPU when ``native``."""
+    if not native:
+        return adjoint_contract_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block, lam)
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    if plan_p.spin < 0:
+        raise ValueError("adjoint_ns: plan_p must be the +s plan")
+
+    def native_fn(a, b, c, d):
+        return adj_p.bind(jnp.stack([jnp.stack([a, b]), jnp.stack([c, d])]), **kw)  # (2, M, L1)
+
+    def jax_fn(a, b, c, d):
+        return jnp.stack(adjoint_contract_ns(plan_p, plan_m, x, a, b, c, d, ell_block, lam))
+
+    out = _on_cpu(native_fn, jax_fn, *(_complex(v) for v in (Vpn, Sp, Vmn, Sm)))
+    return out[0], out[1]

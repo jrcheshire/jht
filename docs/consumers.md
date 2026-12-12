@@ -12,8 +12,9 @@ ducc0* for its GPU / differentiable tier, but nothing below is consumer-specific
 
 ## What jht guarantees
 
-- **Runtime deps = `jax` + `numpy` only.** No compiled extension; healpy/ducc0
-  are validation oracles, never runtime deps.
+- **Runtime deps = `jax` + `numpy` only.** No compiled extension is required (the
+  optional `jaxht-native` CPU kernels are prebuilt wheels, used when installed);
+  healpy/ducc0 are validation oracles, never runtime deps.
 - **Conventions** (verified vs healpy 1.19.0 / ducc0 0.41.0; see
   [`design.md`](design.md)): healpy m-major triangular aₗₘ packing, orthonormal
   Yₗₘ with the Condon–Shortley phase, HEALPix-internal (COSMO) polarization. A

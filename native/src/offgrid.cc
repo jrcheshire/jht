@@ -31,6 +31,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "pool.h"
 #include "xla/ffi/api/ffi.h"
 
 namespace ffi = xla::ffi;
@@ -40,50 +41,7 @@ namespace {
 constexpr int64_t kSpreadChunks = 16;  // fixed, so the spread's summation order is too
 constexpr int64_t kReadChunk = 4096;   // points per read task
 
-// Threads to use: XLA's pool size, capped by $JHT_NATIVE_THREADS if set (read once).
-int64_t thread_cap() {
-  static const int64_t cap = [] {
-    const char* env = std::getenv("JHT_NATIVE_THREADS");
-    return env ? std::max<int64_t>(1, std::atoll(env)) : INT64_MAX;
-  }();
-  return cap;
-}
-
-// Run body(i) for i in [0, n) on the pool; the caller works too, so this cannot
-// deadlock when the caller is itself a pool thread. Tasks that start after all work is
-// claimed only touch the shared state, which they keep alive.
-void parallel_for(ffi::ThreadPool& pool, int64_t n, const std::function<void(int64_t)>& body) {
-  if (n <= 0) return;
-  int64_t workers = std::min({pool.num_threads(), thread_cap(), n}) - 1;
-  if (workers <= 0) {
-    for (int64_t i = 0; i < n; ++i) body(i);
-    return;
-  }
-  struct State {
-    std::atomic<int64_t> next{0}, done{0};
-    std::mutex m;
-    std::condition_variable cv;
-    std::function<void(int64_t)> body;
-    int64_t n;
-  };
-  auto st = std::make_shared<State>();
-  st->body = body;
-  st->n = n;
-  auto work = [st]() {
-    int64_t i;
-    while ((i = st->next.fetch_add(1)) < st->n) {
-      st->body(i);
-      if (st->done.fetch_add(1) + 1 == st->n) {
-        std::lock_guard<std::mutex> lock(st->m);
-        st->cv.notify_all();
-      }
-    }
-  };
-  for (int64_t k = 0; k < workers; ++k) pool.Schedule(decltype(work)(work));
-  work();
-  std::unique_lock<std::mutex> lock(st->m);
-  st->cv.wait(lock, [&] { return st->done.load() == n; });
-}
+using jht_native::parallel_for;
 
 inline int64_t wrap(int64_t i, int64_t n) {
   int64_t r = i % n;

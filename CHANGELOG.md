@@ -19,6 +19,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pinned to jaxht's version): wheels for Linux x86-64 (AVX2 + FMA), Linux aarch64 and
   macOS arm64, built and published by `.github/workflows/native-wheels.yml` on a version
   tag.
+- **Native CPU kernels for the on-grid transforms**, behind the same `jht.set_backend`:
+  the half-grid Legendre / Wigner-d contraction (`native/src/legendre.cc`; also the
+  off-grid harmonic stage, spins 0-3) and the ring stage (`native/src/ring.cc`: north /
+  south assembly, azimuth phase, m-folding and the per-ring FFTs, parallel over rings).
+  Covers `synthesis`, `adjoint_synthesis` and everything built on them (`analysis`, the
+  masked solvers, the `*_vjp` wrappers, the real-DOF transforms). On a 16-core Apple M4
+  Max at nside 512 / lmax 768: 1.4-2.2x ducc0's time with 16 threads and 1.5-2.1x with one
+  (spin 0 and 2); at nside 128, on a par with ducc0. The native program is a few kernel
+  calls at any nside: the first CPU call at nside 1024 takes ~0.2-0.4 s (JAX
+  implementation 13-20 s). Differentiable (linear primitives with JVP, transpose and
+  batching rules), batched under `vmap` as one call, deterministic and independent of the
+  thread count. Against the JAX implementation: ring stage within 1.5e-14 (to nside 512),
+  contraction gated at 1e-12 (toward the poles, against 50-digit values: as accurate as
+  the JAX recursion); every healpy / ducc0 gate passes on both. The stored Legendre tables
+  (`tables=`) are not read on this path (a one-time warning says so).
+- The FFTs use a vendored copy of pocketfft (C++, BSD-3-Clause,
+  `native/third_party/pocketfft/`); `jaxht-native` is licensed MIT AND BSD-3-Clause.
+
+### Changed
+- **Requires jax >= 0.12.1 and Python >= 3.12** (jax 0.12.1's own floor). The
+  `jaxht-native` wheels are built against jax 0.12.1: a native library built with newer
+  FFI headers does not register under an older jaxlib.
+- The pixi `gpu` environment declares its CUDA platforms with a compute capability
+  (`cuda = { driver = "12", arch = "8.0" }`), which conda-forge's cuDNN for jaxlib 0.12
+  requires; it covers A100 (8.0) and newer, including the RTX 3050 (8.6) and GH200 (9.0).
+- `set_azimuth_fft_mode` / `set_cap_chunk` apply to the JAX ring stage only (off CPU, or
+  under `jht.set_backend("jax")`); the native CPU ring stage transforms each ring at its
+  exact length.
+- The off-grid harmonic stage (`synthesis_general`, `adjoint_synthesis_general`,
+  `sky_to_grid`, `grid_to_sky`) runs the Legendre recursion over the north half of its
+  reflection-symmetric Clenshaw-Curtis grid and reflects, as the on-grid transforms do:
+  1.5-2.7x faster synthesis and 2.4-3.1x faster adjoint at lmax 512-1024 on CPU (JAX
+  implementation, 10,000 points). Results change at the rounding level (<= 2e-13 at lmax
+  256).
 
 ### Fixed
 - Pointing derivatives of the off-grid transforms next to the ES kernel's support edge

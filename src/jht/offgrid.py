@@ -5,10 +5,11 @@ sphere: a JAX-native, differentiable counterpart of ducc0's
 ``synthesis_general`` / ``adjoint_synthesis_general``.
 
 Algorithm (matches ducc's ``sphere_interpol``): **Double-Fourier-Sphere + 2D
-type-2 NUFFT**.  ``alm`` --(Legendre step at a Clenshaw-Curtis theta grid; reuses
-``synth_contract``)--> per-m field coefficients --(DFS theta-extension + theta-FFT)-->
-2D Fourier coefficients ``F(k,m)`` --(:mod:`jht._nufft`)--> field at the points.
-The adjoint is the exact transpose (type-1 NUFFT + transposed DFS + ``adjoint_contract``).
+type-2 NUFFT**.  ``alm`` --(Legendre step at a Clenshaw-Curtis theta grid; the on-grid
+half-grid contraction, run over the grid's north half and reflected)--> per-m field
+coefficients --(DFS theta-extension + theta-FFT)--> 2D Fourier coefficients ``F(k,m)``
+--(:mod:`jht._nufft`)--> field at the points.  The adjoint is the exact transpose
+(type-1 NUFFT + transposed DFS + the half-grid adjoint contraction).
 
 Conventions are inherited from the on-grid core (healpy m-major triangular alm,
 orthonormal Y, the ``(2 - delta_m0)`` metric and the E,B<->Q,U sign -- see
@@ -31,13 +32,8 @@ import numpy as np
 
 from . import _backend, _nufft
 from ._nufft import NufftPlan, PreparedPoints, _next_size, nufft2d1, nufft_plan
-from ._recursion import (
-    RecursionPlan,
-    adjoint_contract,
-    build_recursion_plan,
-    get_ell_block,
-    synth_contract,
-)
+from ._native_legendre import adjoint_eo, adjoint_ns, synth_eo, synth_ns
+from ._recursion import RecursionPlan, build_recursion_plan, get_ell_block
 from .healpix import _tri_dense_maps, alm_metric_weight, alm_size
 
 TWO_PI = 2.0 * np.pi
@@ -50,8 +46,10 @@ class _OffgridPrep(NamedTuple):
     ntheta_s: int
     ntheta_d: int
     x_cc: np.ndarray  # cos(theta) at the Clenshaw-Curtis rings (n_theta_s,)
-    plan_pos: RecursionPlan  # +spin recursion plan at the CC grid
+    t_half: int  # north-half rings, incl. the equator ring when n_theta_s is odd
+    plan_pos: RecursionPlan  # +spin recursion plan at the north-half CC rings
     plan_neg: RecursionPlan  # -spin recursion plan (== plan_pos for spin 0)
+    sign_mpos: np.ndarray  # (lmax+1, 1) (-1)^m, m = 0..lmax: the south reflection parity
     nplan: NufftPlan
     sign_m: np.ndarray  # (2lmax+1,) DFS parity (-1)^m * (-1)^s over m=-lmax..lmax
     south_i: np.ndarray  # (ntheta_d - ntheta_s,) doubled-grid south indices
@@ -77,8 +75,11 @@ def _prepare(lmax: int, spin: int, epsilon: float) -> _OffgridPrep:
     ntheta_s = _next_size(lmax + 1) + 1  # CC rings on [0, pi], incl. both poles
     theta_cc = np.arange(ntheta_s) * np.pi / (ntheta_s - 1)
     x_cc = np.cos(theta_cc)
-    plan_pos = build_recursion_plan(x_cc, spin, lmax)
-    plan_neg = plan_pos if spin == 0 else build_recursion_plan(x_cc, -spin, lmax)
+    # The CC grid is reflection-symmetric (ring i <-> ntheta_s-1-i): the recursion runs over
+    # the north half (+ equator) only; see _recursion "North/South (equatorial) symmetry".
+    t_half = (ntheta_s + 1) // 2
+    plan_pos = build_recursion_plan(x_cc[:t_half], spin, lmax)
+    plan_neg = plan_pos if spin == 0 else build_recursion_plan(x_cc[:t_half], -spin, lmax)
     ntheta_d = 2 * ntheta_s - 2  # DFS period
     nplan = nufft_plan(ntheta_d, 2 * lmax + 1, epsilon)
     mvals = np.arange(-lmax, lmax + 1)
@@ -87,8 +88,8 @@ def _prepare(lmax: int, spin: int, epsilon: float) -> _OffgridPrep:
     refl = ntheta_d - south_i
     gather, valid, pack = _tri_dense_maps(lmax)
     return _OffgridPrep(
-        lmax, spin, 1 if spin == 0 else 2, ntheta_s, ntheta_d, x_cc,
-        plan_pos, plan_neg, nplan, sign_m, south_i, refl,
+        lmax, spin, 1 if spin == 0 else 2, ntheta_s, ntheta_d, x_cc, t_half,
+        plan_pos, plan_neg, ((-1.0) ** np.arange(lmax + 1))[:, None], nplan, sign_m, south_i, refl,
         gather, valid, pack, alm_metric_weight(lmax),
     )
 
@@ -157,20 +158,47 @@ def _Fkm_to_coeffs(p: _OffgridPrep, G):
     return Cpos_cot, Cneg_cot
 
 
+def _half_to_full(p: _OffgridPrep, north, south):
+    """North-half ``(M, t_half)`` values and south sums -> ``(M, ntheta_s)`` over the CC grid.
+
+    ``south[:, i]`` is the value at the mirror ``ntheta_s-1-i`` of ring ``i`` before the
+    ``(-1)^m`` factor; rings ``i < ntheta_s // 2`` have a distinct mirror (slices, no scatter).
+    """
+    tail = (jnp.asarray(p.sign_mpos) * south[:, : p.ntheta_s // 2])[:, ::-1]
+    return jnp.concatenate([north, tail], axis=1)
+
+
+def _fold_south(p: _OffgridPrep, V):
+    """Transpose of :func:`_half_to_full`: ``(M, ntheta_s)`` -> north ``(M, t_half)`` and the
+    reflected south with the ``(-1)^m`` factor (zero at an equator ring)."""
+    south = V[:, p.t_half :][:, ::-1]
+    pad = jnp.zeros((V.shape[0], p.t_half - p.ntheta_s // 2), dtype=V.dtype)
+    return V[:, : p.t_half], jnp.asarray(p.sign_mpos) * jnp.concatenate([south, pad], axis=1)
+
+
 def _alm_to_Fkm(p: _OffgridPrep, alm):
     a, b = _channels(p, alm)
     kb = get_ell_block()
-    Cpos = synth_contract(p.plan_pos, jnp.asarray(p.x_cc), a, kb)  # (lmax+1, ntheta_s)
-    # spin-0: plan_neg is plan_pos and a == b, so the -spin recursion is identical -- skip it.
-    Cneg = Cpos if p.spin == 0 else synth_contract(p.plan_neg, jnp.asarray(p.x_cc), b, kb)
-    return _coeffs_to_Fkm(p, Cpos, Cneg)
+    x = jnp.asarray(p.x_cc[: p.t_half])
+    nat = _backend.use_native_legendre("the off-grid harmonic stage")
+    if p.spin == 0:  # plan_neg is plan_pos and a == b: one recursion serves both channels
+        Cpos = _half_to_full(p, *synth_eo(p.plan_pos, x, a, kb, native=nat))
+        return _coeffs_to_Fkm(p, Cpos, Cpos)
+    FpN, FpS, FmN, FmS = synth_ns(p.plan_pos, p.plan_neg, x, a, b, kb, native=nat)
+    return _coeffs_to_Fkm(p, _half_to_full(p, FpN, FpS), _half_to_full(p, FmN, FmS))
 
 
 def _Fkm_to_alm(p: _OffgridPrep, G):
     Cpos_cot, Cneg_cot = _Fkm_to_coeffs(p, G)
     kb = get_ell_block()
-    p_cot = adjoint_contract(p.plan_pos, jnp.asarray(p.x_cc), Cpos_cot, kb)
-    n_cot = adjoint_contract(p.plan_neg, jnp.asarray(p.x_cc), Cneg_cot, kb)
+    x = jnp.asarray(p.x_cc[: p.t_half])
+    nat = _backend.use_native_legendre("the off-grid harmonic stage")
+    if p.spin == 0:  # both channels share the recursion: contract their sum once
+        Vn, Vs = _fold_south(p, Cpos_cot + Cneg_cot)
+        return _dense_to_tri(p, adjoint_eo(p.plan_pos, x, Vn, Vs, kb, native=nat))
+    Vpn, Sp = _fold_south(p, Cpos_cot)
+    Vmn, Sm = _fold_south(p, Cneg_cot)
+    p_cot, n_cot = adjoint_ns(p.plan_pos, p.plan_neg, x, Vpn, Sp, Vmn, Sm, kb, native=nat)
     return _channels_adjoint(p, p_cot, n_cot)
 
 

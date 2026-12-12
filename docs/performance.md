@@ -34,8 +34,9 @@ contraction and the N/S halving are the levers that matter, and why there is no 
 
 ## Benchmark (CPU, float64)
 
-Reproduce with `pixi run python scripts/bench_transforms.py` (Apple-silicon
-osx-arm64; jax 0.9.2). `compile_s` is the first-call wall time (trace + XLA
+The JAX implementation (`jht.set_backend("jax")`, and the path on GPU); the native CPU
+kernels are in the next section. Reproduce with `pixi run python
+scripts/bench_transforms.py` (Apple-silicon osx-arm64; jax 0.9.2). `compile_s` is the first-call wall time (trace + XLA
 compile, cached thereafter); `synth`/`adj`/`map2alm` are steady-state best-of-N
 jitted run times; `map2alm` uses `niter=3` (= 1 + 2·niter = 7 transform passes).
 `lmax` follows the usual band-limit (~1.5·nside, capped at 1000). peak RSS is the
@@ -64,6 +65,39 @@ laddered run (one process climbing from nside=32, retaining every compiled kerne
 and cached plan), so it is monotonic and overstates any one size's footprint. The
 **isolated** ceiling footprint (fresh process, nside=2048 alone) is **10.8 GB
 (spin-0)** and **13.2 GB (spin-2)**.
+
+## Native CPU kernels (on-grid)
+
+On CPU, with the native kernels installed (`jht.set_backend`, default `"auto"`;
+`docs/design.md`), the on-grid transforms run two compiled kernels each: the half-grid
+Legendre contraction (`native/src/legendre.cc`) and the ring stage
+(`native/src/ring.cc`: north / south assembly, phase, m-folding, per-ring FFTs and pixel
+layout). Both parallelize on XLA's CPU thread pool. Time in ms against ducc0's
+`synthesis` / `adjoint_synthesis` on the same HEALPix geometry and thread count
+(16-core Apple M4 Max, best of 20; `pixi run python scripts/bench_legendre.py --backend
+native [--threads 1] --reps 20`):
+
+| nside | lmax | spin | threads | jht synth | jht adjoint | ducc0 synth | ducc0 adjoint |
+|------:|-----:|:----:|--------:|----------:|------------:|------------:|--------------:|
+| 128 | 192 | 0 | 16 | 0.34 | 0.43 | 0.36 | 0.36 |
+| 128 | 192 | 2 | 16 | 0.65 | 0.74 | 0.74 | 0.63 |
+| 512 | 768 | 0 | 16 | 6.7 | 7.8–9.4 | 4.6 | 4.3 |
+| 512 | 768 | 2 | 16 | 19.4 | 20.6 | 11.2 | 9.5 |
+| 128 | 192 | 0 | 1 | 2.2 | 2.4 | 1.8 | 1.7 |
+| 128 | 192 | 2 | 1 | 5.0 | 4.9 | 4.9 | 4.3 |
+| 512 | 768 | 0 | 1 | 82 | 94 | 55 | 48 |
+| 512 | 768 | 2 | 1 | 222 | 214 | 114 | 101 |
+
+16-thread times vary by up to ~20% between processes (the 16 cores include efficiency
+cores); the range shown is across runs. At nside 512 the contraction is most of the time
+(spin 2 at 16 threads: 16 of 20.6 ms); the ring stage takes 1–3 ms there.
+
+Compile and first call do not grow with nside, since the program is the same few kernel
+calls: at nside 1024 / lmax 1536 the first call (trace, compile and run) takes 0.17–0.44
+s and a steady call 0.05–0.13 s (JAX implementation: 13–20 s and 6.7–9.2 s); at nside
+2048 / lmax 3072, 1.0–1.9 s and 0.35–1.2 s, peak process memory 4.7 GB (spin 0) / 7.2 GB
+(spin 2). The JAX ring stage stays in the program only as the lowering for other
+platforms, traced when lowering for them.
 
 ## Memory model
 
@@ -243,7 +277,8 @@ dominates, the many tiny FFTs are cheap to run.) A length-N ring needs an exact
 length-N FFT, so distinct ring lengths cannot share a kernel and padding to a common
 length is numerically invalid (it changes which harmonics alias, `m -> m mod N`).
 
-There are two levers:
+On CPU the native kernels avoid this cost altogether (see "Native CPU kernels (on-grid)"
+above). For the JAX implementation (GPU, or `set_backend("jax")`) there are two levers:
 
 **1. Pay the compile once — persistent cache.** Opt in to JAX's on-disk compilation
 cache, which jht exposes as a one-liner (it flips global JAX config, so, like x64, the

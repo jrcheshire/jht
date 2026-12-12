@@ -18,6 +18,15 @@ import jht  # noqa: E402
 from jht import _recursion as R  # noqa: E402
 from jht import healpix  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _jax_backend():
+    """The l-block applies to the JAX contraction only: pinned to the JAX implementation (the native one has its own tests)."""
+    old = jht.get_backend()
+    jht.set_backend("jax")
+    yield
+    jht.set_backend(old)
+
 TOL = 1e-13  # a-priori: summation reordering only (lambda rows are identical)
 TOL_T = 1e-12  # transform level (FFTs / packing on top)
 LMAX = 40
@@ -85,18 +94,18 @@ def test_spin0_eo_contractions(K):
 
 
 @pytest.mark.parametrize("K", BLOCKS)
-def test_spin2_ns_contractions(K):
+def test_ns_contractions(K):
     rng = np.random.default_rng(3)
     pp, pm = R.build_recursion_plan(X, 2, LMAX), R.build_recursion_plan(X, -2, LMAX)
     M, T = LMAX + 1, X.size
     bp, bm = _cplx(rng, (M, LMAX + 1)), _cplx(rng, (M, LMAX + 1))
     V = [_cplx(rng, (M, T)) for _ in range(4)]
-    got = R.synth_contract_spin2_ns(pp, pm, X, bp, bm, K)
-    ref = R.synth_contract_spin2_ns(pp, pm, X, bp, bm, 1)
+    got = R.synth_contract_ns(pp, pm, X, bp, bm, K)
+    ref = R.synth_contract_ns(pp, pm, X, bp, bm, 1)
     for g, r in zip(got, ref):
         assert _rel(g, r) <= TOL
-    got = R.adjoint_contract_spin2_ns(pp, pm, X, *V, K)
-    ref = R.adjoint_contract_spin2_ns(pp, pm, X, *V, 1)
+    got = R.adjoint_contract_ns(pp, pm, X, *V, K)
+    ref = R.adjoint_contract_ns(pp, pm, X, *V, 1)
     for g, r in zip(got, ref):
         assert _rel(g, r) <= TOL
 
@@ -106,9 +115,9 @@ def test_compiled_matches_eager():
     pp, pm = R.build_recursion_plan(X, 2, LMAX), R.build_recursion_plan(X, -2, LMAX)
     M = LMAX + 1
     bp, bm = _cplx(rng, (M, LMAX + 1)), _cplx(rng, (M, LMAX + 1))
-    f = jax.jit(lambda u, v: R.synth_contract_spin2_ns(pp, pm, X, u, v, 3))
+    f = jax.jit(lambda u, v: R.synth_contract_ns(pp, pm, X, u, v, 3))
     with jax.disable_jit():
-        eager = R.synth_contract_spin2_ns(pp, pm, X, bp, bm, 3)
+        eager = R.synth_contract_ns(pp, pm, X, bp, bm, 3)
     for g, r in zip(f(bp, bm), eager):
         assert _rel(g, r) <= TOL
 
