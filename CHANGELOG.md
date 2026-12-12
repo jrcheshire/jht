@@ -25,10 +25,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   south assembly, azimuth phase, m-folding and the per-ring FFTs, parallel over rings).
   Covers `synthesis`, `adjoint_synthesis` and everything built on them (`analysis`, the
   masked solvers, the `*_vjp` wrappers, the real-DOF transforms). On a 16-core Apple M4
-  Max at nside 512 / lmax 768: 1.4-2.2x ducc0's time with 16 threads and 1.5-2.1x with one
-  (spin 0 and 2); at nside 128, on a par with ducc0. The native program is a few kernel
-  calls at any nside: the first CPU call at nside 1024 takes ~0.2-0.4 s (JAX
-  implementation 13-20 s). Differentiable (linear primitives with JVP, transpose and
+  Max at nside 512 / lmax 768: 1.2-1.7x ducc0's time with 16 threads and 1.3-1.6x with one
+  (spin 0 and 2); at nside 128, on a par with ducc0 (spin 2: faster). The native program
+  is a few kernel calls at any nside: the first CPU call at nside 1024 takes ~0.2-0.4 s
+  (JAX implementation 13-20 s). Differentiable (linear primitives with JVP, transpose and
   batching rules), batched under `vmap` as one call, deterministic and independent of the
   thread count. Against the JAX implementation: ring stage within 1.5e-14 (to nside 512),
   contraction gated at 1e-12 (toward the poles, against 50-digit values: as accurate as

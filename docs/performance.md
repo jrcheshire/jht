@@ -79,18 +79,22 @@ native [--threads 1] --reps 20`):
 
 | nside | lmax | spin | threads | jht synth | jht adjoint | ducc0 synth | ducc0 adjoint |
 |------:|-----:|:----:|--------:|----------:|------------:|------------:|--------------:|
-| 128 | 192 | 0 | 16 | 0.34 | 0.43 | 0.36 | 0.36 |
-| 128 | 192 | 2 | 16 | 0.65 | 0.74 | 0.74 | 0.63 |
-| 512 | 768 | 0 | 16 | 6.7 | 7.8–9.4 | 4.6 | 4.3 |
-| 512 | 768 | 2 | 16 | 19.4 | 20.6 | 11.2 | 9.5 |
-| 128 | 192 | 0 | 1 | 2.2 | 2.4 | 1.8 | 1.7 |
-| 128 | 192 | 2 | 1 | 5.0 | 4.9 | 4.9 | 4.3 |
-| 512 | 768 | 0 | 1 | 82 | 94 | 55 | 48 |
-| 512 | 768 | 2 | 1 | 222 | 214 | 114 | 101 |
+| 128 | 192 | 0 | 16 | 0.34 | 0.39 | 0.38 | 0.37 |
+| 128 | 192 | 2 | 16 | 0.63 | 0.66 | 0.75 | 0.66 |
+| 512 | 768 | 0 | 16 | 6.0 | 6.5 | 5.0 | 4.6 |
+| 512 | 768 | 2 | 16 | 15.0 | 16.3 | 11.2 | 9.4 |
+| 128 | 192 | 0 | 1 | 1.9 | 1.9 | 1.6 | 1.5 |
+| 128 | 192 | 2 | 1 | 4.0 | 3.7 | 4.7 | 4.2 |
+| 512 | 768 | 0 | 1 | 68 | 71 | 52 | 45 |
+| 512 | 768 | 2 | 1 | 163 | 160 | 110 | 97 |
 
-16-thread times vary by up to ~20% between processes (the 16 cores include efficiency
-cores); the range shown is across runs. At nside 512 the contraction is most of the time
-(spin 2 at 16 threads: 16 of 20.6 ms); the ring stage takes 1–3 ms there.
+16-thread times can vary by up to ~20% between processes (the 16 cores include
+efficiency cores). At nside 512 the contraction is most of the time (spin 2 at 16
+threads: 13 of 15–16 ms); the ring stage takes 2–3.5 ms there. Against ducc0's Legendre
+stage alone (`alm2leg` / `leg2alm`, also printed by the script), the contraction takes
+1.4–1.7x (spin 0) and 1.6–2.0x (spin 2) at nside 512. In this kernel the recursion and the
+contraction run as separate passes over a block of rings, which lets a batch of maps share
+one recursion; ducc0 fuses the two.
 
 Compile and first call do not grow with nside, since the program is the same few kernel
 calls: at nside 1024 / lmax 1536 the first call (trace, compile and run) takes 0.17–0.44

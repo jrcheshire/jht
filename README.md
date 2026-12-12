@@ -44,7 +44,7 @@ pip install jaxht        # then:  import jht
 ```
 
 Runtime dependencies are just `jax` + `numpy`. Optional native CPU kernels make the
-on-grid and off-grid transforms many times faster on CPU (on-grid at nside 512: 1.4–2.2x
+on-grid and off-grid transforms many times faster on CPU (on-grid at nside 512: 1.2–1.7x
 ducc0's time, single- and multi-threaded; Linux x86-64 with AVX2 + FMA, Linux aarch64,
 macOS arm64); jht uses them when installed and its JAX implementation otherwise
 (`jht.set_backend`):
