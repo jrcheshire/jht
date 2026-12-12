@@ -241,18 +241,96 @@ def _prepare(
             stacklevel=2,
         )
     geo = RingInfo(nside)
+    # Static tables below stay NumPy, not jnp: _prepare is lru_cached, and a device array
+    # first built under a jit / grad / lax.scan trace would be a tracer that leaks
+    # (UnexpectedTracerError) when the returned closures run under a later trace. Same
+    # cold-cache-under-trace hazard as in _ring_stage and _recursion._wigner_seed_np.
+    gather, valid, pack = _tri_dense_maps(lmax)
+    ring = _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
+    # the recursion runs on the north half + equator: rings 0..2*nside-1
+    x_half = geo.z[: 2 * nside]
+
+    def tri_to_dense(alm):  # (K,) -> (M, lmax+1)
+        return jnp.where(valid, alm[gather], 0.0 + 0.0j)
+
+    def dense_to_tri(b_dense):  # (M, lmax+1) -> (K,): gather, not scatter (fp64 GPU)
+        return b_dense.ravel()[pack]
+
+    if spin == 0:
+        plan = build_recursion_plan(x_half, 0, lmax)
+
+        @jax.jit
+        def synth(alm, lam):
+            Ftot, Fsig = synth_eo(plan, x_half, tri_to_dense(alm), ell_block, lam, native=native)
+            return ring.synth(jnp.stack([Ftot, Fsig])[None])
+
+        @jax.jit
+        def adj(m, lam):
+            V = ring.adj(m)  # (1, 2, M, T)
+            return dense_to_tri(adjoint_eo(plan, x_half, V[0, 0], V[0, 1], ell_block, lam,
+                                           native=native))
+
+        return _Prepared(_opaque(synth), _opaque(adj))
+
+    plan_p = build_recursion_plan(x_half, 2, lmax)
+    plan_m = build_recursion_plan(x_half, -2, lmax)
+
+    @jax.jit
+    def synth2(alm2d, lam):  # (2, K) -> (2, npix)
+        aE = tri_to_dense(alm2d[0])
+        aB = tri_to_dense(alm2d[1])
+        FpN, FpS, FmN, FmS = synth_ns(
+            plan_p, plan_m, x_half, -(aE + 1j * aB), -(aE - 1j * aB), ell_block, lam, native=native
+        )
+        return ring.synth(jnp.stack([jnp.stack([FpN, FpS]), jnp.stack([FmN, FmS])]))
+
+    @jax.jit
+    def adj2(maps2d, lam):  # (2, npix) -> (2, K)
+        V = ring.adj(maps2d)  # (2, 2, M, T)
+        p2, m2 = adjoint_ns(
+            plan_p, plan_m, x_half, V[0, 0], V[0, 1], V[1, 0], V[1, 1], ell_block, lam,
+            native=native,
+        )
+        aE = 0.5 * (-p2 - m2)
+        aB = 0.5 * (1j * p2 - 1j * m2)
+        return jnp.stack([dense_to_tri(aE), dense_to_tri(aB)])
+
+    return _Prepared(_opaque(synth2), _opaque(adj2))
+
+
+# --------------------------------------------------------------------------- #
+# ring stage (JAX): half-grid spectra <-> map
+# --------------------------------------------------------------------------- #
+class _RingStage(NamedTuple):
+    synth: Callable[[jax.Array], jax.Array]  # F (nch, 2, M, T) -> map
+    adj: Callable[[jax.Array], jax.Array]  # map -> V (nch, 2, M, T)
+
+
+@lru_cache(maxsize=None)
+def _ring_stage(
+    nside: int, lmax: int, spin: int, fft_mode: str = "unrolled", cap_chunk: int | str = "auto"
+) -> _RingStage:
+    """The JAX ring stage of the on-grid transforms, between half-grid spectra and the map.
+
+    ``synth(F)``: ``F`` is ``(nch, 2, M, T)`` complex (``nch`` = 1 for spin 0, 2 for spin 2
+    with channels +2, -2; ``T = 2*nside`` north rings, equator last), the half-grid
+    contraction's output: per channel the north and south sums (spin 0: ``F_total``,
+    ``F_signed``). The south ring ``4*nside-2-t`` takes ``(-1)^m`` times the south sum of
+    ring ``t`` (the equator's south slot is unused). Each ring's spectrum is multiplied by
+    ``e^{i m phi0}``, folded into the ring length (``+m`` and the conjugate ``-m`` half,
+    ``m >= 1``; for spin 2 the ``-m`` half is the conjugate of the -2 channel) and inverse
+    FFT'd. Returns the RING-order map: ``(npix,)`` real, or ``(2, npix)`` (Q, U).
+
+    ``adj(map)``: the adjoint used by :func:`adjoint_synthesis` (forward FFT per ring,
+    ``e^{-i m phi0}``, south rings times ``(-1)^m``), returning ``(nch, 2, M, T)`` with a
+    zero south slot at the equator.
+
+    ``fft_mode`` / ``cap_chunk`` select the azimuth-FFT strategy (:mod:`jht._azimuth`).
+    Static tables are NumPy; per-(m, ring) phases are built in-trace.
+    """
+    geo = RingInfo(nside)
     npix = geo.npix
     groups = _ring_groups(geo, lmax)
-    # Every static geometry / index table built below is kept as NumPy, NOT jnp.
-    # _prepare is lru_cached; if it is first called inside a jit / grad / lax.scan
-    # trace, a cached *device* array would be a tracer that then leaks
-    # (UnexpectedTracerError) when the returned closures run under a later trace.
-    # NumPy constants instead bake into the jitted synth/adj at compile time, and
-    # NumPy indexes / arithmetic-promotes against jnp arrays unchanged (the x args
-    # to the contract fns are jnp.asarray'd there). Same cold-cache-under-trace
-    # hazard guarded in _recursion._wigner_seed_np and the masked._dof_layout /
-    # _analysis._wvec caches.
-    gather, valid, pack = _tri_dense_maps(lmax)
 
     # per-(m, ring) azimuth phase e^{i m phi0_r}, built in-trace so the (M, nrings) table is
     # a runtime buffer, not an embedded constant per use
@@ -276,11 +354,9 @@ def _prepare(
     ring_to_col = np.empty(geo.nrings, dtype=np.int64)
     ring_to_col[ring_order] = np.arange(geo.nrings)
 
-    # --- North/South symmetry geometry (recursion runs on the north half + equator) ---
-    # rings 0..2*nside-1 are north cap + equator; ring (4*nside-2-r) is the south
-    # reflection of north ring r (r = 0..2*nside-2); the equator (r=2*nside-1) is self.
+    # North/South symmetry: rings 0..2*nside-1 are north cap + equator; ring (4*nside-2-r)
+    # is the south reflection of north ring r (r = 0..2*nside-2); the equator is self.
     t_half = 2 * nside
-    x_half = geo.z[:t_half]
     south_src = np.arange(t_half - 1)  # north non-equator half indices
     south_tgt = 4 * nside - 2 - south_src  # their south full-ring indices
     sign_m = ((-1.0) ** np.arange(lmax + 1))[:, None]  # (M, 1)
@@ -295,12 +371,6 @@ def _prepare(
         Vs = Vs.at[:, south_src].set(V[:, south_tgt], unique_indices=True)
         return V[:, :t_half], sign_m * Vs
 
-    def tri_to_dense(alm):  # (K,) -> (M, lmax+1)
-        return jnp.where(valid, alm[gather], 0.0 + 0.0j)
-
-    def dense_to_tri(b_dense):  # (M, lmax+1) -> (K,): gather, not scatter (fp64 GPU)
-        return b_dense.ravel()[pack]
-
     # Looped (chirp-z) mode reroutes the polar-cap azimuth FFTs through one common-length
     # ``lax.scan`` (O(1) compiled kernels) and keeps the belt on its native single FFT; the
     # ``azimuth_groups`` the per-length loop still handles are then just the belt.  Requires
@@ -313,12 +383,9 @@ def _prepare(
         azimuth_groups = groups
 
     if spin == 0:
-        plan = build_recursion_plan(geo.z[:t_half], 0, lmax)
 
-        @jax.jit
-        def synth(alm, lam):
-            Ftot, Fsig = synth_eo(plan, x_half, tri_to_dense(alm), ell_block, lam, native=native)
-            G = build_full(Ftot, Fsig) * phase_table()  # (M, nrings)
+        def synth(F):  # (1, 2, M, T) -> (npix,)
+            G = build_full(F[0, 0], F[0, 1]) * phase_table()  # (M, nrings)
             cols = [jnp.real(cap_synth(cap_plan, G, G))] if looped else []
             for g in azimuth_groups:
                 Cp = G[:, g.ring_idx]  # (M, n_g)
@@ -328,8 +395,7 @@ def _prepare(
                 cols.append(jnp.real(jnp.fft.ifft(D, axis=1) * g.N).ravel())  # (n_g*N,)
             return jnp.concatenate(cols)[pix_to_buf]  # one gather, not ~nside scatters
 
-        @jax.jit
-        def adj(m, lam):
+        def adj(m):  # (npix,) -> (1, 2, M, T)
             cols = []
             if looped:
                 g_in, cmask = cap_gather_mask(cap_plan)
@@ -342,23 +408,17 @@ def _prepare(
                 cols.append((fr[:, g.g_plus] * ph).T)  # (M, n_g)
             V = jnp.concatenate(cols, axis=1)[:, ring_to_col]  # (M, nrings), one gather
             Vn, Vs = fold_south(V)
-            return dense_to_tri(adjoint_eo(plan, x_half, Vn, Vs, ell_block, lam, native=native))
+            return jnp.stack([Vn, Vs])[None]
 
-        return _Prepared(_opaque(synth), _opaque(adj))
+        return _RingStage(synth, adj)
 
-    plan_p = build_recursion_plan(geo.z[:t_half], 2, lmax)
-    plan_m = build_recursion_plan(geo.z[:t_half], -2, lmax)
+    if spin != 2:
+        raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
 
-    @jax.jit
-    def synth2(alm2d, lam):  # (2, K) -> (2, npix)
-        aE = tri_to_dense(alm2d[0])
-        aB = tri_to_dense(alm2d[1])
-        FpN, FpS, FmN, FmS = synth_ns(
-            plan_p, plan_m, x_half, -(aE + 1j * aB), -(aE - 1j * aB), ell_block, lam, native=native
-        )
+    def synth2(F):  # (2, 2, M, T) -> (2, npix)
         phase = phase_table()
-        Fp = build_full(FpN, FpS) * phase
-        Fm = build_full(FmN, FmS) * phase
+        Fp = build_full(F[0, 0], F[0, 1]) * phase
+        Fm = build_full(F[1, 0], F[1, 1]) * phase
         cols = [cap_synth(cap_plan, Fp, Fm)] if looped else []
         for g in azimuth_groups:
             Cp = Fp[:, g.ring_idx]
@@ -370,8 +430,7 @@ def _prepare(
         qu = jnp.concatenate(cols)[pix_to_buf]  # (npix,) complex, one gather
         return jnp.stack([jnp.real(qu), jnp.imag(qu)])
 
-    @jax.jit
-    def adj2(maps2d, lam):  # (2, npix) -> (2, K)
+    def adj2(maps2d):  # (2, npix) -> (2, 2, M, T)
         colsp = []
         colsm = []
         if looped:
@@ -391,14 +450,9 @@ def _prepare(
         Vm = jnp.concatenate(colsm, axis=1)[:, ring_to_col]
         Vpn, Sp = fold_south(Vp)
         Vmn, Sm = fold_south(Vm)
-        p2, m2 = adjoint_ns(
-            plan_p, plan_m, x_half, Vpn, Sp, Vmn, Sm, ell_block, lam, native=native
-        )
-        aE = 0.5 * (-p2 - m2)
-        aB = 0.5 * (1j * p2 - 1j * m2)
-        return jnp.stack([dense_to_tri(aE), dense_to_tri(aB)])
+        return jnp.stack([jnp.stack([Vpn, Sp]), jnp.stack([Vmn, Sm])])
 
-    return _Prepared(_opaque(synth2), _opaque(adj2))
+    return _RingStage(synth2, adj2)
 
 
 # --------------------------------------------------------------------------- #
