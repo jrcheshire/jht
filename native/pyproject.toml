@@ -51,7 +51,7 @@ audit-command = ""   # abi3audit is for Python extensions; this wheel holds none
 # Test the built wheel with jaxht from this checkout, the native backend forced so that
 # a library that fails to load errors instead of skipping.
 test-requires = ["pytest"]
-test-command = "pip install {project} && JHT_TEST_BACKEND=native python -m pytest -q -p no:cacheprovider {project}/tests/test_native.py {project}/tests/test_native_ring.py {project}/tests/test_api.py"
+test-command = "pip install {project} && JHT_TEST_BACKEND=native python -m pytest -q -p no:cacheprovider {project}/tests/test_native.py {project}/tests/test_native_ring.py {project}/tests/test_native_grid.py {project}/tests/test_api.py"
 
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

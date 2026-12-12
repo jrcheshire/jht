@@ -178,7 +178,8 @@ implementation runs.
   ring length cached for the process (≈ 2·nside² complex values at the largest nside
   used). Tasks are blocks of 8 adjacent rings, so spectra are read and written in
   contiguous runs. `set_azimuth_fft_mode` / `set_cap_chunk` do not apply.
-- **Off-grid stencil** (`native/src/offgrid.cc`, `jht._native`): `docs/offgrid.md`.
+- **Off-grid stencil and NUFFT grid step** (`native/src/offgrid.cc`, `jht._native`):
+  `docs/offgrid.md`.
 
 Each kernel is a linear JAX primitive with JVP (the primitive on the tangent), transpose
 and batching rules; a `vmap` batch is one call. The contraction's synthesis and adjoint

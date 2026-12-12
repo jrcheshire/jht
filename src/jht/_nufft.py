@@ -182,6 +182,19 @@ def _modes_to_grid(plan: NufftPlan, coeffs, *, theta_last: bool = False):
     layout whose producer FFTs along the last axis; the gather that builds the grid reads
     them in either layout.  Hermitian adjoint: :func:`_grid_to_modes`.
     """
+    if theta_last and _backend.use_native_grid("the NUFFT grid build", coeffs):
+        from . import _native
+
+        C = jax.lax.platform_dependent(
+            coeffs, cpu=lambda c: _native.grid_place(plan, c),
+            default=lambda c: _place_jax(plan, c, True))
+    else:
+        C = _place_jax(plan, coeffs, theta_last)
+    return jnp.fft.ifft2(C) * (plan.nk * plan.nm)
+
+
+def _place_jax(plan: NufftPlan, coeffs, theta_last: bool):
+    """The deconvolved modes on the zero-padded oversampled grid ``(nk, nm)`` (no FFT)."""
     ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
     if theta_last:
         c, src = coeffs / ck[None, :] / cm[:, None], plan.fill_src_t
@@ -189,16 +202,26 @@ def _modes_to_grid(plan: NufftPlan, coeffs, *, theta_last: bool = False):
         c, src = coeffs / ck[:, None] / cm[None, :], plan.fill_src
     # Build the oversampled grid by a GATHER (the inverse fill index lives in the plan),
     # not an fp64/complex `.at[].set` scatter, which is ~10^4x slower on GPU.
-    C = jnp.where(
+    return jnp.where(
         jnp.asarray(plan.fill_mask), c.ravel()[jnp.asarray(src)], 0.0 + 0.0j
     ).reshape(plan.nk, plan.nm)
-    return jnp.fft.ifft2(C) * (plan.nk * plan.nm)
 
 
 def _grid_to_modes(plan: NufftPlan, g, *, theta_last: bool = False):
     """Hermitian adjoint of :func:`_modes_to_grid`: oversampled grid -> centered modes,
     ``(Nk, Nm)`` or with ``theta_last`` ``(Nm, Nk)``."""
     C = jnp.fft.fft2(g)
+    if theta_last and _backend.use_native_grid("the NUFFT grid extraction", C):
+        from . import _native
+
+        return jax.lax.platform_dependent(
+            C, cpu=lambda C: _native.grid_extract(plan, C),
+            default=lambda C: _extract_jax(plan, C, True))
+    return _extract_jax(plan, C, theta_last)
+
+
+def _extract_jax(plan: NufftPlan, C, theta_last: bool):
+    """Transpose of :func:`_place_jax`: the oversampled grid's modes, deconvolved."""
     ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
     kb, mb = jnp.asarray(plan.kbins), jnp.asarray(plan.mbins)
     if theta_last:

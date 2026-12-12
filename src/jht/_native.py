@@ -6,7 +6,12 @@ library: the ``jaxht-native`` package, ``$JHT_NATIVE_LIB``, or ``native/build/``
 source checkout (``native/build.sh``). ``available()`` says whether it loaded; not on a
 CPU the build does not support, or with a ``jaxht-native`` of another version.
 
-Both are JAX primitives, linear in the grid / the point values, with rules for
+``grid_place(plan, c)`` / ``grid_extract(plan, g)`` are the NUFFT's step between the
+centered modes (theta modes last) and the oversampled grid: deconvolution by the kernel's
+Fourier transform and zero padding, and its transpose (what ``_nufft._place_jax`` /
+``_extract_jax`` compute; XLA's gather runs that on one thread).
+
+The read and spread are JAX primitives, linear in the grid / the point values, with rules for
 forward and reverse differentiation and for ``vmap``. Derivatives with respect to the
 points are first order: the derivative rule uses the kernel's derivative weights
 (``order`` 1 and 2, d/dx and d/dy), whose own point derivatives are not implemented.
@@ -38,7 +43,8 @@ from ._nufft import TWO_PI, NufftPlan
 
 _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128",
             "jht_legendre_lambda", "jht_legendre_synth", "jht_legendre_adjoint",
-            "jht_ring_synth", "jht_ring_adjoint", "jht_ring_geometry")
+            "jht_ring_synth", "jht_ring_adjoint", "jht_ring_geometry",
+            "jht_grid_place", "jht_grid_extract")
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
@@ -434,3 +440,119 @@ def spread(plan: NufftPlan, vals, x, y, order: int = 0):
     if vals.shape[-1:] != x.shape:
         raise ValueError(f"values must end in ({x.shape[0]},); got {vals.shape}")
     return spread_p.bind(vals, x, y, **_params(plan), order=order)
+
+
+# --------------------------------------------------------------------------- #
+# the NUFFT's mode <-> oversampled-grid step (deconvolution and zero padding)
+# --------------------------------------------------------------------------- #
+def grid_key(plan: NufftPlan) -> tuple:
+    """The static parameters of a plan's mode <-> grid step: ``(Nk, Nm, nk, nm, W, beta_k,
+    beta_m)`` (hashable, a primitive parameter)."""
+    return (plan.Nk, plan.Nm, plan.nk, plan.nm, plan.W, float(plan.beta_k), float(plan.beta_m))
+
+
+@lru_cache(maxsize=None)
+def _grid_tables_np(key: tuple) -> tuple[np.ndarray, ...]:
+    """``1 / corr_k``, ``1 / corr_m``, ``kbins``, ``mbins`` of :func:`jht._nufft.nufft_plan`,
+    rebuilt from :func:`grid_key` by the same functions."""
+    from ._nufft import _correction
+
+    Nk, Nm, nk, nm, W, bk, bm = key
+    kbins = np.arange(-(Nk // 2), -(Nk // 2) + Nk) % nk
+    mbins = np.arange(-(Nm // 2), -(Nm // 2) + Nm) % nm
+    return (1.0 / _correction(Nk, nk, W, bk), 1.0 / _correction(Nm, nm, W, bm),
+            kbins.astype(np.int64), mbins.astype(np.int64))
+
+
+def _grid_tables(key: tuple):
+    return tuple(jnp.asarray(t) for t in _grid_tables_np(key))
+
+
+def _place_impl(c, *, key):
+    _require()
+    Nk, Nm, nk, nm = key[:4]
+    batch = c.shape[:-2]
+    B = math.prod(batch)
+    out = jax.ffi.ffi_call("jht_grid_place", jax.ShapeDtypeStruct((B, nk, nm), jnp.complex128))(
+        c.reshape((B, Nm, Nk)), *_grid_tables(key))
+    return out.reshape(batch + (nk, nm))
+
+
+def _extract_impl(g, *, key):
+    _require()
+    Nk, Nm, nk, nm = key[:4]
+    batch = g.shape[:-2]
+    B = math.prod(batch)
+    out = jax.ffi.ffi_call("jht_grid_extract", jax.ShapeDtypeStruct((B, Nm, Nk), jnp.complex128))(
+        g.reshape((B, nk, nm)), *_grid_tables(key))
+    return out.reshape(batch + (Nm, Nk))
+
+
+place_p = Primitive("jht_native_grid_place")  # (*batch, Nm, Nk) modes -> (*batch, nk, nm) grid
+extract_p = Primitive("jht_native_grid_extract")  # its transpose
+place_p.def_impl(_place_impl)
+extract_p.def_impl(_extract_impl)
+place_p.def_abstract_eval(lambda c, *, key: ShapedArray(c.shape[:-2] + (key[2], key[3]),
+                                                       jnp.complex128))
+extract_p.def_abstract_eval(lambda g, *, key: ShapedArray(g.shape[:-2] + (key[1], key[0]),
+                                                         jnp.complex128))
+mlir.register_lowering(place_p, mlir.lower_fun(_place_impl, multiple_results=False),
+                       platform="cpu")
+mlir.register_lowering(extract_p, mlir.lower_fun(_extract_impl, multiple_results=False),
+                       platform="cpu")
+
+
+def _grid_jvp(prim):
+    def jvp(primals, tangents, **p):
+        out = prim.bind(*primals, **p)
+        (t,) = tangents
+        if type(t) is ad.Zero:
+            return out, ad.Zero.from_primal_value(out)
+        return out, prim.bind(t, **p)
+
+    return jvp
+
+
+def _grid_transpose(other):  # real weights and a 0/1 placement: the transpose is the other
+    def transpose(ct, x, **p):
+        if type(ct) is ad.Zero:
+            return (ad.Zero(x.aval),)
+        return (other.bind(ct, **p),)
+
+    return transpose
+
+
+def _grid_batch(prim):
+    def rule(args, dims, **p):
+        (a,), (d,) = args, dims
+        return prim.bind(jnp.moveaxis(a, d, 0), **p), 0
+
+    return rule
+
+
+ad.primitive_jvps[place_p] = _grid_jvp(place_p)
+ad.primitive_jvps[extract_p] = _grid_jvp(extract_p)
+ad.primitive_transposes[place_p] = _grid_transpose(extract_p)
+ad.primitive_transposes[extract_p] = _grid_transpose(place_p)
+batching.primitive_batchers[place_p] = _grid_batch(place_p)
+batching.primitive_batchers[extract_p] = _grid_batch(extract_p)
+
+
+def grid_place(plan: NufftPlan, c):
+    """Centered modes ``c`` ``(*batch, Nm, Nk)`` (theta modes last) -> the zero-padded,
+    deconvolved oversampled grid ``(*batch, nk, nm)``: ``grid[kbins[k], mbins[m]] = c[m, k]
+    (1 / corr_k[k]) (1 / corr_m[m])``, zero elsewhere."""
+    _require()
+    c = jnp.asarray(c).astype(jnp.complex128)
+    if c.shape[-2:] != (plan.Nm, plan.Nk):
+        raise ValueError(f"modes must end in ({plan.Nm}, {plan.Nk}); got {c.shape}")
+    return place_p.bind(c, key=grid_key(plan))
+
+
+def grid_extract(plan: NufftPlan, g):
+    """Transpose of :func:`grid_place`: grid ``(*batch, nk, nm)`` -> modes ``(*batch, Nm, Nk)``."""
+    _require()
+    g = jnp.asarray(g).astype(jnp.complex128)
+    if g.shape[-2:] != (plan.nk, plan.nm):
+        raise ValueError(f"grid must end in ({plan.nk}, {plan.nm}); got {g.shape}")
+    return extract_p.bind(g, key=grid_key(plan))

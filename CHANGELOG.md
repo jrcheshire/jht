@@ -13,6 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (spread) the JAX implementation per point on CPU, on a par with ducc0; no
   `(Npts, W, W)` intermediates. Differentiable (first order in the points), batched under
   `vmap`, deterministic. Results agree with the JAX implementation to ~1e-14.
+- Native CPU kernels for the NUFFT's step between the 2D Fourier modes and the
+  oversampled grid (kernel deconvolution and zero padding, in both directions), which
+  XLA's gather runs on one thread; agree with the JAX path to ~2e-16.
 - `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; native on CPU when
   installed and applicable), `"jax"`, `"native"`. Off CPU the JAX implementation runs.
 - The kernels ship as the optional package `jaxht-native` (`pip install "jaxht[native]"`,

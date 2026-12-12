@@ -102,6 +102,20 @@ def use_native_legendre(what: str) -> bool:
     return reason is None
 
 
+def use_native_grid(what: str, data) -> bool:
+    """Whether the NUFFT's mode <-> grid step of ``what`` takes the native CPU branch: the
+    kernels are available, float64 is enabled and ``data`` is complex128 or float64. Under
+    ``"native"``, raises where it cannot."""
+    if not use_native_legendre(what):
+        return False
+    if jnp.result_type(data) not in (jnp.float64, jnp.complex128):
+        if _BACKEND == "native":
+            raise RuntimeError(f"native backend: {what}: the native kernels take float64 / "
+                               f"complex128 data, not {jnp.result_type(data)}")
+        return False
+    return True
+
+
 def refuse(what: str) -> None:
     """Under ``"native"``, raise for a call the native kernels do not cover."""
     if _BACKEND == "native":

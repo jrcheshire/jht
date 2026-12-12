@@ -1,6 +1,6 @@
 // Native CPU kernels for jht's off-grid stencil: the read (interpolation of the
 // oversampled grid at points) and its exact transpose (the spread), registered with
-// XLA through the FFI. They compute what jht._nufft._interp_points / _spread_points
+// XLA through the FFI; and the NUFFT's mode <-> oversampled-grid step (end of file). They compute what jht._nufft._interp_points / _spread_points
 // compute: the same stencil base, ceil(x * n / 2pi) - W/2, and the ES kernel
 // psi(t) = exp(beta (sqrt(1 - (2t/W)^2) - 1)) as polynomials that jht fits to it
 // (jht._native._kernel_poly, _edge_poly), summed in a different order; results agree
@@ -497,8 +497,121 @@ auto spread_binding() {
       .template Attr<int64_t>("order");
 }
 
+// --------------------------------------------------------------------------- //
+// The NUFFT's mode <-> oversampled-grid step (jht._nufft._modes_to_grid / _grid_to_modes
+// with theta_last, without the FFT).
+//
+// place: centered modes c (B, Nm, Nk) complex, theta modes last -> grid (B, nk, nm),
+//   grid[b, kb[k], mb[m]] = c[b, m, k] wk[k] wm[m] and zero elsewhere: the kernel
+//   deconvolution (wk, wm = 1 / corr) and the zero padding. extract: its transpose,
+//   out[b, m, k] = grid[b, kb[k], mb[m]] wk[k] wm[m]. Both are pure data movement:
+// the work is spread over XLA's pool in kGridTile x kGridTile tiles of (theta mode, phi
+// mode): a tile reads and writes runs of kGridTile contiguous values on both sides (the
+// modes are stored transposed to the grid), so it stays in cache. Every output element is
+// written by one task.
+// --------------------------------------------------------------------------- //
+constexpr int64_t kGridTile = 64;
+constexpr int64_t kZeroRows = 64;
+
+ffi::Error check_grid_tables(int64_t Nk, int64_t Nm, int64_t nk, int64_t nm,
+                             const ffi::Buffer<ffi::F64, 1>& wk, const ffi::Buffer<ffi::F64, 1>& wm,
+                             const ffi::Buffer<ffi::S64, 1>& kb, const ffi::Buffer<ffi::S64, 1>& mb) {
+  if (wk.dimensions()[0] != Nk || kb.dimensions()[0] != Nk || wm.dimensions()[0] != Nm ||
+      mb.dimensions()[0] != Nm)
+    return ffi::Error::InvalidArgument("grid tables must have Nk / Nm entries");
+  for (int64_t k = 0; k < Nk; ++k)
+    if (kb.typed_data()[k] < 0 || kb.typed_data()[k] >= nk)
+      return ffi::Error::InvalidArgument("theta mode bins must lie in [0, nk)");
+  for (int64_t m = 0; m < Nm; ++m)
+    if (mb.typed_data()[m] < 0 || mb.typed_data()[m] >= nm)
+      return ffi::Error::InvalidArgument("phi mode bins must lie in [0, nm)");
+  return ffi::Error::Success();
+}
+
+ffi::Error GridPlaceImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 3> c,
+                         ffi::Buffer<ffi::F64, 1> wk, ffi::Buffer<ffi::F64, 1> wm,
+                         ffi::Buffer<ffi::S64, 1> kb, ffi::Buffer<ffi::S64, 1> mb,
+                         ffi::ResultBuffer<ffi::C128, 3> out) {
+  const auto cd = c.dimensions(), od = out->dimensions();
+  const int64_t B = cd[0], Nm = cd[1], Nk = cd[2], nk = od[1], nm = od[2];
+  if (od[0] != B) return ffi::Error::InvalidArgument("grid batch must match the modes'");
+  if (auto e = check_grid_tables(Nk, Nm, nk, nm, wk, wm, kb, mb); e.failure()) return e;
+  const double* src = reinterpret_cast<const double*>(c.typed_data());
+  double* g = reinterpret_cast<double*>(out->typed_data());
+  const double *wkv = wk.typed_data(), *wmv = wm.typed_data();
+  const int64_t *kbv = kb.typed_data(), *mbv = mb.typed_data();
+  const int64_t rows = B * nk, nz = (rows + kZeroRows - 1) / kZeroRows;
+  parallel_for(pool, nz, [&](int64_t t) {
+    const int64_t r0 = t * kZeroRows, r1 = std::min(rows, r0 + kZeroRows);
+    std::fill(g + 2 * r0 * nm, g + 2 * r1 * nm, 0.0);
+  });
+  const int64_t tk = (Nk + kGridTile - 1) / kGridTile, tm = (Nm + kGridTile - 1) / kGridTile;
+  parallel_for(pool, B * tk * tm, [&](int64_t t) {
+    const int64_t b = t / (tk * tm), k0 = (t / tm % tk) * kGridTile, m0 = (t % tm) * kGridTile;
+    const int64_t k1 = std::min(Nk, k0 + kGridTile), m1 = std::min(Nm, m0 + kGridTile);
+    const double* sb = src + 2 * b * Nm * Nk;
+    double* gb = g + 2 * b * nk * nm;
+    for (int64_t k = k0; k < k1; ++k) {  // one grid row per theta mode, written along phi
+      double* row = gb + 2 * kbv[k] * nm;
+      const double wkk = wkv[k];
+      for (int64_t m = m0; m < m1; ++m) {
+        const double* s = sb + 2 * (m * Nk + k);
+        double* d = row + 2 * mbv[m];
+        d[0] = s[0] * wkk * wmv[m];
+        d[1] = s[1] * wkk * wmv[m];
+      }
+    }
+  });
+  return ffi::Error::Success();
+}
+
+ffi::Error GridExtractImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 3> grid,
+                           ffi::Buffer<ffi::F64, 1> wk, ffi::Buffer<ffi::F64, 1> wm,
+                           ffi::Buffer<ffi::S64, 1> kb, ffi::Buffer<ffi::S64, 1> mb,
+                           ffi::ResultBuffer<ffi::C128, 3> out) {
+  const auto gd = grid.dimensions(), od = out->dimensions();
+  const int64_t B = gd[0], nk = gd[1], nm = gd[2], Nm = od[1], Nk = od[2];
+  if (od[0] != B) return ffi::Error::InvalidArgument("modes batch must match the grid's");
+  if (auto e = check_grid_tables(Nk, Nm, nk, nm, wk, wm, kb, mb); e.failure()) return e;
+  const double* g = reinterpret_cast<const double*>(grid.typed_data());
+  double* dst = reinterpret_cast<double*>(out->typed_data());
+  const double *wkv = wk.typed_data(), *wmv = wm.typed_data();
+  const int64_t *kbv = kb.typed_data(), *mbv = mb.typed_data();
+  const int64_t tk = (Nk + kGridTile - 1) / kGridTile, tm = (Nm + kGridTile - 1) / kGridTile;
+  parallel_for(pool, B * tk * tm, [&](int64_t t) {
+    const int64_t b = t / (tk * tm), k0 = (t / tm % tk) * kGridTile, m0 = (t % tm) * kGridTile;
+    const int64_t k1 = std::min(Nk, k0 + kGridTile), m1 = std::min(Nm, m0 + kGridTile);
+    const double* gb = g + 2 * b * nk * nm;
+    double* db = dst + 2 * b * Nm * Nk;
+    for (int64_t m = m0; m < m1; ++m) {  // one output row per phi mode, written along theta
+      double* row = db + 2 * m * Nk;
+      const double wmm = wmv[m];
+      const int64_t col = mbv[m];
+      for (int64_t k = k0; k < k1; ++k) {
+        const double* s = gb + 2 * (kbv[k] * nm + col);
+        row[2 * k] = s[0] * wkv[k] * wmm;
+        row[2 * k + 1] = s[1] * wkv[k] * wmm;
+      }
+    }
+  });
+  return ffi::Error::Success();
+}
+
+auto grid_binding() {
+  return ffi::Ffi::Bind()
+      .Ctx<ffi::ThreadPool>()
+      .Arg<ffi::Buffer<ffi::C128, 3>>()
+      .Arg<ffi::Buffer<ffi::F64, 1>>()
+      .Arg<ffi::Buffer<ffi::F64, 1>>()
+      .Arg<ffi::Buffer<ffi::S64, 1>>()
+      .Arg<ffi::Buffer<ffi::S64, 1>>()
+      .Ret<ffi::Buffer<ffi::C128, 3>>();
+}
+
 }  // namespace
 
+XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_grid_place, GridPlaceImpl, grid_binding());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_grid_extract, GridExtractImpl, grid_binding());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_read_f64, ReadImpl<ffi::F64>, read_binding<ffi::F64>());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_read_c128, ReadImpl<ffi::C128>, read_binding<ffi::C128>());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_spread_f64, SpreadImpl<ffi::F64>, spread_binding<ffi::F64>());
