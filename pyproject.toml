@@ -5,7 +5,7 @@ name = "jaxht"
 description = "JAX-native spherical harmonic transforms (spin-0/2 on-grid + off-grid NUFFT): GPU-capable, differentiable, and minimal-dependency (pure JAX + numpy)."
 authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
-requires-python = ">=3.11"
+requires-python = ">=3.12"   # jax >= 0.12.1 requires 3.12
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -23,7 +23,6 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
@@ -37,9 +36,10 @@ dynamic = ["version"]   # single-sourced from src/jht/__init__.py (see [tool.hat
 # RUNTIME dependencies are deliberately minimal — this is the dependency-control
 # point of the project. jht itself needs only JAX + numpy. ducc0 / healpy are
 # VALIDATION ORACLES (compared against in tests), never runtime dependencies.
-# Floors: jax>=0.4.30 and numpy>=1.24 are conservative modern bases.
+# Floors: jax>=0.12.1 (the jaxht-native wheels are built against it: a native library built
+# with newer FFI headers does not register under an older jaxlib); numpy>=1.24.
 dependencies = [
-  "jax>=0.4.30",
+  "jax>=0.12.1",
   "numpy>=1.24",
 ]
 
@@ -67,14 +67,21 @@ packages = ["src/jht"]
 # --- Pixi (standard env tool) -------------------------------------------------
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+platforms = [
+  "osx-arm64",
+  "linux-64",
+  "linux-aarch64",
+  # the `gpu` env's platforms (below)
+  { name = "linux-64-cuda", platform = "linux-64", cuda = { driver = "12", arch = "8.0" } },
+  { name = "linux-aarch64-cuda", platform = "linux-aarch64", cuda = { driver = "12", arch = "8.0" } },
+]
 
 [tool.pixi.pypi-dependencies]
 jaxht = { path = ".", editable = true }   # the editable self-install (== [project].name)
 
 [tool.pixi.dependencies]
-python = ">=3.11"
-jax = "*"            # conda-forge jaxlib is CPU here; the GPU/CUDA build lives in the `gpu` env (below, see docs/gpu.md).
+python = ">=3.12"
+jax = ">=0.12.1"    # conda-forge jaxlib is CPU here; the GPU/CUDA build lives in the `gpu` env (below, see docs/gpu.md).
 numpy = "*"
 # --- validation oracles (dev/test env only; NOT jht runtime deps) ---
 ducc0 = "*"
@@ -109,10 +116,13 @@ typecheck = "mypy src/jht"
 #   pixi run -e gpu python scripts/gpu_check.py
 # See docs/gpu.md. x64 is caller-opt-in (set jax_enable_x64 before any array).
 [tool.pixi.feature.gpu]
-platforms = ["linux-64", "linux-aarch64"]
+# CUDA 12 driver, compute capability >= 8.0 (A100; the RTX 3050 is 8.6, GH200 9.0):
+# conda-forge's cuDNN for jaxlib >= 0.12 requires a declared __cuda_arch
+platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
 
-[tool.pixi.feature.gpu.system-requirements]
-cuda = "12"
+# the default (CPU) env's platforms: without this feature it would also take the CUDA ones
+[tool.pixi.feature.cpu]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [tool.pixi.feature.gpu.dependencies]
 python = "3.13.*"
@@ -120,13 +130,14 @@ jaxlib = { build = "cuda*" }
 cuda-version = ">=12.9,<13"
 
 [tool.pixi.environments]
+default = { features = ["cpu"] }
 gpu = { features = ["gpu"] }
 
 [tool.ruff]
 line-length = 100
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

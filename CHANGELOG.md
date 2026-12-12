@@ -38,6 +38,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `native/third_party/pocketfft/`); `jaxht-native` is licensed MIT AND BSD-3-Clause.
 
 ### Changed
+- **Requires jax >= 0.12.1 and Python >= 3.12** (jax 0.12.1's own floor). The
+  `jaxht-native` wheels are built against jax 0.12.1: a native library built with newer
+  FFI headers does not register under an older jaxlib.
+- The pixi `gpu` environment declares its CUDA platforms with a compute capability
+  (`cuda = { driver = "12", arch = "8.0" }`), which conda-forge's cuDNN for jaxlib 0.12
+  requires; it covers A100 (8.0) and newer, including the RTX 3050 (8.6) and GH200 (9.0).
 - `set_azimuth_fft_mode` / `set_cap_chunk` apply to the JAX ring stage only (off CPU, or
   under `jht.set_backend("jax")`); the native CPU ring stage transforms each ring at its
   exact length.

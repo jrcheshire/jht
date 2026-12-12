@@ -1,6 +1,7 @@
 [build-system]
-# jax provides the XLA FFI headers (jax.ffi.include_dir()) at build time.
-requires = ["scikit-build-core>=0.10", "jax>=0.9", "jaxlib>=0.9"]
+# jax provides the XLA FFI headers (jax.ffi.include_dir()) at build time. Pinned to jaxht's jax
+# floor: a library built with newer FFI headers does not register under an older jaxlib.
+requires = ["scikit-build-core>=0.10", "jax==0.12.1", "jaxlib==0.12.1"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -9,7 +10,7 @@ dynamic = ["version"]
 description = "Native CPU kernels for jaxht: the on-grid Legendre contraction and ring FFTs, and the off-grid stencil read and spread, through the XLA FFI."
 authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 readme = "README.md"
 license = "MIT AND BSD-3-Clause"   # BSD-3-Clause: the vendored pocketfft (third_party/)
 license-files = ["LICENSE", "third_party/pocketfft/LICENSE.md"]
