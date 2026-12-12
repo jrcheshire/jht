@@ -154,19 +154,19 @@ def test_batch_and_repeat_bitwise(spin):
 def test_thread_count_bitwise(tmp_path):
     """One native thread and the default pool give bitwise-equal results (subprocesses: the
     thread cap is read once per process)."""
-    script = textwrap.dedent(f"""
+    script = textwrap.dedent("""
         import sys, jax, numpy as np
         jax.config.update("jax_enable_x64", True)
         from jht import _native_ring as NR
-        out = {{}}
+        out = {}
         for spin in (0, 2):
             rng = np.random.default_rng(13)
             nch = 1 if spin == 0 else 2
             F = rng.standard_normal((2, nch, 2, 48, 64)) + 1j * rng.standard_normal((2, nch, 2, 48, 64))
             m = rng.standard_normal((2, 12 * 32**2) if spin == 0 else (2, 2, 12 * 32**2))
             kw = dict(nside=32, lmax=47, spin=spin)
-            out[f"s{{spin}}"] = np.asarray(NR.synth_p.bind(F, minus_m0=False, **kw))
-            out[f"a{{spin}}"] = np.asarray(NR.adj_p.bind(m, **kw))
+            out[f"s{spin}"] = np.asarray(NR.synth_p.bind(F, minus_m0=False, **kw))
+            out[f"a{spin}"] = np.asarray(NR.adj_p.bind(m, **kw))
         np.savez(sys.argv[1], **out)
     """)
     res = {}
