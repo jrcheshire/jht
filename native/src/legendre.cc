@@ -317,15 +317,6 @@ struct Block {
   }
 };
 
-// sum over the lanes of t (kNV vectors) by a fixed tree: the same order every call.
-inline double tree_sum(vd* t) {
-  for (int h = kNV / 2; h >= 1; h /= 2)
-    for (int k = 0; k < h; ++k) t[k] += t[k + h];
-  double r = t[0][0];
-  for (int i = 1; i < kVW; ++i) r += t[0][i];
-  return r;
-}
-
 struct Shape {
   int64_t B, nch, M, L1, T, spin, lmax;
   bool polar_first;  // |x| non-increasing: rings run from the pole toward the equator
@@ -686,8 +677,52 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
   }
 }
 
+// One l of the spin-0 adjoint for the ring vectors k0 .. k0 + G - 1 of a block: the ring data
+// (re, im) of the l's parity in w[k][2], accumulated into a[0..1] (re, im) without reduction.
+template <int G>
+inline void adj_step0(vd* a, const vd* lam, const vd (*w)[2]) {
+  vd ar = a[0], ai = a[1];
+  for (int k = 0; k < G; ++k) {
+    ar += lam[k] * w[k][0];
+    ai += lam[k] * w[k][1];
+  }
+  a[0] = ar;
+  a[1] = ai;
+}
+
+// One l of the spin-s adjoint for G ring vectors: a0 += lam+ Vpn + par lam- Sp,
+// a1 += lam- Vmn + par lam+ Sm (re, im), par = (-1)^l = -1 when Odd. w[k] holds
+// [Vpn re, Vpn im, Sp re, Sp im, Vmn re, Vmn im, Sm re, Sm im].
+template <int G, bool Odd>
+inline void adj_step_s(vd* a0, vd* a1, const vd* lp, const vd* lm, const vd (*w)[8]) {
+  vd pr = a0[0], pi = a0[1], mr = a1[0], mi = a1[1];
+  for (int k = 0; k < G; ++k) {
+    pr += lp[k] * w[k][0];
+    pi += lp[k] * w[k][1];
+    mr += lm[k] * w[k][4];
+    mi += lm[k] * w[k][5];
+    if (Odd) {
+      pr -= lm[k] * w[k][2];
+      pi -= lm[k] * w[k][3];
+      mr -= lp[k] * w[k][6];
+      mi -= lp[k] * w[k][7];
+    } else {
+      pr += lm[k] * w[k][2];
+      pi += lm[k] * w[k][3];
+      mr += lp[k] * w[k][6];
+      mi += lp[k] * w[k][7];
+    }
+  }
+  a0[0] = pr;
+  a0[1] = pi;
+  a1[0] = mr;
+  a1[1] = mi;
+}
+
 // Adjoint of order m: V (B, nch, 2, M, T) complex -> out (B, nch, M, L1) complex. Spin 0
-// contracts even l with V_north + V_south and odd l with V_north - V_south.
+// contracts even l with V_north + V_south and odd l with V_north - V_south. Per l the sums
+// over rings stay vectors across all ring blocks (one horizontal sum per (m, l) at the end);
+// within a block the ring data of a few vectors at a time is held in registers.
 void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const RingLogs& rl,
                const double* V, double* out) {
   const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
@@ -696,40 +731,36 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
   if (s != 0) cm.negate_spin_of(cp);
   const int64_t lmin = cp.lmin;
   constexpr int K = kBlock, N = kNV;
-  std::vector<double> sum(B * nch * L1 * 2, 0.0);  // (b, ch, l, re/im), before pref
-  // per b, vectors: spin 0 [N+S re, N+S im, N-S re, N-S im][N]; spin s [Vpn, Sp, Vmn, Sm][re/im][N]
-  // then -Sp, -Sm (the south data for odd l, the (-1)^l of the transpose folded in)
-  const int64_t per_b = (s == 0 ? 4 : 12) * N;
-  std::vector<vd> v(B * per_b);
+  constexpr int G0 = 4, GS = 2;  // ring vectors per register group: spin 0, spin s
+  static_assert(N % G0 == 0 && N % GS == 0, "kNV must be a multiple of the group sizes");
+  std::vector<vd> acc(B * nch * L1 * 2, vd{});  // (b, ch, l, re/im), before pref
+  // ring data per b: spin 0 [k][N+S re, N+S im, N-S re, N-S im];
+  // spin s [k][Vpn re, Vpn im, Sp re, Sp im, Vmn re, Vmn im, Sm re, Sm im]
+  const int per_k = s == 0 ? 4 : 8;
+  std::vector<vd> v(B * N * per_k);
   Lam lp, lm;
-  vd t[N], u[N];
   for (int64_t t0 = ((T - 1) / K) * K; t0 >= 0; t0 -= K) {
     const int n = static_cast<int>(std::min<int64_t>(K, T - t0));
     std::fill(v.begin(), v.end(), vd{});
     for (int64_t b = 0; b < B; ++b) {
-      vd* d = v.data() + b * per_b;
+      vd* d = v.data() + b * N * per_k;
       for (int64_t ch = 0; ch < nch; ++ch)
         for (int ns = 0; ns < 2; ++ns) {
           const double* src = V + 2 * ((((b * nch + ch) * 2 + ns) * M + m) * T + t0);
           for (int i = 0; i < n; ++i) {
-            const int k = i / kVW, jj = i % kVW;
+            vd* r = d + (i / kVW) * per_k;
+            const int jj = i % kVW;
             if (s == 0) {
               const double sg = ns ? -1.0 : 1.0;
-              d[k][jj] += src[2 * i];
-              d[N + k][jj] += src[2 * i + 1];
-              d[2 * N + k][jj] += sg * src[2 * i];
-              d[3 * N + k][jj] += sg * src[2 * i + 1];
-            } else {
-              vd* r = d + (ch * 2 + ns) * 2 * N;
-              r[k][jj] = src[2 * i];
-              r[N + k][jj] = src[2 * i + 1];
+              r[0][jj] += src[2 * i];
+              r[1][jj] += src[2 * i + 1];
+              r[2][jj] += sg * src[2 * i];
+              r[3][jj] += sg * src[2 * i + 1];
+            } else {  // ch 0: Vpn, Sp; ch 1: Vmn, Sm
+              r[4 * ch + 2 * ns][jj] = src[2 * i];
+              r[4 * ch + 2 * ns + 1][jj] = src[2 * i + 1];
             }
           }
-        }
-      if (s != 0)
-        for (int k = 0; k < 2 * N; ++k) {
-          d[8 * N + k] = -d[2 * N + k];  // -Sp
-          d[10 * N + k] = -d[6 * N + k];  // -Sm
         }
     }
     Block bp, bm;
@@ -741,38 +772,47 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
       if (!counted) continue;
       any = true;
       for (int64_t b = 0; b < B; ++b) {
-        const vd* w = v.data() + b * per_b;
+        const vd* wb = v.data() + b * N * per_k;
         if (s == 0) {
-          double* o = sum.data() + 2 * (b * L1 + l0);
-          for (int j = 0; j < nl; ++j) {
-            const vd* wj = w + ((l0 + j) & 1) * 2 * N;
-            for (int k = 0; k < N; ++k) {
-              t[k] = lp[j][k] * wj[k];
-              u[k] = lp[j][k] * wj[N + k];
+          vd* a = acc.data() + 2 * (b * L1 + l0);
+          for (int g = 0; g < N; g += G0) {
+            vd we[G0][2], wo[G0][2];  // even l: N+S; odd l: N-S
+            for (int k = 0; k < G0; ++k) {
+              const vd* r = wb + (g + k) * 4;
+              we[k][0] = r[0];
+              we[k][1] = r[1];
+              wo[k][0] = r[2];
+              wo[k][1] = r[3];
             }
-            o[2 * j] += tree_sum(t);
-            o[2 * j + 1] += tree_sum(u);
+            int j = 0;
+            if (l0 & 1) {
+              adj_step0<G0>(a, lp[0] + g, wo);
+              j = 1;
+            }
+            for (; j + 1 < nl; j += 2) {
+              adj_step0<G0>(a + 2 * j, lp[j] + g, we);
+              adj_step0<G0>(a + 2 * j + 2, lp[j + 1] + g, wo);
+            }
+            if (j < nl) adj_step0<G0>(a + 2 * j, lp[j] + g, we);
           }
           continue;
         }
-        double* o0 = sum.data() + 2 * ((b * 2 + 0) * L1 + l0);
-        double* o1 = sum.data() + 2 * ((b * 2 + 1) * L1 + l0);
-        for (int j = 0; j < nl; ++j) {
-          const bool odd = (l0 + j) & 1;
-          const vd* sp = w + (odd ? 8 * N : 2 * N);   // (-1)^l Sp
-          const vd* sm = w + (odd ? 10 * N : 6 * N);  // (-1)^l Sm
-          for (int k = 0; k < N; ++k) {  // lam+ Vpn + par lam- Sp
-            t[k] = lp[j][k] * w[k] + lm[j][k] * sp[k];
-            u[k] = lp[j][k] * w[N + k] + lm[j][k] * sp[N + k];
+        vd* a0 = acc.data() + 2 * ((b * 2 + 0) * L1 + l0);
+        vd* a1 = acc.data() + 2 * ((b * 2 + 1) * L1 + l0);
+        for (int g = 0; g < N; g += GS) {
+          vd w[GS][8];
+          for (int k = 0; k < GS; ++k)
+            for (int c = 0; c < 8; ++c) w[k][c] = wb[(g + k) * 8 + c];
+          int j = 0;
+          if (l0 & 1) {
+            adj_step_s<GS, true>(a0, a1, lp[0] + g, lm[0] + g, w);
+            j = 1;
           }
-          o0[2 * j] += tree_sum(t);
-          o0[2 * j + 1] += tree_sum(u);
-          for (int k = 0; k < N; ++k) {  // lam- Vmn + par lam+ Sm
-            t[k] = lm[j][k] * w[4 * N + k] + lp[j][k] * sm[k];
-            u[k] = lm[j][k] * w[5 * N + k] + lp[j][k] * sm[N + k];
+          for (; j + 1 < nl; j += 2) {
+            adj_step_s<GS, false>(a0 + 2 * j, a1 + 2 * j, lp[j] + g, lm[j] + g, w);
+            adj_step_s<GS, true>(a0 + 2 * j + 2, a1 + 2 * j + 2, lp[j + 1] + g, lm[j + 1] + g, w);
           }
-          o1[2 * j] += tree_sum(t);
-          o1[2 * j + 1] += tree_sum(u);
+          if (j < nl) adj_step_s<GS, false>(a0 + 2 * j, a1 + 2 * j, lp[j] + g, lm[j] + g, w);
         }
       }
     }
@@ -781,11 +821,16 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
   for (int64_t b = 0; b < B; ++b)
     for (int64_t ch = 0; ch < nch; ++ch) {
       double* o = out + 2 * ((b * nch + ch) * M + m) * L1;
-      const double* src = sum.data() + 2 * (b * nch + ch) * L1;
+      const vd* src = acc.data() + 2 * (b * nch + ch) * L1;
       for (int64_t l = 0; l < L1; ++l) {
         const double pref = l < lmin ? 0.0 : cp.pref[l];
-        o[2 * l] = pref * src[2 * l];
-        o[2 * l + 1] = pref * src[2 * l + 1];
+        double re = src[2 * l][0], im = src[2 * l + 1][0];
+        for (int i = 1; i < kVW; ++i) {
+          re += src[2 * l][i];
+          im += src[2 * l + 1][i];
+        }
+        o[2 * l] = pref * re;
+        o[2 * l + 1] = pref * im;
       }
     }
 }
