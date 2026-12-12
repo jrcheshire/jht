@@ -380,6 +380,59 @@ inline void fill_ready(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam)
   }
 }
 
+// fill_ready for the +s and -s blocks of a spin-s pair together: the same steps, with twice
+// the independent chains per iteration (each step waits on the one before).
+inline void fill_ready2(const Coeffs& cp, int64_t l0, int nl, Block& bp, Block& bm,
+                        vd (*lp)[kNV], vd (*lm)[kNV]) {
+  vd x[kNV], pp[kNV], qp[kNV], pm[kNV], qm[kNV];
+  for (int k = 0; k < kNV; ++k) {
+    x[k] = bp.x[k];
+    pp[k] = bp.p[k];
+    qp[k] = bp.q[k];
+    pm[k] = bm.p[k];
+    qm[k] = bm.q[k];
+  }
+  // -s: t_- = a x - b_+ is formed as -t_- = (-a) x + b_+ (exactly, one rounding) and
+  // subtracted: with a x + b_+ and a x - b_+ the compiler would share a x and round twice.
+  const double* al = cp.alpha.data() + l0;  // the same for -s
+  const double* bep = cp.beta.data() + l0;
+  int j = 0;
+  for (; j + 1 < nl; j += 2) {
+    const vd a0 = splat(al[j]), a1 = splat(al[j + 1]);
+    const vd n0 = splat(-al[j]), n1 = splat(-al[j + 1]);
+    const vd b0 = splat(bep[j]), b1 = splat(bep[j + 1]);
+    for (int k = 0; k < kNV; ++k) {
+      qp[k] += (a0 * x[k] + b0) * pp[k];
+      qm[k] -= (n0 * x[k] + b0) * pm[k];
+      lp[j][k] = qp[k];
+      lm[j][k] = qm[k];
+      pp[k] += (a1 * x[k] + b1) * qp[k];
+      pm[k] -= (n1 * x[k] + b1) * qm[k];
+      lp[j + 1][k] = pp[k];
+      lm[j + 1][k] = pm[k];
+    }
+  }
+  if (j < nl) {
+    const vd a = splat(al[j]), na = splat(-al[j]), b = splat(bep[j]);
+    for (int k = 0; k < kNV; ++k) {
+      const vd rp = qp[k] + (a * x[k] + b) * pp[k];
+      const vd rm = qm[k] - (na * x[k] + b) * pm[k];
+      qp[k] = pp[k];
+      pp[k] = rp;
+      qm[k] = pm[k];
+      pm[k] = rm;
+      lp[j][k] = rp;
+      lm[j][k] = rm;
+    }
+  }
+  for (int k = 0; k < kNV; ++k) {
+    bp.p[k] = pp[k];
+    bp.q[k] = qp[k];
+    bm.p[k] = pm[k];
+    bm.q[k] = qm[k];
+  }
+}
+
 // Steps of a block not yet ready, from l0 for up to nl values: like fill_ready, on local
 // copies, with the range check; returns at the first overflow (state written back, the step
 // done but not rescaled) or after nl steps. Writes lam[j] = cf * value and returns the count
@@ -460,6 +513,19 @@ inline bool fill(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const d
   return counted;
 }
 
+// fill for both blocks of a spin-s pair (sd[0], cp: +s; sd[1], cm: -s): together once both
+// are ready. Returns whether any value counted.
+inline bool fill_pair(const Seeds* sd, const Coeffs& cp, const Coeffs& cm, int64_t m, int64_t s,
+                      const double* x, const RingLogs& rl, int64_t t0, int n, int64_t l0, int nl,
+                      Block& bp, Block& bm, Lam& lp, Lam& lm) {
+  if (l0 > cp.lmin && bp.ready && bm.ready) {
+    fill_ready2(cp, l0, nl, bp, bm, lp, lm);
+    return true;
+  }
+  const bool counted = fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp);
+  return fill(sd[1], cm, m, -s, x, rl, t0, n, l0, nl, bm, lm) || counted;
+}
+
 // Synthesis of order m: coef (B, nch, M, L1) complex -> out (B, nch, 2, M, T) complex.
 // Spin 0 sums even and odd l apart (north = even + odd, south = even - odd).
 void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const RingLogs& rl,
@@ -473,6 +539,16 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
   // per b, vectors: spin 0 [even re, even im, odd re, odd im][N]; spin s [FpN, FpS, FmN, FmS][re/im][N]
   const int64_t per_b = (s == 0 ? 4 : 8) * N;
   std::vector<vd> acc(B * per_b);
+  // the coefficients of order m times pref, (b, ch, l, re/im), formed once for all ring blocks
+  std::vector<double> cs(B * nch * L1 * 2, 0.0);
+  for (int64_t bc = 0; bc < B * nch; ++bc) {
+    const double* c = coef + 2 * ((bc * M + m) * L1);
+    double* d = cs.data() + 2 * bc * L1;
+    for (int64_t l = lmin; l <= sh.lmax; ++l) {
+      d[2 * l] = c[2 * l] * cp.pref[l];
+      d[2 * l + 1] = c[2 * l + 1] * cp.pref[l];
+    }
+  }
   Lam lp, lm;
   bool rest_silent = false;
   for (int64_t t0 = ((T - 1) / K) * K; t0 >= 0; t0 -= K) {
@@ -482,8 +558,8 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
     bool any = false;
     for (int64_t l0 = lmin; l0 <= sh.lmax && !rest_silent; l0 += kChunk) {
       const int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
-      bool counted = fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp);
-      if (s != 0) counted = fill(sd[1], cm, m, -s, x, rl, t0, n, l0, nl, bm, lm) || counted;
+      const bool counted = s == 0 ? fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp)
+                                  : fill_pair(sd, cp, cm, m, s, x, rl, t0, n, l0, nl, bp, bm, lp, lm);
       if (!counted) continue;
       any = true;
       for (int64_t b = 0; b < B; ++b) {
@@ -496,11 +572,10 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
             orr[k] = a[2 * N + k];
             oi[k] = a[3 * N + k];
           }
-          const double* c = coef + 2 * ((b * M + m) * L1 + l0);
-          const double* pf = cp.pref.data() + l0;
+          const double* c = cs.data() + 2 * (b * L1 + l0);
           int j = 0;
           if (l0 & 1) {  // start on an odd l: one step so the pairs below run (even, odd)
-            const vd cr = splat(c[0] * pf[0]), ci = splat(c[1] * pf[0]);
+            const vd cr = splat(c[0]), ci = splat(c[1]);
             for (int k = 0; k < N; ++k) {
               orr[k] += cr * lp[0][k];
               oi[k] += ci * lp[0][k];
@@ -508,8 +583,8 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
             j = 1;
           }
           for (; j + 1 < nl; j += 2) {
-            const vd cr0 = splat(c[2 * j] * pf[j]), ci0 = splat(c[2 * j + 1] * pf[j]);
-            const vd cr1 = splat(c[2 * j + 2] * pf[j + 1]), ci1 = splat(c[2 * j + 3] * pf[j + 1]);
+            const vd cr0 = splat(c[2 * j]), ci0 = splat(c[2 * j + 1]);
+            const vd cr1 = splat(c[2 * j + 2]), ci1 = splat(c[2 * j + 3]);
             for (int k = 0; k < N; ++k) {
               er[k] += cr0 * lp[j][k];
               ei[k] += ci0 * lp[j][k];
@@ -518,7 +593,7 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
             }
           }
           if (j < nl) {  // a last even l
-            const vd cr = splat(c[2 * j] * pf[j]), ci = splat(c[2 * j + 1] * pf[j]);
+            const vd cr = splat(c[2 * j]), ci = splat(c[2 * j + 1]);
             for (int k = 0; k < N; ++k) {
               er[k] += cr * lp[j][k];
               ei[k] += ci * lp[j][k];
@@ -532,11 +607,10 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
           }
           continue;
         }
-        const double* c0 = coef + 2 * (((b * 2 + 0) * M + m) * L1 + l0);
-        const double* c1 = coef + 2 * (((b * 2 + 1) * M + m) * L1 + l0);
-        // pass 1: Fp (north from lam+, south from lam-); pass 2: Fm (north lam-, south lam+)
+        // pass 1: Fp (north from lam+, south from lam-); pass 2: Fm (north lam-, south lam+).
+        // The south takes (-1)^l: steps run in (even, odd) pairs, the odd one subtracting.
         for (int pass = 0; pass < 2; ++pass) {
-          const double* cc = pass == 0 ? c0 : c1;
+          const double* cc = cs.data() + 2 * ((b * 2 + pass) * L1 + l0);
           Lam& ln = pass == 0 ? lp : lm;
           Lam& ls = pass == 0 ? lm : lp;
           vd* ab = a + pass * 4 * N;  // [north re, north im, south re, south im][N]
@@ -547,16 +621,38 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
             sr[k] = ab[2 * N + k];
             si[k] = ab[3 * N + k];
           }
-          for (int j = 0; j < nl; ++j) {
-            const int64_t l = l0 + j;
-            const double pref = cp.pref[l], par = (l & 1) ? -1.0 : 1.0;
-            const double cr = cc[2 * j] * pref, ci = cc[2 * j + 1] * pref;
-            const vd vr = splat(cr), vi = splat(ci), wr = splat(par * cr), wi = splat(par * ci);
+          int j = 0;
+          if (l0 & 1) {  // start on an odd l
+            const vd vr = splat(cc[0]), vi = splat(cc[1]);
+            for (int k = 0; k < N; ++k) {
+              nr[k] += vr * ln[0][k];
+              ni[k] += vi * ln[0][k];
+              sr[k] -= vr * ls[0][k];
+              si[k] -= vi * ls[0][k];
+            }
+            j = 1;
+          }
+          for (; j + 1 < nl; j += 2) {
+            const vd vr0 = splat(cc[2 * j]), vi0 = splat(cc[2 * j + 1]);
+            const vd vr1 = splat(cc[2 * j + 2]), vi1 = splat(cc[2 * j + 3]);
+            for (int k = 0; k < N; ++k) {
+              nr[k] += vr0 * ln[j][k];
+              ni[k] += vi0 * ln[j][k];
+              sr[k] += vr0 * ls[j][k];
+              si[k] += vi0 * ls[j][k];
+              nr[k] += vr1 * ln[j + 1][k];
+              ni[k] += vi1 * ln[j + 1][k];
+              sr[k] -= vr1 * ls[j + 1][k];
+              si[k] -= vi1 * ls[j + 1][k];
+            }
+          }
+          if (j < nl) {  // a last even l
+            const vd vr = splat(cc[2 * j]), vi = splat(cc[2 * j + 1]);
             for (int k = 0; k < N; ++k) {
               nr[k] += vr * ln[j][k];
               ni[k] += vi * ln[j][k];
-              sr[k] += wr * ls[j][k];
-              si[k] += wi * ls[j][k];
+              sr[k] += vr * ls[j][k];
+              si[k] += vi * ls[j][k];
             }
           }
           for (int k = 0; k < N; ++k) {
@@ -640,8 +736,8 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
     bool any = false;
     for (int64_t l0 = lmin; l0 <= sh.lmax; l0 += kChunk) {
       const int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
-      bool counted = fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp);
-      if (s != 0) counted = fill(sd[1], cm, m, -s, x, rl, t0, n, l0, nl, bm, lm) || counted;
+      const bool counted = s == 0 ? fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp)
+                                  : fill_pair(sd, cp, cm, m, s, x, rl, t0, n, l0, nl, bp, bm, lp, lm);
       if (!counted) continue;
       any = true;
       for (int64_t b = 0; b < B; ++b) {
