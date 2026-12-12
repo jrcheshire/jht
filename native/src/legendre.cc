@@ -262,6 +262,40 @@ constexpr int kVW = 2;
 #endif
 constexpr int kNV = 4;
 constexpr int kBlock = kVW * kNV;
+
+// Register groups (ring vectors whose accumulators or ring data a loop holds at once) and
+// whether the +-s recursions of a pair step together. The defaults fit the vector registers:
+// 32 on arm64 NEON, 16 on AVX2, where wider groups spill to the stack in every hot loop.
+// Results do not depend on the synthesis group or the pairing; the adjoint groups set the
+// order of its sums over rings. Overridable at build time (-DJHT_LEG_...) for tuning.
+#if defined(__AVX__) && !defined(__AVX512F__)
+#define JHT_LEG_DEFAULTS_ 2, 2, 1, 0
+#else
+#define JHT_LEG_DEFAULTS_ 4, 4, 2, 1
+#endif
+constexpr int kDefaults_[] = {JHT_LEG_DEFAULTS_};
+#ifdef JHT_LEG_SYNTH_G
+constexpr int kSynthG = JHT_LEG_SYNTH_G;  // synthesis contraction, spin 0 and spin s
+#else
+constexpr int kSynthG = kDefaults_[0];
+#endif
+#ifdef JHT_LEG_ADJ_G0
+constexpr int kAdjG0 = JHT_LEG_ADJ_G0;  // adjoint contraction, spin 0
+#else
+constexpr int kAdjG0 = kDefaults_[1];
+#endif
+#ifdef JHT_LEG_ADJ_GS
+constexpr int kAdjGS = JHT_LEG_ADJ_GS;  // adjoint contraction, spin s
+#else
+constexpr int kAdjGS = kDefaults_[2];
+#endif
+#ifdef JHT_LEG_PAIR
+constexpr bool kPairTogether = JHT_LEG_PAIR;  // +-s recursions in one loop once ready
+#else
+constexpr bool kPairTogether = kDefaults_[3];
+#endif
+static_assert(kNV % kSynthG == 0 && kNV % kAdjG0 == 0 && kNV % kAdjGS == 0,
+              "kNV must be a multiple of the register group sizes");
 typedef double vd __attribute__((vector_size(8 * kVW)));
 typedef int64_t vi __attribute__((vector_size(8 * kVW)));
 
@@ -509,7 +543,7 @@ inline bool fill(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const d
 inline bool fill_pair(const Seeds* sd, const Coeffs& cp, const Coeffs& cm, int64_t m, int64_t s,
                       const double* x, const RingLogs& rl, int64_t t0, int n, int64_t l0, int nl,
                       Block& bp, Block& bm, Lam& lp, Lam& lm) {
-  if (l0 > cp.lmin && bp.ready && bm.ready) {
+  if (kPairTogether && l0 > cp.lmin && bp.ready && bm.ready) {
     fill_ready2(cp, l0, nl, bp, bm, lp, lm);
     return true;
   }
@@ -556,45 +590,48 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
       for (int64_t b = 0; b < B; ++b) {
         vd* a = acc.data() + b * per_b;
         if (s == 0) {
-          vd er[N], ei[N], orr[N], oi[N];
-          for (int k = 0; k < N; ++k) {
-            er[k] = a[k];
-            ei[k] = a[N + k];
-            orr[k] = a[2 * N + k];
-            oi[k] = a[3 * N + k];
-          }
           const double* c = cs.data() + 2 * (b * L1 + l0);
-          int j = 0;
-          if (l0 & 1) {  // start on an odd l: one step so the pairs below run (even, odd)
-            const vd cr = splat(c[0]), ci = splat(c[1]);
-            for (int k = 0; k < N; ++k) {
-              orr[k] += cr * lp[0][k];
-              oi[k] += ci * lp[0][k];
+          for (int g = 0; g < N; g += kSynthG) {
+            constexpr int G = kSynthG;
+            vd er[G], ei[G], orr[G], oi[G];
+            for (int k = 0; k < G; ++k) {
+              er[k] = a[g + k];
+              ei[k] = a[N + g + k];
+              orr[k] = a[2 * N + g + k];
+              oi[k] = a[3 * N + g + k];
             }
-            j = 1;
-          }
-          for (; j + 1 < nl; j += 2) {
-            const vd cr0 = splat(c[2 * j]), ci0 = splat(c[2 * j + 1]);
-            const vd cr1 = splat(c[2 * j + 2]), ci1 = splat(c[2 * j + 3]);
-            for (int k = 0; k < N; ++k) {
-              er[k] += cr0 * lp[j][k];
-              ei[k] += ci0 * lp[j][k];
-              orr[k] += cr1 * lp[j + 1][k];
-              oi[k] += ci1 * lp[j + 1][k];
+            int j = 0;
+            if (l0 & 1) {  // start on an odd l: one step so the pairs below run (even, odd)
+              const vd cr = splat(c[0]), ci = splat(c[1]);
+              for (int k = 0; k < G; ++k) {
+                orr[k] += cr * lp[0][g + k];
+                oi[k] += ci * lp[0][g + k];
+              }
+              j = 1;
             }
-          }
-          if (j < nl) {  // a last even l
-            const vd cr = splat(c[2 * j]), ci = splat(c[2 * j + 1]);
-            for (int k = 0; k < N; ++k) {
-              er[k] += cr * lp[j][k];
-              ei[k] += ci * lp[j][k];
+            for (; j + 1 < nl; j += 2) {
+              const vd cr0 = splat(c[2 * j]), ci0 = splat(c[2 * j + 1]);
+              const vd cr1 = splat(c[2 * j + 2]), ci1 = splat(c[2 * j + 3]);
+              for (int k = 0; k < G; ++k) {
+                er[k] += cr0 * lp[j][g + k];
+                ei[k] += ci0 * lp[j][g + k];
+                orr[k] += cr1 * lp[j + 1][g + k];
+                oi[k] += ci1 * lp[j + 1][g + k];
+              }
             }
-          }
-          for (int k = 0; k < N; ++k) {
-            a[k] = er[k];
-            a[N + k] = ei[k];
-            a[2 * N + k] = orr[k];
-            a[3 * N + k] = oi[k];
+            if (j < nl) {  // a last even l
+              const vd cr = splat(c[2 * j]), ci = splat(c[2 * j + 1]);
+              for (int k = 0; k < G; ++k) {
+                er[k] += cr * lp[j][g + k];
+                ei[k] += ci * lp[j][g + k];
+              }
+            }
+            for (int k = 0; k < G; ++k) {
+              a[g + k] = er[k];
+              a[N + g + k] = ei[k];
+              a[2 * N + g + k] = orr[k];
+              a[3 * N + g + k] = oi[k];
+            }
           }
           continue;
         }
@@ -605,52 +642,55 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
           Lam& ln = pass == 0 ? lp : lm;
           Lam& ls = pass == 0 ? lm : lp;
           vd* ab = a + pass * 4 * N;  // [north re, north im, south re, south im][N]
-          vd nr[N], ni[N], sr[N], si[N];
-          for (int k = 0; k < N; ++k) {
-            nr[k] = ab[k];
-            ni[k] = ab[N + k];
-            sr[k] = ab[2 * N + k];
-            si[k] = ab[3 * N + k];
-          }
-          int j = 0;
-          if (l0 & 1) {  // start on an odd l
-            const vd vr = splat(cc[0]), vi = splat(cc[1]);
-            for (int k = 0; k < N; ++k) {
-              nr[k] += vr * ln[0][k];
-              ni[k] += vi * ln[0][k];
-              sr[k] -= vr * ls[0][k];
-              si[k] -= vi * ls[0][k];
+          for (int g = 0; g < N; g += kSynthG) {
+            constexpr int G = kSynthG;
+            vd nr[G], ni[G], sr[G], si[G];
+            for (int k = 0; k < G; ++k) {
+              nr[k] = ab[g + k];
+              ni[k] = ab[N + g + k];
+              sr[k] = ab[2 * N + g + k];
+              si[k] = ab[3 * N + g + k];
             }
-            j = 1;
-          }
-          for (; j + 1 < nl; j += 2) {
-            const vd vr0 = splat(cc[2 * j]), vi0 = splat(cc[2 * j + 1]);
-            const vd vr1 = splat(cc[2 * j + 2]), vi1 = splat(cc[2 * j + 3]);
-            for (int k = 0; k < N; ++k) {
-              nr[k] += vr0 * ln[j][k];
-              ni[k] += vi0 * ln[j][k];
-              sr[k] += vr0 * ls[j][k];
-              si[k] += vi0 * ls[j][k];
-              nr[k] += vr1 * ln[j + 1][k];
-              ni[k] += vi1 * ln[j + 1][k];
-              sr[k] -= vr1 * ls[j + 1][k];
-              si[k] -= vi1 * ls[j + 1][k];
+            int j = 0;
+            if (l0 & 1) {  // start on an odd l
+              const vd vr = splat(cc[0]), vi = splat(cc[1]);
+              for (int k = 0; k < G; ++k) {
+                nr[k] += vr * ln[0][g + k];
+                ni[k] += vi * ln[0][g + k];
+                sr[k] -= vr * ls[0][g + k];
+                si[k] -= vi * ls[0][g + k];
+              }
+              j = 1;
             }
-          }
-          if (j < nl) {  // a last even l
-            const vd vr = splat(cc[2 * j]), vi = splat(cc[2 * j + 1]);
-            for (int k = 0; k < N; ++k) {
-              nr[k] += vr * ln[j][k];
-              ni[k] += vi * ln[j][k];
-              sr[k] += vr * ls[j][k];
-              si[k] += vi * ls[j][k];
+            for (; j + 1 < nl; j += 2) {
+              const vd vr0 = splat(cc[2 * j]), vi0 = splat(cc[2 * j + 1]);
+              const vd vr1 = splat(cc[2 * j + 2]), vi1 = splat(cc[2 * j + 3]);
+              for (int k = 0; k < G; ++k) {
+                nr[k] += vr0 * ln[j][g + k];
+                ni[k] += vi0 * ln[j][g + k];
+                sr[k] += vr0 * ls[j][g + k];
+                si[k] += vi0 * ls[j][g + k];
+                nr[k] += vr1 * ln[j + 1][g + k];
+                ni[k] += vi1 * ln[j + 1][g + k];
+                sr[k] -= vr1 * ls[j + 1][g + k];
+                si[k] -= vi1 * ls[j + 1][g + k];
+              }
             }
-          }
-          for (int k = 0; k < N; ++k) {
-            ab[k] = nr[k];
-            ab[N + k] = ni[k];
-            ab[2 * N + k] = sr[k];
-            ab[3 * N + k] = si[k];
+            if (j < nl) {  // a last even l
+              const vd vr = splat(cc[2 * j]), vi = splat(cc[2 * j + 1]);
+              for (int k = 0; k < G; ++k) {
+                nr[k] += vr * ln[j][g + k];
+                ni[k] += vi * ln[j][g + k];
+                sr[k] += vr * ls[j][g + k];
+                si[k] += vi * ls[j][g + k];
+              }
+            }
+            for (int k = 0; k < G; ++k) {
+              ab[g + k] = nr[k];
+              ab[N + g + k] = ni[k];
+              ab[2 * N + g + k] = sr[k];
+              ab[3 * N + g + k] = si[k];
+            }
           }
         }
       }
@@ -731,8 +771,7 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
   if (s != 0) cm.negate_spin_of(cp);
   const int64_t lmin = cp.lmin;
   constexpr int K = kBlock, N = kNV;
-  constexpr int G0 = 4, GS = 2;  // ring vectors per register group: spin 0, spin s
-  static_assert(N % G0 == 0 && N % GS == 0, "kNV must be a multiple of the group sizes");
+  constexpr int G0 = kAdjG0, GS = kAdjGS;  // ring vectors per register group
   std::vector<vd> acc(B * nch * L1 * 2, vd{});  // (b, ch, l, re/im), before pref
   // ring data per b: spin 0 [k][N+S re, N+S im, N-S re, N-S im];
   // spin s [k][Vpn re, Vpn im, Sp re, Sp im, Vmn re, Vmn im, Sm re, Sm im]
