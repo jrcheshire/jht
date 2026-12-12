@@ -9,12 +9,12 @@ execute_process(
   COMMAND_ERROR_IS_FATAL ANY)
 find_package(Threads REQUIRED)
 
-add_library(jht_native SHARED src/offgrid.cc src/legendre.cc src/cpu_check.cc)
+add_library(jht_native SHARED src/offgrid.cc src/legendre.cc src/ring.cc src/cpu_check.cc)
 set_target_properties(jht_native PROPERTIES PREFIX "lib" SUFFIX ".so"
                       CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(jht_native PRIVATE "${XLA_FFI_INCLUDE}")
+target_include_directories(jht_native PRIVATE "${XLA_FFI_INCLUDE}" third_party/pocketfft)
 # -ffp-contract=off: the stencil base must round as in jht (fusable multiply-adds are
-# std::fma); legendre.cc need not, and contracts freely. x86-64: the kernels for x86-64-v3
+# std::fma); legendre.cc and ring.cc need not, and contract freely. x86-64: the kernels for x86-64-v3
 # (hardware FMA; std::fma is a library call without it); cpu_check.cc stays at the
 # baseline so jht can test the CPU first.
 target_compile_options(jht_native PRIVATE -O3 -ffp-contract=off)
@@ -23,7 +23,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
   set(JHT_KERNEL_ARCH "-march=x86-64-v3")
 endif()
 set_source_files_properties(src/offgrid.cc PROPERTIES COMPILE_OPTIONS "${JHT_KERNEL_ARCH}")
-set_source_files_properties(src/legendre.cc PROPERTIES
+set_source_files_properties(src/legendre.cc src/ring.cc PROPERTIES
                             COMPILE_OPTIONS "${JHT_KERNEL_ARCH};-ffp-contract=fast")
 target_link_libraries(jht_native PRIVATE Threads::Threads)
 

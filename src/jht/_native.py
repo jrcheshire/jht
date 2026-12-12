@@ -37,7 +37,8 @@ from jax.interpreters import ad, batching, mlir
 from ._nufft import TWO_PI, NufftPlan
 
 _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128",
-            "jht_legendre_lambda", "jht_legendre_synth", "jht_legendre_adjoint")
+            "jht_legendre_lambda", "jht_legendre_synth", "jht_legendre_adjoint",
+            "jht_ring_synth", "jht_ring_adjoint", "jht_ring_geometry")
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
