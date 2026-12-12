@@ -105,11 +105,13 @@ def test_fallback_lowering_matches_native(spin):
 
     nside, lmax = 8, 17
     F, m = _args(nside, lmax, spin, seed=11, batch=(3,))
-    for minus_m0 in (False, True):
-        kw = dict(nside=nside, lmax=lmax, spin=spin, minus_m0=minus_m0)
-        assert _rel(NR._synth_jax(F, **kw), NR.synth_p.bind(F, **kw)) <= RING_TOL
-    kw = dict(nside=nside, lmax=lmax, spin=spin)
-    assert _rel(NR._adj_jax(m, **kw), NR.adj_p.bind(m, **kw)) <= RING_TOL
+    for fft_mode in ("unrolled", "looped"):
+        mode = dict(fft_mode=fft_mode, cap_chunk="auto")
+        for minus_m0 in (False, True):
+            kw = dict(nside=nside, lmax=lmax, spin=spin, minus_m0=minus_m0, **mode)
+            assert _rel(NR._synth_jax(F, **kw), NR.synth_p.bind(F, **kw)) <= RING_TOL
+        kw = dict(nside=nside, lmax=lmax, spin=spin, **mode)
+        assert _rel(NR._adj_jax(m, **kw), NR.adj_p.bind(m, **kw)) <= RING_TOL
 
 
 @pytest.mark.parametrize("nside,lmax", CASES)
@@ -238,6 +240,17 @@ def test_transforms_use_the_native_ring_stage():
     with backend("native"):
         text = jaxprs()
         assert "jht_native_ring_synth" in text and "jht_native_ring_adjoint" in text
+
+
+def test_cpu_program_does_not_trace_the_jax_ring_stage():
+    """The JAX ring stage (~nside FFT ops) is the primitives' non-CPU lowering, traced only
+    when lowering for those platforms: a native program's jaxpr holds no FFT."""
+    a = jnp.zeros((2, alm_size(23)), jnp.complex128)
+    m = jnp.zeros((2, 12 * 16**2))
+    with backend("native"):
+        text = (str(jax.make_jaxpr(lambda a: jht.synthesis(a, 16, 23, 2))(a))
+                + str(jax.make_jaxpr(lambda m: jht.adjoint_synthesis(m, 16, 23, 2))(m)))
+    assert "jht_native_ring" in text and " fft[" not in text  # the FFT op, not fft_mode=...
 
 
 def test_lowering_for_other_platforms():

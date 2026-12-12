@@ -4,8 +4,10 @@ The ring stage sits between the half-grid Legendre contraction and the HEALPix m
 south assembly, the azimuth phase ``e^{i m phi0}``, folding m into each ring's length, the
 per-ring FFT and the pixel layout. :func:`ring_synth` / :func:`ring_adjoint` take the
 arguments and return the values of :func:`jht.healpix._ring_stage`'s ``synth`` / ``adj``;
-with ``native=True`` they run the native kernels on CPU (other platforms: the JAX ring stage,
-chosen when the program is lowered).
+with ``native=True`` they bind the primitives below, which lower to the native kernels on CPU
+and to the JAX ring stage (at the given ``fft_mode`` / ``cap_chunk``) on other platforms. The
+JAX ring stage is then traced only when lowering for those platforms, so a CPU program does
+not pay its ~nside-op Python trace.
 
 Two primitives carry the kernels. ``synth_p``: spectra ``(*batch, nch, 2, M, T)`` complex ->
 map ``(*batch, npix)`` (spin 0) or ``(*batch, 2, npix)`` (spin 2); ``adj_p``: map -> spectra.
@@ -55,7 +57,7 @@ def ring_geometry(nside: int) -> jax.Array:
 # --------------------------------------------------------------------------- #
 # implementations
 # --------------------------------------------------------------------------- #
-def _synth_impl(F, *, nside, lmax, spin, minus_m0):
+def _synth_impl(F, *, nside, lmax, spin, minus_m0, fft_mode="unrolled", cap_chunk="auto"):
     _native._require()
     batch = F.shape[:-4]
     B = math.prod(batch)
@@ -66,7 +68,7 @@ def _synth_impl(F, *, nside, lmax, spin, minus_m0):
     return out.reshape(batch + _map_tail(spin, nside))
 
 
-def _adj_impl(m, *, nside, lmax, spin):
+def _adj_impl(m, *, nside, lmax, spin, fft_mode="unrolled", cap_chunk="auto"):
     _native._require()
     tail = _map_tail(spin, nside)
     batch = m.shape[: m.ndim - len(tail)]
@@ -80,15 +82,15 @@ def _adj_impl(m, *, nside, lmax, spin):
     return out.reshape(batch + out.shape[1:])
 
 
-def _jax_stage(nside, lmax, spin):
+def _jax_stage(nside, lmax, spin, fft_mode, cap_chunk):
     from .healpix import _ring_stage  # healpix imports this module
 
-    return _ring_stage(nside, lmax, spin)
+    return _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
 
 
-def _synth_jax(F, *, nside, lmax, spin, minus_m0):
-    """:func:`_synth_impl` by the JAX ring stage (unrolled), one batch member at a time."""
-    ring = _jax_stage(nside, lmax, spin)
+def _synth_jax(F, *, nside, lmax, spin, minus_m0, fft_mode="unrolled", cap_chunk="auto"):
+    """:func:`_synth_impl` by the JAX ring stage, one batch member at a time."""
+    ring = _jax_stage(nside, lmax, spin, fft_mode, cap_chunk)
 
     def one(Fi):
         out = ring.synth(Fi)
@@ -106,9 +108,9 @@ def _synth_jax(F, *, nside, lmax, spin, minus_m0):
     return out.reshape(batch + out.shape[1:])
 
 
-def _adj_jax(m, *, nside, lmax, spin):
-    """:func:`_adj_impl` by the JAX ring stage (unrolled)."""
-    ring = _jax_stage(nside, lmax, spin)
+def _adj_jax(m, *, nside, lmax, spin, fft_mode="unrolled", cap_chunk="auto"):
+    """:func:`_adj_impl` by the JAX ring stage."""
+    ring = _jax_stage(nside, lmax, spin, fft_mode, cap_chunk)
     tail = _map_tail(spin, nside)
     batch = m.shape[: m.ndim - len(tail)]
     out = jax.vmap(ring.adj)(m.reshape((-1,) + tail))
@@ -122,9 +124,9 @@ synth_p = Primitive("jht_native_ring_synth")
 adj_p = Primitive("jht_native_ring_adjoint")
 synth_p.def_impl(_synth_impl)
 adj_p.def_impl(_adj_impl)
-synth_p.def_abstract_eval(lambda F, *, nside, lmax, spin, minus_m0: ShapedArray(
+synth_p.def_abstract_eval(lambda F, *, nside, lmax, spin, minus_m0, **_: ShapedArray(
     F.shape[:-4] + _map_tail(spin, nside), jnp.float64))
-adj_p.def_abstract_eval(lambda m, *, nside, lmax, spin: ShapedArray(
+adj_p.def_abstract_eval(lambda m, *, nside, lmax, spin, **_: ShapedArray(
     m.shape[: m.ndim - len(_map_tail(spin, nside))] + (_nch(spin), 2, lmax + 1, 2 * nside),
     jnp.complex128))
 
@@ -160,17 +162,17 @@ def _linear_jvp(prim):
     return jvp
 
 
-def _synth_transpose(ct, F, *, nside, lmax, spin, minus_m0):
+def _synth_transpose(ct, F, *, nside, lmax, spin, minus_m0, **mode):
     if type(ct) is ad.Zero:
         return (ad.Zero(F.aval),)
-    V = adj_p.bind(ct, nside=nside, lmax=lmax, spin=spin)
+    V = adj_p.bind(ct, nside=nside, lmax=lmax, spin=spin, **mode)
     return (jnp.conj(V) * synth_weight(spin, lmax, minus_m0),)
 
 
-def _adj_transpose(ct, m, *, nside, lmax, spin):
+def _adj_transpose(ct, m, *, nside, lmax, spin, **mode):
     if type(ct) is ad.Zero:
         return (ad.Zero(m.aval),)
-    out = synth_p.bind(jnp.conj(ct), nside=nside, lmax=lmax, spin=spin, minus_m0=True)
+    out = synth_p.bind(jnp.conj(ct), nside=nside, lmax=lmax, spin=spin, minus_m0=True, **mode)
     return (0.5 * out if spin == 0 else out,)
 
 
@@ -191,19 +193,22 @@ batching.primitive_batchers[adj_p] = _batch(adj_p)
 
 
 # --------------------------------------------------------------------------- #
-# dispatch: native on CPU, JAX elsewhere
+# dispatch: native on CPU, JAX elsewhere (chosen by the primitives' lowerings)
 # --------------------------------------------------------------------------- #
-def ring_synth(ring, F, *, nside: int, lmax: int, spin: int, native: bool):
-    """``ring.synth(F)`` (a :func:`jht.healpix._ring_stage`), native on CPU when ``native``."""
+def ring_synth(ring, F, *, nside: int, lmax: int, spin: int, native: bool,
+               fft_mode: str = "unrolled", cap_chunk: int | str = "auto"):
+    """``ring.synth(F)`` (``ring`` = :func:`jht.healpix._ring_stage` at ``fft_mode`` /
+    ``cap_chunk``); with ``native`` the primitive, native on CPU."""
     if not native:
         return ring.synth(F)
-    kw = dict(nside=int(nside), lmax=int(lmax), spin=int(spin), minus_m0=False)
-    return jax.lax.platform_dependent(F, cpu=lambda f: synth_p.bind(f, **kw), default=ring.synth)
+    return synth_p.bind(F, nside=int(nside), lmax=int(lmax), spin=int(spin), minus_m0=False,
+                        fft_mode=fft_mode, cap_chunk=cap_chunk)
 
 
-def ring_adjoint(ring, m, *, nside: int, lmax: int, spin: int, native: bool):
-    """``ring.adj(m)``, native on CPU when ``native``."""
+def ring_adjoint(ring, m, *, nside: int, lmax: int, spin: int, native: bool,
+                 fft_mode: str = "unrolled", cap_chunk: int | str = "auto"):
+    """``ring.adj(m)``; with ``native`` the primitive, native on CPU."""
     if not native:
         return ring.adj(m)
-    kw = dict(nside=int(nside), lmax=int(lmax), spin=int(spin))
-    return jax.lax.platform_dependent(m, cpu=lambda v: adj_p.bind(v, **kw), default=ring.adj)
+    return adj_p.bind(m, nside=int(nside), lmax=int(lmax), spin=int(spin), fft_mode=fft_mode,
+                      cap_chunk=cap_chunk)

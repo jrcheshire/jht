@@ -250,7 +250,8 @@ def _prepare(
     gather, valid, pack = _tri_dense_maps(lmax)
     # ring stage: native on CPU when ``native`` (fft_mode / cap_chunk then apply off CPU only)
     ring = _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
-    rkw = dict(nside=nside, lmax=lmax, spin=spin, native=native)
+    rkw = dict(nside=nside, lmax=lmax, spin=spin, native=native, fft_mode=fft_mode,
+               cap_chunk=cap_chunk)
     # the recursion runs on the north half + equator: rings 0..2*nside-1
     x_half = geo.z[: 2 * nside]
 
