@@ -20,8 +20,10 @@
 // (-1)^q e^{i pi r / N} on shifted rings, from a per-length table: exact in m (no m phi0
 // argument rounding). Ring lengths, first pixels and shifts come from integer formulas.
 // FFTs: pocketfft (third_party/pocketfft), one plan per ring length, cached for the
-// process. Tasks are ring pairs (north + south mirror) on XLA's pool, largest first; each
-// output element is written by one task, so results do not depend on the thread count.
+// process. Tasks are blocks of kBlock adjacent north rings with their south mirrors, on XLA's
+// pool, largest rings first; within a block the m loop runs across the rings, so the spectra
+// are read and written in contiguous runs. Each output element is written by one task, so
+// results do not depend on the thread count.
 
 #include <algorithm>
 #include <cmath>
@@ -126,109 +128,160 @@ struct Shape {
   }
 };
 
-// North-ring indices t, largest rings first: the belt (t = nside - 1 .. T - 1), then the caps
-// from the equator side.
-std::vector<int64_t> task_order(int64_t nside) {
-  std::vector<int64_t> order;
-  order.reserve(2 * nside);
-  for (int64_t t = nside - 1; t < 2 * nside; ++t) order.push_back(t);
-  for (int64_t t = nside - 2; t >= 0; --t) order.push_back(t);
-  return order;
+// Tasks are blocks of kBlock consecutive north rings t (one 128-byte cache line of complex
+// values per (b, c, ns, m) row), so a task reads / writes its spectra contiguously and no two
+// tasks share a cache line of them. Largest rings first: blocks in descending t.
+constexpr int64_t kBlock = 8;
+
+int64_t n_blocks(int64_t T) { return (T + kBlock - 1) / kBlock; }
+
+// The rings of block k (in descending order of t) for half ns: north ring t + 1, or its south
+// mirror 4 nside - 1 - t (no mirror for the equator t = T - 1).
+struct BlockRings {
+  int64_t t0 = 0, n = 0;
+  Ring g[kBlock];
+  const LengthPlan* P[kBlock];
+};
+
+BlockRings block_rings(const Shape& sh, const std::vector<const LengthPlan*>& plans, int64_t k,
+                       int64_t ns) {
+  BlockRings br;
+  const int64_t nb = n_blocks(sh.T);
+  br.t0 = (nb - 1 - k) * kBlock;
+  const int64_t t1 = std::min(br.t0 + kBlock, ns == 0 ? sh.T : sh.T - 1);
+  br.n = std::max<int64_t>(0, t1 - br.t0);
+  for (int64_t i = 0; i < br.n; ++i) {
+    const int64_t t = br.t0 + i;
+    br.g[i] = ring_geometry(sh.nside, ns == 0 ? t + 1 : 4 * sh.nside - 1 - t);
+    br.P[i] = plans[br.g[i].N / 4];
+  }
+  return br;
 }
 
+// Per-task scratch: one spectrum buffer per ring of a block, and the real FFT buffer.
+struct Scratch {
+  std::vector<cplx> D[kBlock];
+  std::vector<double> h;
+  explicit Scratch(int64_t nmax) : h(nmax) {
+    for (auto& d : D) d.resize(nmax);
+  }
+};
+
 // --------------------------------------------------------------------------- //
-// synthesis: one ring
+// synthesis: one block of rings
 // --------------------------------------------------------------------------- //
-void synth_ring(const Shape& sh, const cplx* F, double* out, const LengthPlan& P, const Ring& g,
-                int64_t t, int64_t ns, bool minus_m0, std::vector<cplx>& D, std::vector<double>& h) {
-  const int64_t N = g.N;
+void synth_block(const Shape& sh, const cplx* F, double* out, const BlockRings& br, int64_t ns,
+                 bool minus_m0, Scratch& s) {
+  const int64_t n = br.n;
   for (int64_t b = 0; b < sh.B; ++b) {
-    if (sh.spin == 0) {
-      // half spectrum H_k = D_k, k = 0 .. N/2 (D is Hermitian up to Im G_0, which Re drops)
-      const int64_t K = N / 2;
-      std::fill(D.begin(), D.begin() + K + 1, cplx(0.0, 0.0));
-      for (int64_t m = 0; m < sh.M; ++m) {
-        cplx v = F[sh.f(b, 0, ns, m, t)];
-        if (ns == 1 && (m & 1)) v = -v;
-        const int64_t q = m / N, r = m % N;
-        const cplx G = v * phase(P, g, q, r);
-        if (r <= K) D[r] += G;
-        const int64_t rm = (N - r) % N;
-        if ((m >= 1 || minus_m0) && rm <= K) D[rm] += std::conj(G);
-      }
-      // FFTPACK half-complex layout: r0, r1, i1, ..., r_{N/2}
-      h[0] = D[0].real();
-      for (int64_t k = 1; k < K; ++k) {
-        h[2 * k - 1] = D[k].real();
-        h[2 * k] = D[k].imag();
-      }
-      h[N - 1] = D[K].real();
-      P.r->exec(h.data(), 1.0, false);
-      double* o = out + sh.p(b, 0, g.start);
-      for (int64_t j = 0; j < N; ++j) o[j] = h[j];
-    } else {
-      std::fill(D.begin(), D.begin() + N, cplx(0.0, 0.0));
-      for (int64_t m = 0; m < sh.M; ++m) {
-        cplx vp = F[sh.f(b, 0, ns, m, t)];
-        cplx vm = F[sh.f(b, 1, ns, m, t)];
-        if (ns == 1 && (m & 1)) {
-          vp = -vp;
-          vm = -vm;
+    int64_t r[kBlock], q[kBlock];
+    for (int64_t i = 0; i < n; ++i) {
+      r[i] = q[i] = 0;
+      std::fill(s.D[i].begin(), s.D[i].begin() + br.g[i].N, cplx(0.0, 0.0));
+    }
+    for (int64_t m = 0; m < sh.M; ++m) {
+      const bool neg = ns == 1 && (m & 1);
+      const bool conj_term = m >= 1 || minus_m0;
+      const cplx* rp = F + sh.f(b, 0, ns, m, br.t0);
+      const cplx* rm = sh.spin == 0 ? rp : F + sh.f(b, 1, ns, m, br.t0);
+      for (int64_t i = 0; i < n; ++i) {
+        const int64_t N = br.g[i].N;
+        const cplx ph = phase(*br.P[i], br.g[i], q[i], r[i]);
+        cplx* D = s.D[i].data();
+        if (sh.spin == 0) {
+          // half spectrum H_k = D_k, k = 0 .. N/2 (D is Hermitian up to Im G_0, which Re drops)
+          const int64_t K = N / 2;
+          const cplx G = (neg ? -rp[i] : rp[i]) * ph;
+          if (r[i] <= K) D[r[i]] += G;
+          const int64_t rn = r[i] == 0 ? 0 : N - r[i];
+          if (conj_term && rn <= K) D[rn] += std::conj(G);
+        } else {
+          D[r[i]] += (neg ? -rp[i] : rp[i]) * ph;
+          if (conj_term) D[r[i] == 0 ? 0 : N - r[i]] += std::conj((neg ? -rm[i] : rm[i]) * ph);
         }
-        const int64_t q = m / N, r = m % N;
-        const cplx ph = phase(P, g, q, r);
-        D[r] += vp * ph;
-        if (m >= 1 || minus_m0) D[(N - r) % N] += std::conj(vm * ph);
+        if (++r[i] == N) {
+          r[i] = 0;
+          ++q[i];
+        }
       }
-      P.c->exec(reinterpret_cast<cmplx<double>*>(D.data()), 1.0, false);
-      double* oq = out + sh.p(b, 0, g.start);
-      double* ou = out + sh.p(b, 1, g.start);
-      for (int64_t j = 0; j < N; ++j) {
-        oq[j] = D[j].real();
-        ou[j] = D[j].imag();
+    }
+    for (int64_t i = 0; i < n; ++i) {
+      const int64_t N = br.g[i].N;
+      cplx* D = s.D[i].data();
+      if (sh.spin == 0) {
+        // FFTPACK half-complex layout: r0, r1, i1, ..., r_{N/2}
+        const int64_t K = N / 2;
+        double* h = s.h.data();
+        h[0] = D[0].real();
+        for (int64_t k = 1; k < K; ++k) {
+          h[2 * k - 1] = D[k].real();
+          h[2 * k] = D[k].imag();
+        }
+        h[N - 1] = D[K].real();
+        br.P[i]->r->exec(h, 1.0, false);
+        std::copy(h, h + N, out + sh.p(b, 0, br.g[i].start));
+      } else {
+        br.P[i]->c->exec(reinterpret_cast<cmplx<double>*>(D), 1.0, false);
+        double* oq = out + sh.p(b, 0, br.g[i].start);
+        double* ou = out + sh.p(b, 1, br.g[i].start);
+        for (int64_t j = 0; j < N; ++j) {
+          oq[j] = D[j].real();
+          ou[j] = D[j].imag();
+        }
       }
     }
   }
 }
 
 // --------------------------------------------------------------------------- //
-// adjoint: one ring
+// adjoint: one block of rings
 // --------------------------------------------------------------------------- //
-void adjoint_ring(const Shape& sh, const double* map, cplx* V, const LengthPlan& P, const Ring& g,
-                  int64_t t, int64_t ns, std::vector<cplx>& D, std::vector<double>& h) {
-  const int64_t N = g.N;
+void adjoint_block(const Shape& sh, const double* map, cplx* V, const BlockRings& br, int64_t ns,
+                   Scratch& s) {
+  const int64_t n = br.n;
   for (int64_t b = 0; b < sh.B; ++b) {
-    if (sh.spin == 0) {
-      const double* in = map + sh.p(b, 0, g.start);
-      std::copy(in, in + N, h.begin());
-      P.r->exec(h.data(), 1.0, true);
-      const int64_t K = N / 2;
-      D[0] = cplx(h[0], 0.0);
-      for (int64_t k = 1; k < K; ++k) D[k] = cplx(h[2 * k - 1], h[2 * k]);
-      D[K] = cplx(h[N - 1], 0.0);
-      for (int64_t m = 0; m < sh.M; ++m) {
-        const int64_t q = m / N, r = m % N;
-        const cplx W = r <= K ? D[r] : std::conj(D[N - r]);
-        cplx v = W * std::conj(phase(P, g, q, r));
-        if (ns == 1 && (m & 1)) v = -v;
-        V[sh.f(b, 0, ns, m, t)] = v;
-      }
-    } else {
-      const double* iq = map + sh.p(b, 0, g.start);
-      const double* iu = map + sh.p(b, 1, g.start);
-      for (int64_t j = 0; j < N; ++j) D[j] = cplx(iq[j], iu[j]);
-      P.c->exec(reinterpret_cast<cmplx<double>*>(D.data()), 1.0, true);
-      for (int64_t m = 0; m < sh.M; ++m) {
-        const int64_t q = m / N, r = m % N;
-        const cplx cph = std::conj(phase(P, g, q, r));
-        cplx vp = D[r] * cph;
-        cplx vm = std::conj(D[(N - r) % N]) * cph;
-        if (ns == 1 && (m & 1)) {
-          vp = -vp;
-          vm = -vm;
+    for (int64_t i = 0; i < n; ++i) {  // forward FFT of each ring: D = W_k, k < N
+      const int64_t N = br.g[i].N;
+      cplx* D = s.D[i].data();
+      if (sh.spin == 0) {
+        double* h = s.h.data();
+        const double* in = map + sh.p(b, 0, br.g[i].start);
+        std::copy(in, in + N, h);
+        br.P[i]->r->exec(h, 1.0, true);
+        const int64_t K = N / 2;
+        D[0] = cplx(h[0], 0.0);
+        for (int64_t k = 1; k < K; ++k) {
+          D[k] = cplx(h[2 * k - 1], h[2 * k]);
+          D[N - k] = std::conj(D[k]);
         }
-        V[sh.f(b, 0, ns, m, t)] = vp;
-        V[sh.f(b, 1, ns, m, t)] = vm;
+        D[K] = cplx(h[N - 1], 0.0);
+      } else {
+        const double* iq = map + sh.p(b, 0, br.g[i].start);
+        const double* iu = map + sh.p(b, 1, br.g[i].start);
+        for (int64_t j = 0; j < N; ++j) D[j] = cplx(iq[j], iu[j]);
+        br.P[i]->c->exec(reinterpret_cast<cmplx<double>*>(D), 1.0, true);
+      }
+    }
+    int64_t r[kBlock], q[kBlock];
+    for (int64_t i = 0; i < n; ++i) r[i] = q[i] = 0;
+    for (int64_t m = 0; m < sh.M; ++m) {
+      const bool neg = ns == 1 && (m & 1);
+      cplx* vp = V + sh.f(b, 0, ns, m, br.t0);
+      cplx* vm = sh.spin == 0 ? nullptr : V + sh.f(b, 1, ns, m, br.t0);
+      for (int64_t i = 0; i < n; ++i) {
+        const int64_t N = br.g[i].N;
+        const cplx* D = s.D[i].data();
+        const cplx cph = std::conj(phase(*br.P[i], br.g[i], q[i], r[i]));
+        const cplx a = D[r[i]] * cph;
+        vp[i] = neg ? -a : a;
+        if (vm) {
+          const cplx c = std::conj(D[r[i] == 0 ? 0 : N - r[i]]) * cph;
+          vm[i] = neg ? -c : c;
+        }
+        if (++r[i] == N) {
+          r[i] = 0;
+          ++q[i];
+        }
       }
     }
   }
@@ -263,15 +316,10 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> F,
   }
   const auto* f = reinterpret_cast<const cplx*>(F.typed_data());
   double* o = out->typed_data();
-  const auto order = task_order(nside);
-  parallel_for(pool, static_cast<int64_t>(order.size()), [&](int64_t k) {
-    const int64_t t = order[k];
-    std::vector<cplx> D(4 * nside);
-    std::vector<double> h(4 * nside);
-    for (int64_t ns = 0; ns < (t < sh.T - 1 ? 2 : 1); ++ns) {
-      const Ring g = ring_geometry(nside, ns == 0 ? t + 1 : 4 * nside - 1 - t);
-      synth_ring(sh, f, o, *plans[g.N / 4], g, t, ns, minus_m0 != 0, D, h);
-    }
+  parallel_for(pool, n_blocks(sh.T), [&](int64_t k) {
+    Scratch s(4 * nside);
+    for (int64_t ns = 0; ns < 2; ++ns)
+      synth_block(sh, f, o, block_rings(sh, plans, k, ns), ns, minus_m0 != 0, s);
   });
   return ffi::Error::Success();
 }
@@ -295,19 +343,14 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
   }
   const double* in = map.typed_data();
   auto* v = reinterpret_cast<cplx*>(out->typed_data());
-  const auto order = task_order(nside);
-  parallel_for(pool, static_cast<int64_t>(order.size()), [&](int64_t k) {
-    const int64_t t = order[k];
-    std::vector<cplx> D(4 * nside);
-    std::vector<double> h(4 * nside);
-    for (int64_t ns = 0; ns < (t < sh.T - 1 ? 2 : 1); ++ns) {
-      const Ring g = ring_geometry(nside, ns == 0 ? t + 1 : 4 * nside - 1 - t);
-      adjoint_ring(sh, in, v, *plans[g.N / 4], g, t, ns, D, h);
-    }
-    if (t == sh.T - 1)  // the equator has no south mirror
+  const int64_t nb = n_blocks(sh.T);
+  parallel_for(pool, nb, [&](int64_t k) {
+    Scratch s(4 * nside);
+    for (int64_t ns = 0; ns < 2; ++ns) adjoint_block(sh, in, v, block_rings(sh, plans, k, ns), ns, s);
+    if (k == 0)  // the block holding the equator, which has no south mirror
       for (int64_t b = 0; b < sh.B; ++b)
         for (int64_t c = 0; c < sh.nch; ++c)
-          for (int64_t m = 0; m < sh.M; ++m) v[sh.f(b, c, 1, m, t)] = cplx(0.0, 0.0);
+          for (int64_t m = 0; m < sh.M; ++m) v[sh.f(b, c, 1, m, sh.T - 1)] = cplx(0.0, 0.0);
   });
   return ffi::Error::Success();
 }
