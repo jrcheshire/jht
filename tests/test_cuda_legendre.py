@@ -26,6 +26,8 @@ build-native-cuda``).
 
 from __future__ import annotations
 
+import functools
+
 import jax
 
 jax.config.update("jax_enable_x64", True)
@@ -318,3 +320,30 @@ def test_offgrid_transforms_vs_jax_backend(spin):
                          jht.adjoint_synthesis_general(f, loc, spin=spin, lmax=lmax))
     for got, want in zip(out["auto"], out["jax"]):
         assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
+
+
+ADJ_VARIANTS = [(0, bt, r) for bt in (1, 2, 4) for r in (1, 2, 4)] + [
+    (s, bt, r) for s in (1, 2, 3) for bt in (1, 2) for r in (1, 2, 4)]
+_ADJ_GEOMS = ((_range_grid, 1000), (lambda: TNL._polar_grid(129, 0.2), 40))
+
+
+@functools.lru_cache(maxsize=None)
+def _adj_reference(spin, g):
+    make_x, lmax = _ADJ_GEOMS[g]
+    kw, _, V = TNL._fused_args(make_x, lmax, spin, B=5)
+    return kw, V, np.asarray(NL._adj_jax(V, **kw))
+
+
+@pytest.mark.parametrize("spin,bt,r", [
+    v if v in ((0, 2, 2), (2, 2, 2)) else pytest.param(*v, marks=pytest.mark.slow)
+    for v in ADJ_VARIANTS], ids=[f"s{s}-bt{b}-r{r}" for s, b, r in ADJ_VARIANTS])
+def test_adjoint_variants(monkeypatch, spin, bt, r):
+    """Every compiled adjoint variant ($JHT_CUDA_ADJOINT = "BT,R": batch tile, rings per thread)
+    against JAX: a batch of 5 (partial tiles) on the range-crossing grid and on 129 rings (a
+    partial ring chunk), each through a freshly compiled function (a CUDA graph captures the
+    handler's choice)."""
+    monkeypatch.setenv("JHT_CUDA_ADJOINT", f"{bt},{r}")
+    for g in range(len(_ADJ_GEOMS)):
+        kw, V, want = _adj_reference(spin, g)
+        got = jax.jit(lambda V: NL.adj_p.bind(V, **kw))(V)
+        _check(got, want)

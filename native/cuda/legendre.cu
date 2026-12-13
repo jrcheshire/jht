@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "common.cuh"
@@ -95,10 +97,11 @@ __device__ inline void fma2(double2& a, double2 c, double v) {
   a.y = fma(c.y, v, a.y);
 }
 
-// Per step, from the coefficients staged for (b, channel, k) (k = 1: times (-1)^l), the
-// accumulators acc[b][ch][k] take value lambda_{ch ^ k} (spin 0: lambda_0):
-//   spin 0: F_total += c lambda, F_signed += (-1)^l c lambda;
-//   spin s: FpN += cp lambda+, FpS += (-1)^l cp lambda-, FmN += cm lambda-, FmS += (-1)^l cm lambda+.
+// Per step, from the coefficients staged for (b, channel, k) (k = 1: times (-1)^l):
+//   spin 0: acc[b][0][j & 1] += c lambda, the sums over even and odd j (l0 has the parity of
+//           lmin), combined at the end into F_total and F_signed (one multiply-add per l);
+//   spin s: acc[b][ch][k] takes lambda_{ch ^ k}: FpN += cp lambda+, FpS += (-1)^l cp lambda-,
+//           FmN += cm lambda-, FmS += (-1)^l cm lambda+.
 template <int NCH, int BT, bool kChecked>
 __device__ inline void synth_steps(const double* s_alpha, const double* s_beta,
                                    const double2 (&s_c)[BT][NCH][2][kLC], double xt, int j0, int n,
@@ -126,11 +129,16 @@ __device__ inline void synth_steps(const double* s_alpha, const double* s_beta,
       }
     }
 #pragma unroll
-    for (int bb = 0; bb < BT; ++bb)
+    for (int bb = 0; bb < BT; ++bb) {
+      if (NCH == 1) {
+        fma2(acc[bb][0][j & 1], s_c[bb][0][0][j], lam[0]);
+        continue;
+      }
 #pragma unroll
       for (int ch = 0; ch < NCH; ++ch)
 #pragma unroll
-        for (int k = 0; k < 2; ++k) fma2(acc[bb][ch][k], s_c[bb][ch][k][j], lam[NCH == 1 ? 0 : (ch ^ k)]);
+        for (int k = 0; k < 2; ++k) fma2(acc[bb][ch][k], s_c[bb][ch][k][j], lam[ch ^ k]);
+    }
   }
 }
 
@@ -188,16 +196,19 @@ __global__ void __launch_bounds__(kRings)
     __syncthreads();
     const int n = min(kLC, lmax - l0 + 1);
     const int j0 = l0 == lmin ? 1 : 0;
-    if (j0 == 1) {  // l = lmin: the seeds themselves
+    if (j0 == 1) {  // l = lmin: the seeds themselves (j = 0: even)
 #pragma unroll
-      for (int bb = 0; bb < BT; ++bb)
+      for (int bb = 0; bb < BT; ++bb) {
+        if (NCH == 1) {
+          if (sc[0] == 0) fma2(acc[bb][0][0], s_c[bb][0][0][0], p[0]);
+          continue;
+        }
 #pragma unroll
         for (int ch = 0; ch < NCH; ++ch)
 #pragma unroll
-          for (int k = 0; k < 2; ++k) {
-            const int c = NCH == 1 ? 0 : (ch ^ k);
-            if (sc[c] == 0) fma2(acc[bb][ch][k], s_c[bb][ch][k][0], p[c]);
-          }
+          for (int k = 0; k < 2; ++k)
+            if (sc[ch ^ k] == 0) fma2(acc[bb][ch][k], s_c[bb][ch][k][0], p[ch ^ k]);
+      }
     }
     bool ready = true;
 #pragma unroll
@@ -212,6 +223,14 @@ __global__ void __launch_bounds__(kRings)
   for (int bb = 0; bb < BT; ++bb) {
     const int b = b0 + bb;
     if (b >= B) break;
+    if (NCH == 1) {  // even / odd l -> F_total, F_signed
+      const double2 e = (lmin & 1) ? acc[bb][0][1] : acc[bb][0][0];
+      const double2 o = (lmin & 1) ? acc[bb][0][0] : acc[bb][0][1];
+      double2* ob = out + ((static_cast<size_t>(b) * 2) * M + m) * T + t;
+      ob[0] = make_double2(e.x + o.x, e.y + o.y);
+      ob[static_cast<size_t>(M) * T] = make_double2(e.x - o.x, e.y - o.y);
+      continue;
+    }
 #pragma unroll
     for (int ch = 0; ch < NCH; ++ch)
 #pragma unroll
@@ -226,22 +245,27 @@ __global__ void __launch_bounds__(kRings)
 // out[b, ch, m, l] = pref_l sum_t w_ch,l(t), with
 //   spin 0: w = lambda (VN + (-1)^l VS);
 //   spin s: w_0 = lambda+ VpN + (-1)^l lambda- VpS,  w_1 = lambda- VmN + (-1)^l lambda+ VmS.
-// A block is (one m, ring group g of G, one batch member); it walks its ring chunks (chunks g,
-// g + G, ...), each thread one ring through every l. The sum over the rings of a warp is a
-// butterfly over 8 l at a time (each lane ends with the sum of one l), the warps' sums meet in
-// shared memory, and the block adds the chunk's result to row m of the output: plainly when G = 1
-// (the block owns the row: deterministic), with atomics when G > 1 (the order of the G groups'
-// additions then varies between calls, at the level of rounding).
+// A block is (one m, ring group g of G, a tile of BT batch members sharing the recursion); it
+// walks its ring chunks (chunks g, g + G, ...) of R * 128 rings, each thread R rings (stride 128)
+// through every l, summing its rings' terms in registers. The sum over the lanes of a warp is a
+// butterfly over K l at a time (each holding lane ends with the sum of one l), the warps' sums
+// meet in shared memory, and the block adds the chunk's result to row m of the output: plainly
+// when G = 1 (the block owns the row: deterministic), with atomics when G > 1 (the order of the G
+// groups' additions then varies between calls, at the level of rounding).
 constexpr int kWarps = kRings / 32;
-constexpr int kSub = 8;  // l per butterfly
 
-template <int NV>
-__device__ inline void butterfly8(double (&v)[kSub][NV], int lane) {
+// Sum of v over the 32 lanes, K values at once: recursive halving over lane bits 4, 3, ...
+// (log2 K of them), then a plain reduction over the remaining bits. Value i ends in the lanes
+// whose halving bits spell i (bit 4 most significant) and whose remaining bits are zero.
+template <int K, int NV>
+__device__ inline void butterfly(double (&v)[K][NV], int lane) {
+  constexpr int kLog = K == 8 ? 3 : (K == 4 ? 2 : (K == 2 ? 1 : 0));
 #pragma unroll
-  for (int off = 16, half = 4; off >= 4; off >>= 1, half >>= 1) {
+  for (int st = 0; st < kLog; ++st) {
+    const int off = 16 >> st, half = K >> (st + 1);
     const bool upper = (lane & off) != 0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < K / 2; ++i) {
       if (i >= half) break;
 #pragma unroll
       for (int c = 0; c < NV; ++c) {
@@ -252,52 +276,74 @@ __device__ inline void butterfly8(double (&v)[kSub][NV], int lane) {
     }
   }
 #pragma unroll
-  for (int off = 2; off >= 1; off >>= 1)
+  for (int off = 16 >> kLog; off >= 1; off >>= 1)
 #pragma unroll
     for (int c = 0; c < NV; ++c) v[0][c] += __shfl_xor_sync(kFull, v[0][c], off);
 }
 
-template <int NCH>
+template <int K>
+__device__ inline int butterfly_index(int lane) {  // the value a holding lane ends with
+  if (K == 8) return ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
+  if (K == 4) return ((lane >> 4) & 1) * 2 + ((lane >> 3) & 1);
+  if (K == 2) return (lane >> 4) & 1;
+  return 0;
+}
+
+template <int K>
+__device__ inline bool butterfly_holder(int lane) {
+  return (lane & ((16 / K) * 2 - 1)) == 0;
+}
+
+template <int NCH, int BT, int R>
 __global__ void __launch_bounds__(kRings)
     adjoint_kernel(const double2* __restrict__ V, const double* __restrict__ x, Seeds sp, Seeds sm,
-                   int T, int lmax, int s, int G, double2* __restrict__ out) {
-  constexpr int NV = 2 * NCH;  // doubles per l: re, im per channel
+                   int T, int lmax, int s, int G, int B, double2* __restrict__ out) {
+  constexpr int NV = 2 * NCH * BT;     // doubles per l: (member, channel, re / im)
+  constexpr int K = NV <= 4 ? 8 : 4;   // l per butterfly
+  constexpr int CW = kRings * R;       // rings per chunk
   __shared__ double s_alpha[kLC], s_beta[kLC], s_pref[kLC];
   __shared__ double s_part[kWarps][kLC][NV];
-  const int m = blockIdx.x, g = blockIdx.y, b = blockIdx.z;
+  const int m = blockIdx.x, g = blockIdx.y, b0 = blockIdx.z * BT;
   const int M = lmax + 1, L1 = lmax + 1;
   const int lmin = max(m, s);
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  double* orow = reinterpret_cast<double*>(out + (static_cast<size_t>(b) * NCH * M + m) * L1);
-  for (int rc = g; rc * kRings < T; rc += G) {
-    const int t = rc * kRings + threadIdx.x;
-    const bool live = t < T;
-    const double xt = live ? x[t] : 0.0;
-    double p[NCH], q[NCH];
-    int sc[NCH];
+  const size_t ns = static_cast<size_t>(M) * T;  // V: next ns; channel stride 2 ns
+  for (int rc = g; rc * CW < T; rc += G) {
+    double xt[R], p[R][NCH], q[R][NCH];
+    int sc[R][NCH];
+    // ring data per (ring, member): spin 0 [N + S, N - S]; spin s [VpN, VpS, VmN, VmS]
+    double2 d[R][BT][2 * NCH];
 #pragma unroll
-    for (int c = 0; c < NCH; ++c) {
-      p[c] = q[c] = 0.0;
-      sc[c] = 0;
-    }
-    // ring data: spin 0 [N + S, N - S]; spin s [VpN, VpS, VmN, VmS]
-    double2 d[2 * NCH];
+    for (int r = 0; r < R; ++r) {
+      const int t = rc * CW + r * kRings + threadIdx.x;
+      const bool live = t < T;
+      xt[r] = live ? x[t] : 0.0;
 #pragma unroll
-    for (int i = 0; i < 2 * NCH; ++i) d[i] = make_double2(0.0, 0.0);
-    if (live) {
-      jht_cuda::seed(sp, m, s, xt, &p[0], &sc[0]);
-      if (NCH == 2) jht_cuda::seed(sm, m, -s, xt, &p[NCH - 1], &sc[NCH - 1]);
-      const double2* v = V + (static_cast<size_t>(b) * NCH * 2 * M + m) * T + t;
-      const size_t ns = static_cast<size_t>(M) * T;  // next ns; channel stride 2 ns
-      if (NCH == 1) {
-        const double2 vn = v[0], vs = v[ns];
-        d[0] = make_double2(vn.x + vs.x, vn.y + vs.y);
-        d[1] = make_double2(vn.x - vs.x, vn.y - vs.y);
-      } else {
-        d[0] = v[0];
-        d[1] = v[ns];
-        d[NCH] = v[2 * ns];
-        d[2 * NCH - 1] = v[3 * ns];
+      for (int c = 0; c < NCH; ++c) {
+        p[r][c] = q[r][c] = 0.0;
+        sc[r][c] = 0;
+      }
+#pragma unroll
+      for (int bb = 0; bb < BT; ++bb)
+#pragma unroll
+        for (int i = 0; i < 2 * NCH; ++i) d[r][bb][i] = make_double2(0.0, 0.0);
+      if (!live) continue;
+      jht_cuda::seed(sp, m, s, xt[r], &p[r][0], &sc[r][0]);
+      if (NCH == 2) jht_cuda::seed(sm, m, -s, xt[r], &p[r][NCH - 1], &sc[r][NCH - 1]);
+#pragma unroll
+      for (int bb = 0; bb < BT; ++bb) {
+        if (b0 + bb >= B) break;
+        const double2* v = V + (static_cast<size_t>(b0 + bb) * NCH * 2 * M + m) * T + t;
+        if (NCH == 1) {
+          const double2 vn = v[0], vs = v[ns];
+          d[r][bb][0] = make_double2(vn.x + vs.x, vn.y + vs.y);
+          d[r][bb][1] = make_double2(vn.x - vs.x, vn.y - vs.y);
+        } else {
+          d[r][bb][0] = v[0];
+          d[r][bb][1] = v[ns];
+          d[r][bb][NCH] = v[2 * ns];
+          d[r][bb][2 * NCH - 1] = v[3 * ns];
+        }
       }
     }
     double carry[2] = {1.0, 1.0};
@@ -311,67 +357,77 @@ __global__ void __launch_bounds__(kRings)
       }
       __syncthreads();
       const int n = min(kLC, lmax - l0 + 1);
-      for (int j8 = 0; j8 < n; j8 += kSub) {  // uniform over the block
-        double w[kSub][NV];
+      for (int jk = 0; jk < n; jk += K) {  // uniform over the block
+        double w[K][NV];
         bool any = false;
 #pragma unroll
-        for (int k = 0; k < kSub; ++k) {
-          const int j = j8 + k;
+        for (int k = 0; k < K; ++k) {
 #pragma unroll
           for (int c = 0; c < NV; ++c) w[k][c] = 0.0;
+          const int j = jk + k;
           if (j >= n) continue;
-          double lam[NCH];
+          const bool odd = ((l0 + j) & 1) != 0;
 #pragma unroll
-          for (int c = 0; c < NCH; ++c) {
-            if (j > 0 || l0 > lmin) {  // l = lmin: the seed itself
-              const double tt = fma(s_alpha[j], xt, c == 0 ? s_beta[j] : -s_beta[j]);
-              const double r = fma(tt, p[c], q[c]);
-              q[c] = p[c];
-              p[c] = r;
-              if (fabs(p[c]) > kBig) {
-                p[c] *= kSmall;
-                q[c] *= kSmall;
-                ++sc[c];
+          for (int r = 0; r < R; ++r) {
+            double lam[NCH];
+#pragma unroll
+            for (int c = 0; c < NCH; ++c) {
+              if (j > 0 || l0 > lmin) {  // l = lmin: the seed itself
+                const double tt = fma(s_alpha[j], xt[r], c == 0 ? s_beta[j] : -s_beta[j]);
+                const double rr = fma(tt, p[r][c], q[r][c]);
+                q[r][c] = p[r][c];
+                p[r][c] = rr;
+                if (fabs(p[r][c]) > kBig) {
+                  p[r][c] *= kSmall;
+                  q[r][c] *= kSmall;
+                  ++sc[r][c];
+                }
+              }
+              lam[c] = sc[r][c] == 0 ? p[r][c] : 0.0;
+            }
+#pragma unroll
+            for (int bb = 0; bb < BT; ++bb) {
+              double* wb = w[k] + 2 * NCH * bb;
+              if (NCH == 1) {
+                const double2 dd = odd ? d[r][bb][1] : d[r][bb][0];
+                wb[0] = fma(lam[0], dd.x, wb[0]);
+                wb[1] = fma(lam[0], dd.y, wb[1]);
+              } else {
+                const double lp = lam[0], lm = lam[NCH - 1];
+                const double ap = odd ? -lm : lm, am = odd ? -lp : lp;  // (-1)^l lambda-+
+                wb[0] = fma(lp, d[r][bb][0].x, fma(ap, d[r][bb][1].x, wb[0]));
+                wb[1] = fma(lp, d[r][bb][0].y, fma(ap, d[r][bb][1].y, wb[1]));
+                wb[2] = fma(lm, d[r][bb][NCH].x, fma(am, d[r][bb][2 * NCH - 1].x, wb[2]));
+                wb[3] = fma(lm, d[r][bb][NCH].y, fma(am, d[r][bb][2 * NCH - 1].y, wb[3]));
               }
             }
-            lam[c] = sc[c] == 0 ? p[c] : 0.0;
-          }
-          const bool odd = ((l0 + j) & 1) != 0;
-          if (NCH == 1) {
-            const double2 dd = odd ? d[1] : d[0];
-            w[k][0] = lam[0] * dd.x;
-            w[k][1] = lam[0] * dd.y;
-          } else {
-            const double lp = lam[0], lm = lam[NCH - 1];
-            const double ap = odd ? -lm : lm, am = odd ? -lp : lp;  // (-1)^l lambda-+
-            w[k][0] = fma(lp, d[0].x, ap * d[1].x);
-            w[k][1] = fma(lp, d[0].y, ap * d[1].y);
-            w[k][NV - 2] = fma(lm, d[NCH].x, am * d[2 * NCH - 1].x);
-            w[k][NV - 1] = fma(lm, d[NCH].y, am * d[2 * NCH - 1].y);
           }
 #pragma unroll
           for (int c = 0; c < NV; ++c) any = any || w[k][c] != 0.0;
         }
-        const int kk = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
+        const int kk = butterfly_index<K>(lane);
         if (__any_sync(kFull, any)) {
-          butterfly8<NV>(w, lane);
-          if ((lane & 3) == 0)
+          butterfly<K, NV>(w, lane);
+          if (butterfly_holder<K>(lane))
 #pragma unroll
-            for (int c = 0; c < NV; ++c) s_part[warp][j8 + kk][c] = w[0][c];
-        } else if ((lane & 3) == 0) {
+            for (int c = 0; c < NV; ++c) s_part[warp][jk + kk][c] = w[0][c];
+        } else if (butterfly_holder<K>(lane)) {
 #pragma unroll
-          for (int c = 0; c < NV; ++c) s_part[warp][j8 + kk][c] = 0.0;
+          for (int c = 0; c < NV; ++c) s_part[warp][jk + kk][c] = 0.0;
         }
       }
       __syncthreads();
       for (int idx = threadIdx.x; idx < n * NV; idx += kRings) {
         const int jj = idx / NV, c = idx % NV;
+        const int bb = c / (2 * NCH), ch = (c / 2) % NCH;
+        if (b0 + bb >= B) continue;
         double sum = 0.0;
 #pragma unroll
         for (int wi = 0; wi < kWarps; ++wi) sum += s_part[wi][jj][c];
         sum *= s_pref[jj];
-        // (b, ch, m, l): channel c / 2 is M * L1 complex further, re / im = c % 2
-        double* o = orow + 2 * (static_cast<size_t>(c / 2) * M * L1 + l0 + jj) + (c & 1);
+        double* o = reinterpret_cast<double*>(
+                        out + ((static_cast<size_t>(b0 + bb) * NCH + ch) * M + m) * L1 + l0 + jj) +
+                    (c & 1);
         if (G == 1)
           *o += sum;
         else
@@ -465,15 +521,73 @@ ffi::Error SynthImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 4> coef,
   return launch_status();
 }
 
-// Ring groups per (m, b) for the adjoint: enough blocks for ~8 per multiprocessor, at most one
-// group per ring chunk.
-int64_t ring_groups(int64_t M, int64_t B, int64_t T) {
+// Ring groups per (m, batch tile) for the adjoint: enough blocks for ~8 per multiprocessor, at
+// most one group per ring chunk.
+int64_t ring_groups(int64_t M, int64_t tiles, int64_t T, int64_t chunk) {
   int dev = 0, nsm = 1;
   cudaGetDevice(&dev);
   cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
-  const int64_t chunks = (T + kRings - 1) / kRings;
-  const int64_t want = (8 * static_cast<int64_t>(nsm) + M * B - 1) / (M * B);
+  const int64_t chunks = (T + chunk - 1) / chunk;
+  const int64_t want = (8 * static_cast<int64_t>(nsm) + M * tiles - 1) / (M * tiles);
   return std::max<int64_t>(1, std::min(want, chunks));
+}
+
+struct AdjArgs {
+  const double2* V;
+  const double* x;
+  Seeds sp, sm;
+  int64_t T, lmax, B;
+  int s;
+  double2* out;
+};
+
+template <int NCH, int BT, int R>
+void launch_adjoint(cudaStream_t stream, const AdjArgs& a) {
+  const int64_t M = a.lmax + 1, tiles = (a.B + BT - 1) / BT;
+  const int64_t G = ring_groups(M, tiles, a.T, int64_t{kRings} * R);
+  const dim3 gr(static_cast<unsigned>(M), static_cast<unsigned>(G), static_cast<unsigned>(tiles));
+  adjoint_kernel<NCH, BT, R><<<gr, kRings, 0, stream>>>(
+      a.V, a.x, a.sp, a.sm, static_cast<int>(a.T), static_cast<int>(a.lmax), a.s,
+      static_cast<int>(G), static_cast<int>(a.B), a.out);
+}
+
+// The adjoint variant (batch tile BT, rings per thread R): $JHT_CUDA_ADJOINT = "BT,R" (tuning,
+// tests; read per call), else the default below. Compiled variants: spin 0 BT in {1, 2, 4} x R in
+// {1, 2, 4}; spin s BT in {1, 2} x R in {1, 2, 4} (wider ones spill registers).
+void adjoint_variant(int spin, int64_t B, int* bt, int* r) {
+  *bt = 1;
+  *r = 1;
+  if (const char* e = std::getenv("JHT_CUDA_ADJOINT")) {
+    int a = 0, c = 0;
+    if (std::sscanf(e, "%d,%d", &a, &c) == 2) {
+      *bt = a;
+      *r = c;
+    }
+  }
+  (void)spin;
+  (void)B;
+}
+
+template <int NCH>
+ffi::Error dispatch_adjoint(cudaStream_t stream, const AdjArgs& a, int bt, int r) {
+#define JHT_ADJ_CASE(BT_, R_)                     \
+  if (bt == BT_ && r == R_) {                     \
+    launch_adjoint<NCH, BT_, R_>(stream, a);      \
+    return launch_status();                       \
+  }
+  JHT_ADJ_CASE(1, 1)
+  JHT_ADJ_CASE(1, 2)
+  JHT_ADJ_CASE(1, 4)
+  JHT_ADJ_CASE(2, 1)
+  JHT_ADJ_CASE(2, 2)
+  JHT_ADJ_CASE(2, 4)
+  if (NCH == 1) {
+    JHT_ADJ_CASE(4, 1)
+    JHT_ADJ_CASE(4, 2)
+    JHT_ADJ_CASE(4, 4)
+  }
+#undef JHT_ADJ_CASE
+  return ffi::Error::InvalidArgument("unsupported JHT_CUDA_ADJOINT variant");
 }
 
 ffi::Error AdjointImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 5> V,
@@ -493,34 +607,18 @@ ffi::Error AdjointImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 5> V,
   cudaMemsetAsync(out->typed_data(), 0, sizeof(double2) * B * nch * M * M, stream);
   if (B == 0 || T == 0) return launch_status();
   if (B > 65535) return ffi::Error::InvalidArgument("batch larger than 65535");
-  const int64_t G = ring_groups(M, B, T);
-  const Seeds sp{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()};
-  const Seeds sm{sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data()};
-  const dim3 gr(static_cast<unsigned>(M), static_cast<unsigned>(G), static_cast<unsigned>(B));
-  const auto* v = reinterpret_cast<const double2*>(V.typed_data());
-  auto* o = reinterpret_cast<double2*>(out->typed_data());
-  if (spin == 0)
-    adjoint_kernel<1><<<gr, kRings, 0, stream>>>(v, x.typed_data(), sp, sm, static_cast<int>(T),
-                                                 static_cast<int>(lmax), 0, static_cast<int>(G), o);
-  else
-    adjoint_kernel<2><<<gr, kRings, 0, stream>>>(v, x.typed_data(), sp, sm, static_cast<int>(T),
-                                                 static_cast<int>(lmax), static_cast<int>(spin),
-                                                 static_cast<int>(G), o);
-  return launch_status();
-}
-
-auto lambda_binding() {
-  return ffi::Ffi::Bind()
-      .Ctx<ffi::PlatformStream<cudaStream_t>>()
-      .Arg<ffi::Buffer<ffi::F64, 1>>()
-      .Arg<ffi::Buffer<ffi::S64, 1>>()
-      .Arg<SeedArg>()
-      .Arg<SeedArg>()
-      .Arg<PowArg>()
-      .Arg<PowArg>()
-      .Ret<ffi::Buffer<ffi::F64, 3>>()
-      .Attr<int64_t>("spin")
-      .Attr<int64_t>("lmax");
+  const AdjArgs a{reinterpret_cast<const double2*>(V.typed_data()),
+                  x.typed_data(),
+                  {sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
+                  {sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data()},
+                  T,
+                  lmax,
+                  B,
+                  static_cast<int>(spin),
+                  reinterpret_cast<double2*>(out->typed_data())};
+  int bt, r;
+  adjoint_variant(static_cast<int>(spin), B, &bt, &r);
+  return spin == 0 ? dispatch_adjoint<1>(stream, a, bt, r) : dispatch_adjoint<2>(stream, a, bt, r);
 }
 
 template <int RankIn, int RankOut>
