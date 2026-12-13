@@ -171,16 +171,17 @@ def test_synthesis_repeat_batch_eager_bitwise():
 
 
 def test_cuda_lowering_covers_spin0_synthesis_only():
-    f0 = jax.jit(lambda a: jht.synthesis(a, 16, 23, 0))
-    f2 = jax.jit(lambda a: jht.synthesis(a, 16, 23, 2))
     a = jnp.zeros(TNL.alm_size(23), jnp.complex128)
+
+    def cuda_text(spin, alm):  # a fresh jit per call: the backend is read when tracing
+        f = jax.jit(lambda a: jht.synthesis(a, 16, 23, spin))
+        return f.trace(alm).lower(lowering_platforms=("cuda",)).as_text()
+
     with TNL.backend("auto"):
-        assert "jht_legendre_synth" in f0.trace(a).lower(lowering_platforms=("cuda",)).as_text()
-        assert "jht_legendre_synth" not in f2.trace(jnp.stack([a, a])).lower(
-            lowering_platforms=("cuda",)).as_text()
+        assert "jht_legendre_synth" in cuda_text(0, a)
+        assert "jht_legendre_synth" not in cuda_text(2, jnp.stack([a, a]))
     with TNL.backend("jax"):
-        assert "jht_legendre_synth" not in f0.trace(a).lower(
-            lowering_platforms=("cuda",)).as_text()
+        assert "jht_legendre_synth" not in cuda_text(0, a)
 
 
 @pytest.mark.parametrize("nside,lmax", [(16, 23), (32, 47), (64, 95)])
