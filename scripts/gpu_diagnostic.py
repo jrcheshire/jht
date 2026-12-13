@@ -256,7 +256,7 @@ def measure_offgrid(spec: dict) -> dict:
 
     # predicted footprint from the ACTUAL plan (honest, not a formula guess)
     p = _off_prepare(lmax, spin, eps)
-    grid_gb = p.nplan.nk * p.nplan.nm * 16 / GB
+    grid_gb = p.nplan.nr * p.nplan.nm * 16 / GB
     stencil_gb = npts * p.nplan.W * p.nplan.W * 16 / GB
 
     with jax.default_device(dev):

@@ -40,6 +40,7 @@ from test_offgrid import (  # noqa: E402
     _rand_alm,
 )
 
+import jht  # noqa: E402
 from jht.offgrid import (  # noqa: E402
     _prepare,
     adjoint_synthesis_general,
@@ -179,6 +180,11 @@ def test_stored_weights_match_recomputed(spin):
     assert ps.stores_weights and not pr.stores_weights
     grid = sky_to_grid(jnp.asarray(_rand_alm(lmax, 12, spin)), spin=spin, lmax=lmax)
     v = _field(loc.shape[0], spin, 13)
+    if jht.get_backend() == "native":  # the native kernels take loc; stored weights are refused
+        for call in (lambda: grid_to_points(grid, ps, spin=spin), lambda: points_to_grid(v, ps, spin=spin)):
+            with pytest.raises(RuntimeError, match="stored weights"):
+                call()
+        return
     assert _rel(grid_to_points(grid, ps, spin=spin), grid_to_points(grid, pr, loc, spin=spin)) <= ALG_TOL
     assert _rel(points_to_grid(v, ps, spin=spin), points_to_grid(v, pr, loc, spin=spin)) <= ALG_TOL
     jitted = jax.jit(lambda u, p: points_to_grid(u, p, spin=spin))

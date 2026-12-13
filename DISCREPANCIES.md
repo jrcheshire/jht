@@ -122,3 +122,35 @@ like for like.
 
 - **Status:** FFT roundoff from batching; gated at the looped-mode identity tolerance
   `IDENT_TOL = 1e-12` (`tests/test_azimuth_fft.py::test_cap_chunk_matches_one_ring_per_step`).
+
+## Legendre recursion near the poles: rounding grows ~l^3 (expected, not a defect)
+
+Against 50-digit values at the same float64 `x = cos(theta)`
+(`scripts/exploratory/lambda_mpmath_ref.py`, `tests/data/lambda_mpmath.npz`), the
+float64 recursion loses accuracy toward the poles, at low `m`, as `l` grows. Worst error
+over spins 0, 1, ±2, 3 and `m` 0-100, relative to each column's largest value:
+
+| theta from pole | l <= 1000 | l <= 2000 | l <= 4000 |
+|---|---|---|---|
+| 1e-6 | 4e-12 | 3e-11 | 2e-10 |
+| 1e-3 | 8e-12 | 5e-11 | 7e-11 |
+| 1e-2 | 2e-12 | 5e-12 | 1e-11 |
+| 1e-1 | 2e-13 | 5e-13 | 1e-12 |
+| 0.5 | 6e-14 | 1e-13 | 2e-13 |
+
+Near `x = 1` the three-term recursion is close to a double root, so rounding in each
+step (`a_l x` against `b_l`) is amplified along the column. The JAX recursion
+(per-step renormalization) and the native one (integer scale) show the same law and the
+same worst cases within ~20%; at theta = 1e-4, l <= 4000 the native one is better
+(2e-10 against 1e-8). Column by column the two errors fluctuate independently (one
+column can be 10x more accurate in either). Grids keep `l·theta` of order one or larger
+near the poles (the first HEALPix ring sits at theta ~ 0.82/nside with l <= 1.5 nside),
+so the worst entries above do not occur in a transform; the transform-level gates
+against ducc0 / healpy (to nside 4096) include the polar rings.
+
+- **Status:** a property of the three-term recursion in float64. Gated in
+  `tests/test_native_legendre.py`: per colatitude and l range, the native recursion's
+  worst error is at most 2x the JAX recursion's (measured <= 1.2x).
+- **Recursion detail:** folding the spin prefactor `(-1)^m sqrt((2l+1)/4pi)` into the
+  recurrence coefficients (a coefficient ratio per step) roughly doubles this error for
+  spin != 0; both recursions apply it outside the recursion.

@@ -16,7 +16,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
 import jht  # noqa: E402
-from jht import _analysis, _azimuth, _cache, _recursion, diff, healpix, masked, offgrid, weights  # noqa: E402
+from jht import _analysis, _azimuth, _backend, _cache, _recursion, diff, healpix, masked, offgrid, weights  # noqa: E402
 
 EXPECTED = {
     "synthesis", "adjoint_synthesis", "analysis", "map2alm", "bare_analysis",
@@ -36,11 +36,26 @@ EXPECTED = {
     "set_ell_block", "get_ell_block",
     "legendre_tables", "legendre_tables_nbytes", "LegendreTables",
     "set_cap_chunk", "get_cap_chunk",
+    "set_backend", "get_backend",
 }
 
 
 def test_version():
     assert jht.__version__ == "0.6.0"
+
+
+def test_native_package_version_matches():
+    """jaxht-native is released with jaxht at the same version, and the `native` extra pins
+    it (jht refuses a jaxht-native of another version)."""
+    import re
+    import tomllib
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    init = (root / "native" / "jht_native" / "__init__.py").read_text()
+    assert re.search(r'^__version__ = "([^"]+)"', init, re.M).group(1) == jht.__version__
+    extras = tomllib.loads((root / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+    assert extras["native"] == [f"jaxht-native=={jht.__version__}"]
 
 
 def test_all_names_present_and_callable():
@@ -92,6 +107,8 @@ def test_reexports_are_the_real_objects():
     assert jht.enable_looped_fft is _azimuth.enable_looped_fft
     assert jht.set_ell_block is _recursion.set_ell_block
     assert jht.get_ell_block is _recursion.get_ell_block
+    assert jht.set_backend is _backend.set_backend
+    assert jht.get_backend is _backend.get_backend
 
 
 def test_enable_compilation_cache_sets_config(tmp_path):
@@ -117,3 +134,21 @@ def test_top_level_roundtrip():
     m = jht.synthesis(a, nside, lmax, spin=0)
     b = jht.map2alm(m, nside, lmax, spin=0, niter=3)
     assert float(jnp.max(jnp.abs(b - a))) < 1e-4  # weighted+iter tier (gate, not the ~1e-13 floor)
+
+
+def test_native_refuses_other_jaxht_native_version(monkeypatch):
+    """An installed jaxht-native of another version is not loaded."""
+    import sys
+    import types
+
+    import pytest
+
+    from jht import _native
+
+    fake = types.ModuleType("jht_native")
+    fake.__version__ = "0.0.1"
+    fake.library_path = lambda: "/nonexistent/libjht_native.so"
+    monkeypatch.setitem(sys.modules, "jht_native", fake)
+    monkeypatch.delenv("JHT_NATIVE_LIB", raising=False)
+    with pytest.raises(RuntimeError, match="does not match"):
+        _native._library_path()

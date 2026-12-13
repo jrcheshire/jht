@@ -34,8 +34,9 @@ contraction and the N/S halving are the levers that matter, and why there is no 
 
 ## Benchmark (CPU, float64)
 
-Reproduce with `pixi run python scripts/bench_transforms.py` (Apple-silicon
-osx-arm64; jax 0.9.2). `compile_s` is the first-call wall time (trace + XLA
+The JAX implementation (`jht.set_backend("jax")`, and the path on GPU); the native CPU
+kernels are in the next section. Reproduce with `pixi run python
+scripts/bench_transforms.py` (Apple-silicon osx-arm64; jax 0.9.2). `compile_s` is the first-call wall time (trace + XLA
 compile, cached thereafter); `synth`/`adj`/`map2alm` are steady-state best-of-N
 jitted run times; `map2alm` uses `niter=3` (= 1 + 2·niter = 7 transform passes).
 `lmax` follows the usual band-limit (~1.5·nside, capped at 1000). peak RSS is the
@@ -64,6 +65,75 @@ laddered run (one process climbing from nside=32, retaining every compiled kerne
 and cached plan), so it is monotonic and overstates any one size's footprint. The
 **isolated** ceiling footprint (fresh process, nside=2048 alone) is **10.8 GB
 (spin-0)** and **13.2 GB (spin-2)**.
+
+## Native CPU kernels (on-grid)
+
+On CPU, with the native kernels installed (`jht.set_backend`, default `"auto"`;
+`docs/design.md`), the on-grid transforms run two compiled kernels each: the half-grid
+Legendre contraction (`native/src/legendre.cc`) and the ring stage
+(`native/src/ring.cc`: north / south assembly, phase, m-folding, per-ring FFTs and pixel
+layout). Both parallelize on XLA's CPU thread pool. Time in ms against ducc0's
+`synthesis` / `adjoint_synthesis` on the same HEALPix geometry and thread count
+(16-core Apple M4 Max, best of 20; `pixi run python scripts/bench_legendre.py --backend
+native [--threads 1] --reps 20`):
+
+| nside | lmax | spin | threads | jht synth | jht adjoint | ducc0 synth | ducc0 adjoint |
+|------:|-----:|:----:|--------:|----------:|------------:|------------:|--------------:|
+| 128 | 192 | 0 | 16 | 0.32 | 0.40 | 0.33 | 0.33 |
+| 128 | 192 | 2 | 16 | 0.64 | 0.64 | 0.77 | 0.65 |
+| 512 | 768 | 0 | 16 | 5.1 | 5.4 | 4.9 | 4.6 |
+| 512 | 768 | 2 | 16 | 14.5 | 15.9 | 11.1 | 9.4 |
+| 128 | 192 | 0 | 1 | 1.8 | 1.8 | 1.8 | 1.6 |
+| 128 | 192 | 2 | 1 | 3.9 | 3.7 | 5.0 | 4.3 |
+| 512 | 768 | 0 | 1 | 61 | 61 | 55 | 48 |
+| 512 | 768 | 2 | 1 | 162 | 156 | 116 | 102 |
+
+16-thread times can vary by up to ~20% between processes (the 16 cores include
+efficiency cores). At nside 512 the contraction is most of the time (spin 2 at 16
+threads: 12.5 of 14.5–16 ms); the ring stage takes 2–3.5 ms there. Against ducc0's Legendre
+stage alone (`alm2leg` / `leg2alm`, also printed by the script), the contraction takes
+1.1–1.3x (spin 0) and 1.6–1.9x (spin 2) at nside 512.
+
+The kernel works per order m on blocks of rings. Near the poles, where some values of a
+block are still below the floating-point range, it writes the recursion values into a
+buffer of 32 l and contracts the buffer. Once every value of the block is in range (most of
+the work), a single map can run fused: the rest of the l range with the recursion and the
+contraction together in registers, where the contraction's multiply-adds fill the time the
+recursion's dependent steps leave idle. On the M4 (one thread, nside 512, both forms timed
+in one process) this makes the contraction 1.25–1.35x faster at spin 0 and ~1.1x at spin 2
+than the two separate passes. A batch of maps keeps the
+separate passes, which share one recursion among its members: from two maps on that is
+faster (1.1–1.6x at 2–16 maps). Of the remaining spin-2 difference, part is work: ducc0
+leaves out the rings where an order's values are negligible, while this kernel computes
+them down to ~5e-91.
+
+The fused form runs by default where it measured faster (`kFusedByDefault` in
+`native/src/legendre.cc`): on arm64 in every case; on x86-64 with AVX-512 in all but the
+spin-s adjoint; with AVX2 only in the spin-0 adjoint, since its register groups exceed
+AVX2's 16 vector registers. Fused / buffered time on the AMD Zen 5 workstation (one thread,
+nside 512, both in one process): AVX-512 spin 0 0.88 (synthesis, fused at 8 doubles; see
+below) / 0.89 (adjoint), spin 2 0.93 / 1.64; AVX2 spin 0 1.09 / 0.89, spin 2 1.31 / 1.03.
+
+On x86-64 (one thread, nside 512 / lmax 768, jht / ducc0 whole-transform time, synthesis /
+adjoint), on an AMD Zen 5 workstation: built for AVX-512 (`x86-64-v4`, e.g. `pixi run
+build-native` on such a machine) 0.85 / 0.87 for spin 2 and 0.81 / 0.87 for spin 0; with
+AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.03 / 1.05 and 0.97 / 0.88. On an
+Intel i7-14700 with AVX2, measured before the fused path: 1.05–1.09 / 1.00–1.02 and
+0.91–0.97 / 0.89–0.92. AVX2 keeps the kernels' hot loops within its 16 vector registers
+(smaller register groups than on arm64; `native/src/legendre_kernels.inc`). With AVX-512
+the spin-s kernels and the fused spin-0 synthesis use 8-double vectors: the synthesis of
+one spin-0 map takes 0.89–0.98x the time it takes at 4, with the same output (Zen 5, one
+thread, nside 512 and 1024, off-grid lmax 2000). The rest of spin 0 keeps 4: at 8 its
+fused adjoint is 2.2x slower and its buffered forms up to 1.17x. A block holds 32 rings
+at 8 doubles; blocks of 16, which reach the ready phase sooner near the poles, measured
+slower everywhere, the polar caps included (spin 2, 1.0–1.4x).
+
+Compile and first call do not grow with nside, since the program is the same few kernel
+calls: at nside 1024 / lmax 1536 the first call (trace, compile and run) takes 0.17–0.44
+s and a steady call 0.05–0.13 s (JAX implementation: 13–20 s and 6.7–9.2 s); at nside
+2048 / lmax 3072, 1.0–1.9 s and 0.35–1.2 s, peak process memory 4.7 GB (spin 0) / 7.2 GB
+(spin 2). The JAX ring stage stays in the program only as the lowering for other
+platforms, traced when lowering for them.
 
 ## Memory model
 
@@ -157,12 +227,42 @@ traced function.
 Ring weights and the accuracy matrix are in `docs/accuracy.md`; partial-sky analysis in
 `docs/masked.md`.
 
-## Off-grid stencil step (CPU)
+## Off-grid transforms (CPU)
 
-The off-grid transforms (`docs/offgrid.md`) cost a point-independent half (Legendre
-step + DFS + FFTs: 84 ms forward, 92 ms transposed at lmax 256, spin 2) plus a stencil
-step per point. Stencil step, ns per point, positions and values in, kernel weights
-computed in the call (`pixi run python scripts/bench_offgrid_spread.py`; M4 Max, 12
+The off-grid transforms (`docs/offgrid.md`) cost a point-independent half (`sky_to_grid`
+/ `grid_to_sky`: the Legendre step and the grid's θ and φ passes) plus a stencil step per
+point.
+
+**Against ducc0**, native kernels, ε = 1e-10, uniform points, ms (`pixi run python
+scripts/bench_offgrid_vs_ducc.py`; M4 Max, 16 threads, jax 0.12.1, ducc0 at the same thread
+count):
+
+| lmax | points | spin | synthesis jht / ducc0 | adjoint jht / ducc0 |
+|---|---:|---|---:|---:|
+| 256 | 1e5 | 0 | 1.5 / 1.7 | 1.8 / 2.0 |
+| 256 | 1e5 | 2 | 1.7 / 2.7 | 2.3 / 3.0 |
+| 256 | 1e6 | 2 | 7.6 / 7.3 | 11.3 / 9.0 |
+| 1000 | 1e5 | 0 | 10.5 / 6.5 | 12.3 / 6.6 |
+| 1000 | 1e6 | 2 | 28.8 / 20.7 | 36.2 / 22.0 |
+| 2000 | 1e6 | 0 | 59.6 / 39.8 | 69.4 / 38.6 |
+| 2000 | 1e6 | 2 | 150.5 / 77.6 | 149.8 / 76.1 |
+
+One thread (1e5 points): 1.65–1.75x ducc0's time for the synthesis and 1.9–2.1x for the
+adjoint at lmax 1000–2000. The fields agree with ducc0's to 3e-12–2e-11 relative. Per
+stage at lmax 2000, spin 2, 16 threads (`scripts/profile_offgrid_stages.py`): Legendre step
+73 ms, θ and φ passes 39 ms (transposed 47), read of 1e6 points 9 ms, spread 26 ms. The Legendre
+contraction is the largest remaining difference: on this machine the native kernel takes
+1.3x (spin 0) and 1.5–2.0x (spin 1–2) ducc0's Legendre time at lmax 2000 on 16 threads (see
+"Native CPU kernels (on-grid)"; on x86-64 the on-grid transforms ran at 0.87–1.09x ducc0's
+time on one thread).
+
+On macOS, a compiled program holding the Legendre output and the grid as temporaries
+(`synthesis_general`, or `sky_to_grid` followed by a read) takes ~87,000 minor page faults
+per call at lmax 2000, spin 2, about 35 ms; `sky_to_grid` alone, returning the grid, takes
+~200.
+
+**Stencil step.** ns per point, positions and values in, kernel weights computed in the
+call, JAX implementation (`pixi run python scripts/bench_offgrid_spread.py`; M4 Max, 12
 performance cores, jax 0.9.2, lmax 256, ε = 1e-10 so W = 14, spin 2 unless noted):
 
 | point set | per-cell scatter-add (reference) | per-point window (`adjoint_synthesis_general`) | grouped (`points_to_grid`, prepared) | grouped, stored weights |
@@ -192,6 +292,25 @@ fp64), same settings, ns per point:
 
 There the Legendre half (68 ms forward, 79 ms transposed) dominates either way.
 Datacenter GPUs were not measured.
+
+### Native CPU kernels
+
+With the native kernels (`jht.set_backend`, `docs/offgrid.md`), ns per point, 2^22
+points, 16 threads (same machine, lmax 256, ε = 1e-10; `pixi run python
+scripts/bench_native.py`):
+
+| | JAX implementation | native | ducc0 whole transform (16 threads) |
+|---|---:|---:|---:|
+| read, real grid | 35 | 4.5 | 4.8 (synthesis) |
+| read, complex grid | 42 | 6.0 | |
+| spread, real | 180 | 7.2 | 5.0 (adjoint) |
+| spread, complex | 300 | 11 | |
+
+Uniform points; time-ordered scan points are as fast. One thread: read 49, spread 64.
+On a mapmaking block (1.65M sky points, 13.2M beam-node points in 1e6-point pieces,
+spin 0 through beam tables and spin 2): forward 0.66 → 0.26 s, transposed 4.2 → 0.96 s,
+the prepared spin-0 read 0.21 → 0.009 s; process peak 8.1 → 2.4 GB. What remains there is
+mostly the harmonic stage, repeated per piece.
 
 ## GPU performance
 
@@ -224,7 +343,8 @@ dominates, the many tiny FFTs are cheap to run.) A length-N ring needs an exact
 length-N FFT, so distinct ring lengths cannot share a kernel and padding to a common
 length is numerically invalid (it changes which harmonics alias, `m -> m mod N`).
 
-There are two levers:
+On CPU the native kernels avoid this cost altogether (see "Native CPU kernels (on-grid)"
+above). For the JAX implementation (GPU, or `set_backend("jax")`) there are two levers:
 
 **1. Pay the compile once — persistent cache.** Opt in to JAX's on-disk compilation
 cache, which jht exposes as a one-liner (it flips global JAX config, so, like x64, the

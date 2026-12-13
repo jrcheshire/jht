@@ -1,9 +1,9 @@
 # jht — JAX Harmonic Transforms
 
 JAX-native spherical harmonic transforms (map ↔ aₗₘ): **GPU-capable**, **fully
-differentiable**, and **minimal-dependency** — pure JAX + NumPy at runtime, no
-compiled C++ extension and no third-party SHT library, so it installs with `pip`
-and needs no build toolchain. Scoped to **spin-0 and spin-2** fields on the
+differentiable**, and **minimal-dependency** — pure JAX + NumPy at runtime and no
+third-party SHT library, so it installs with `pip` and needs no build toolchain
+(optional prebuilt native CPU kernels, below, make it faster on CPU). Scoped to **spin-0 and spin-2** fields on the
 **HEALPix RING** pixelization, validated to **nside ≤ 4096 / ℓ_max ≲ 6000** (the
 recursion is numerically exact far beyond; nside ≤ 2048 is the routine-gated
 regime, nside = 8192 the compile ceiling), with both **on-grid** (pixel) and
@@ -43,7 +43,17 @@ Released on PyPI as **`jaxht`** (the import name stays `jht`):
 pip install jaxht        # then:  import jht
 ```
 
-Runtime dependencies are just `jax` + `numpy`. To track the repo directly:
+Runtime dependencies are just `jax` + `numpy`. Optional native CPU kernels make the
+on-grid and off-grid transforms many times faster on CPU (on-grid at nside 512: 1.2–1.7x
+ducc0's time, single- and multi-threaded; Linux x86-64 with AVX2 + FMA, Linux aarch64,
+macOS arm64); jht uses them when installed and its JAX implementation otherwise
+(`jht.set_backend`):
+
+```bash
+pip install "jaxht[native]"
+```
+
+To track the repo directly:
 
 ```bash
 pip install "jaxht @ git+https://github.com/jrcheshire/jht.git"
@@ -54,6 +64,7 @@ Development uses [pixi](https://pixi.sh):
 ```bash
 pixi install          # CPU env (osx-arm64 / linux-64)
 pixi run test         # the gated suite (parity vs healpy + ducc0)
+pixi run build-native # native CPU kernels, development build (then used under "auto")
 pixi run -e gpu python scripts/gpu_check.py   # GPU parity check on an NVIDIA box
 ```
 

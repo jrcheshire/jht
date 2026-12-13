@@ -27,6 +27,15 @@ from jht._recursion import _fold_np  # noqa: E402
 from jht.diff import adjoint_synthesis_vjp, synthesis_vjp  # noqa: E402
 from jht.healpix import adjoint_synthesis, alm_size, synthesis  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _jax_backend():
+    """These tests measure the JAX contraction's reverse-mode tape: pinned to the JAX implementation (the native one has its own tests)."""
+    old = jht.get_backend()
+    jht.set_backend("jax")
+    yield
+    jht.set_backend(old)
+
 ALG_TOL = 1e-12  # a-priori, as tests/test_grad.py
 NSIDE, LMAX, NSIM = 16, 24, 4
 # K small enough that a per-block working stack (K, ceil(M/2), T) is far below an all-cell

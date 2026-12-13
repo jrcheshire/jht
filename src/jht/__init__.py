@@ -32,6 +32,7 @@ project depends on, and ``docs/gpu.md`` for GPU use.
 from __future__ import annotations
 
 from ._analysis import analysis, bare_analysis, map2alm
+from ._backend import get_backend, set_backend
 from ._azimuth import (
     enable_looped_fft,
     get_azimuth_fft_mode,
@@ -154,4 +155,7 @@ __all__ = [
     # l-block size of the Legendre contraction (memory vs passes over the accumulators)
     "set_ell_block",
     "get_ell_block",
+    # implementation of kernels with a native CPU version (off-grid read / spread)
+    "set_backend",
+    "get_backend",
 ]

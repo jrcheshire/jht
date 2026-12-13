@@ -7,10 +7,12 @@ One configuration per process, so the peak RSS reported is that configuration's 
 
 Stages timed (all compiled, median of ``--repeat`` calls after one warm-up):
 
-* ``legendre``: ``alm -> F(k,m)`` and its transpose; independent of the points.
-* ``gather``: the forward stencil step, values out of a grid at the points.
+* ``legendre``: the point-independent stage ``alm -> grid`` (Legendre step, theta and phi
+  passes) and its transpose.
+* ``gather``: the forward stencil step as in jaxht 0.4.1, values out of the periodic grid
+  at the points.
 * ``scatter-0.4.1``: the transposed stencil step as in jaxht 0.4.1 (per-cell
-  ``.at[].add``), kept here as the fixed reference.
+  ``.at[].add`` on the periodic grid), kept here as the fixed reference.
 * ``spread``: the library's transposed stencil step (real values for spin 0).
 * ``grouped`` / ``interp-prepared``: ``points_to_grid`` / ``grid_to_points`` on a set
   prepared with ``--group-size`` (add ``stored`` to the stages for stored weights);
@@ -94,15 +96,17 @@ def peak_gb() -> float:
 
 def run_one(a) -> dict:
     p = offgrid._prepare(a.lmax, a.spin, a.eps)
-    plan = p.nplan
+    plan = p.nplan  # the windowed grid of the library
+    tplan = _nufft.nufft_plan(p.ntheta_d, 2 * a.lmax + 1, a.eps)  # the periodic one (0.4.1)
     W = plan.W
     est = a.n * W * W * 16 * 2 / 1e9
     print(f"# {a.points} n={a.n} lmax={a.lmax} eps={a.eps:g} spin={a.spin} W={W} "
-          f"grid={plan.nk}x{plan.nm}; 0.4.1 stencil step estimate ~{est:.1f} GB", flush=True)
+          f"grid={plan.nr}x{plan.nm}; 0.4.1 stencil step estimate ~{est:.1f} GB", flush=True)
     th, ph = point_set(a.points, a.n)
     x, y = jnp.asarray(th), jnp.asarray(ph)
     rng = np.random.default_rng(1)
-    g = jnp.asarray(rng.standard_normal((plan.nk, plan.nm)) + 1j * rng.standard_normal((plan.nk, plan.nm)))
+    g = jnp.asarray(rng.standard_normal((plan.nr, plan.nm)) + 1j * rng.standard_normal((plan.nr, plan.nm)))
+    gt = jnp.asarray(rng.standard_normal((tplan.nk, tplan.nm)) + 0j)
     if a.spin == 0:
         v = jnp.asarray(rng.standard_normal(a.n)).astype(jnp.complex128)
     else:
@@ -126,20 +130,21 @@ def run_one(a) -> dict:
         alm = jnp.asarray(rng.standard_normal(alm_size(a.lmax)) + 0j)
         if a.spin:
             alm = jnp.stack([alm, alm])
-        fkm = jax.jit(lambda al: offgrid._alm_to_Fkm(p, al))
-        t, c = timed(fkm, alm, repeat=a.repeat)
-        record("legendre fwd", t, c, per_point=False)
-        G = fkm(alm)
-        t, c = timed(jax.jit(lambda G: offgrid._Fkm_to_alm(p, G)), G, repeat=a.repeat)
-        record("legendre transposed", t, c, per_point=False)
+        s2g = jax.jit(lambda al: offgrid.sky_to_grid(al, spin=a.spin, lmax=a.lmax, epsilon=a.eps))
+        t, c = timed(s2g, alm, repeat=a.repeat)
+        record("sky_to_grid", t, c, per_point=False)
+        G = s2g(alm)
+        t, c = timed(jax.jit(lambda G: offgrid.grid_to_sky(G, spin=a.spin, lmax=a.lmax, epsilon=a.eps)),
+                     G, repeat=a.repeat)
+        record("grid_to_sky", t, c, per_point=False)
     if "gather" in stages:
-        t, c = timed(jax.jit(lambda g, x, y: gather_041(plan, g, x, y)), g, x, y, repeat=a.repeat)
+        t, c = timed(jax.jit(lambda g, x, y: gather_041(tplan, g, x, y)), gt, x, y, repeat=a.repeat)
         record("gather-0.4.1", t, c)
     if "scatter-0.4.1" in stages:
         if a.n > SCATTER_041_MAX and not a.force:
             print(f"  scatter-0.4.1 skipped above {SCATTER_041_MAX} points (--force)", flush=True)
         else:
-            t, c = timed(jax.jit(lambda v, x, y: scatter_041(plan, v, x, y)), v, x, y, repeat=a.repeat)
+            t, c = timed(jax.jit(lambda v, x, y: scatter_041(tplan, v, x, y)), v, x, y, repeat=a.repeat)
             record("scatter-0.4.1", t, c)
     if "spread" in stages:
         vs = jnp.real(v) if a.spin == 0 else v
