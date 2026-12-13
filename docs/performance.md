@@ -97,7 +97,7 @@ stage alone (`alm2leg` / `leg2alm`, also printed by the script), the contraction
 The kernel works per order m on blocks of rings. Near the poles, where some values of a
 block are still below the floating-point range, it writes the recursion values into a
 buffer of 32 l and contracts the buffer. Once every value of the block is in range (most of
-the work), a single map runs fused: the rest of the l range with the recursion and the
+the work), a single map can run fused: the rest of the l range with the recursion and the
 contraction together in registers, where the contraction's multiply-adds fill the time the
 recursion's dependent steps leave idle. On the M4 (one thread, nside 512, both forms timed
 in one process) this makes the contraction 1.25–1.35x faster at spin 0 and ~1.1x at spin 2
@@ -107,8 +107,15 @@ faster (1.1–1.6x at 2–16 maps). Of the remaining spin-2 difference, part is 
 leaves out the rings where an order's values are negligible, while this kernel computes
 them down to ~5e-91.
 
+The fused form runs by default where it measured faster (`kFusedByDefault` in
+`native/src/legendre.cc`): on arm64 in every case; on x86-64 with AVX-512 in all but the
+spin-s adjoint; with AVX2 only in the spin-0 adjoint, since its register groups exceed
+AVX2's 16 vector registers. Fused / buffered time on the AMD Zen 5 workstation (one thread,
+nside 512, both in one process): AVX-512 spin 0 0.98 (synthesis) / 0.89 (adjoint), spin 2
+0.93 / 1.64; AVX2 spin 0 1.09 / 0.89, spin 2 1.31 / 1.03.
+
 On x86-64 (one thread, nside 512 / lmax 768, jht / ducc0 whole-transform time, synthesis /
-adjoint; measured before the fused path, which has not been timed on x86-64): with AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.00 / 1.01–1.02 for
+adjoint; measured before the fused path, which on x86-64 runs only in the cases above): with AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.00 / 1.01–1.02 for
 spin 2 and 0.91–0.94 / 0.93–0.94 for spin 0 on an AMD Zen 5 workstation, 1.05–1.09 /
 1.00–1.02 and 0.91–0.97 / 0.89–0.92 on an Intel i7-14700; built for AVX-512 (`x86-64-v4`, e.g. `pixi
 run build-native` on such a machine) 0.89 / 0.87 and 0.87 / 0.90 on the Zen 5. AVX2 keeps

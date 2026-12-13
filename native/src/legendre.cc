@@ -258,10 +258,11 @@ auto lambda_binding() {
 // Per order m the rings go in blocks; a block runs silent (no value in range), checked (some
 // lanes below range) and ready (all in range) phases. The silent and checked phases write the
 // recursion values into a buffer of 32 l, then contract it. In the ready phase, which carries
-// most of the work, one map (B = 1) runs fused: the rest of the l range with the recursion and
-// the contraction together in registers (the recursion's step latency hides the contraction's
-// multiply-adds), M4 nside 512, one thread: 1.25-1.35x faster at spin 0, ~1.1x at spin 2. A
-// batch stays buffered there, its members sharing one recursion.
+// most of the work, one map (B = 1) can run fused: the rest of the l range with the recursion
+// and the contraction together in registers (the recursion's step latency hides the
+// contraction's multiply-adds), M4 nside 512, one thread: 1.25-1.35x faster at spin 0, ~1.1x
+// at spin 2. Where it runs by default (per ISA and case): kFusedByDefault below. A batch stays
+// buffered there, its members sharing one recursion.
 // --------------------------------------------------------------------------- //
 struct Shape {
   int64_t B, nch, M, L1, T, spin, lmax;
@@ -323,11 +324,23 @@ inline Kernel kernel_choice() {
   return Kernel::kAuto;
 }
 
-// By default fused for one map: a batch shares one recursion in the buffered form, which is
-// faster from two maps on (M4: 1.1-1.6x at 2-16 maps).
-inline bool use_fused(int64_t B) {
+// By default fused for one map, where measured faster than buffered (one process, nside 512,
+// 1 and 32 threads): every case on arm64 (M4); with AVX-512 (Zen 5) all but the spin-s
+// adjoint (1.14-1.64x slower fused); with AVX2 (Zen 5) only the spin-0 adjoint (the fused
+// register groups exceed AVX2's 16 vector registers: spin-s synthesis 1.24-1.31x slower). A
+// batch shares one recursion in the buffered form, which is faster from two maps on (M4:
+// 1.1-1.6x at 2-16 maps). Indexed [adjoint][spin != 0].
+#if defined(__AVX512F__)
+constexpr bool kFusedByDefault[2][2] = {{true, true}, {true, false}};
+#elif defined(__AVX__)
+constexpr bool kFusedByDefault[2][2] = {{false, false}, {true, false}};
+#else
+constexpr bool kFusedByDefault[2][2] = {{true, true}, {true, true}};
+#endif
+
+inline bool use_fused(int64_t B, int64_t spin, bool adjoint) {
   const Kernel k = kernel_choice();
-  return k == Kernel::kFused || (k == Kernel::kAuto && B == 1);
+  return k == Kernel::kFused || (k == Kernel::kAuto && B == 1 && kFusedByDefault[adjoint][spin != 0]);
 }
 
 using SeedArg = ffi::Buffer<ffi::F64, 1>;
@@ -363,7 +376,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   const double* xv = x.typed_data();
   const RingLogs rl(xv, sh.T);
   auto* synth_m_fn = spin == 0 ? &spin0::synth_m : &spins::synth_m;
-  const bool fused = use_fused(sh.B);
+  const bool fused = use_fused(sh.B, spin, false);
   parallel_for(pool, sh.M, [&](int64_t m) { synth_m_fn(sd, sh, m, xv, rl, c, o, fused); });
   return ffi::Error::Success();
 }
@@ -390,7 +403,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const double* xv = x.typed_data();
   const RingLogs rl(xv, sh.T);
   auto* adjoint_m_fn = spin == 0 ? &spin0::adjoint_m : &spins::adjoint_m;
-  const bool fused = use_fused(sh.B);
+  const bool fused = use_fused(sh.B, spin, true);
   parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m_fn(sd, sh, m, xv, rl, v, o, fused); });
   return ffi::Error::Success();
 }

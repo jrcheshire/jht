@@ -16,7 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The native Legendre kernels contract a single map fused: once a block of rings is in
   floating-point range, the recursion and the contraction run together in registers. On a
   16-core Apple M4 Max at nside 512 (one thread) the contraction is 1.25-1.35x faster at
-  spin 0 and ~1.1x at spin 2. Batches keep the separate passes, which share the recursion. A batch and a loop
+  spin 0 and ~1.1x at spin 2. It runs where measured faster: on arm64 always; on x86-64
+  with AVX-512 in all but the spin-s adjoint, with AVX2 only in the spin-0 adjoint (0.89x
+  the time; the spin-s groups exceed AVX2's 16 vector registers). Batches keep the separate
+  passes, which share the recursion. A batch and a loop
   of single maps now agree to rounding rather than bitwise (spin-s adjoint).
 - The native Legendre kernels fit their hot loops to the vector registers of each ISA (16
   with AVX2, 32 on arm64 and with AVX-512); built for AVX-512, the spin-1-3 kernels use

@@ -152,7 +152,7 @@ def test_lambda_rejects_bad_arguments():
 # CONTRACT_TOL = 1e-12 of the largest output against the JAX contraction, on the grids the
 # transforms use (HEALPix north half with the equator, Clenshaw-Curtis north half); ADJ_TOL =
 # 1e-14 for the transpose identity on the scale sum |f| |v| of its rounding. A batch is one
-# kernel call; one map runs the fused kernel and a batch the buffered one (legendre.cc), which
+# kernel call; one map may run the fused path and a batch the buffered one (legendre.cc), which
 # agree to FUSED_TOL (below), so batch and loop agree to that; repeated calls agree bitwise
 # (each order m is one task).
 # --------------------------------------------------------------------------- #
