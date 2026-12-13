@@ -217,11 +217,16 @@ def test_cuda_lowering_covers_the_contraction():
     a = jnp.zeros(TNL.alm_size(23), jnp.complex128)
     m = jnp.zeros((2, 12 * 16**2))
 
-    def cuda_text(fn, arg):  # a fresh jit per call: the backend is read when tracing
+    def cuda_text(kind, arg):
+        # a fresh function per call: JAX caches traces per function, and the backend is read
+        # when tracing
+        if kind == "synth":
+            fn = lambda a: jht.synthesis(a, 16, 23, 2)  # noqa: E731
+        else:
+            fn = lambda m: jht.adjoint_synthesis(m, 16, 23, 2)  # noqa: E731
         return jax.jit(fn).trace(arg).lower(lowering_platforms=("cuda",)).as_text()
 
-    synth2 = lambda a: jht.synthesis(a, 16, 23, 2)  # noqa: E731
-    adj2 = lambda m: jht.adjoint_synthesis(m, 16, 23, 2)  # noqa: E731
+    synth2, adj2 = "synth", "adj"
     with TNL.backend("auto"):
         assert "jht_legendre_synth" in cuda_text(synth2, jnp.stack([a, a]))
         assert "jht_legendre_adjoint" in cuda_text(adj2, m)

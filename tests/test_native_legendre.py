@@ -387,7 +387,10 @@ def test_lowering_for_other_platforms():
     with backend("native"):
         traced = f.trace(a)
         assert "jht_legendre_synth" in traced.lower(lowering_platforms=("cpu",)).as_text()
-        assert "jht_legendre_synth" not in traced.lower(lowering_platforms=("cuda",)).as_text()
+        cuda = traced.lower(lowering_platforms=("cuda",)).as_text()
+        from jht import _native_cuda  # the CUDA kernels take the call where they are loaded
+
+        assert ("jht_legendre_synth" in cuda) == _native_cuda.covers("legendre_synth", 2)
         traced.lower(lowering_platforms=("cpu", "cuda"))  # every branch lowers everywhere
 
 
