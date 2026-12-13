@@ -148,8 +148,8 @@ def _adj_jax(V, *, spin, lmax, x):
 
 synth_p = Primitive("jht_native_legendre_synth")
 adj_p = Primitive("jht_native_legendre_adjoint")
-synth_p.def_impl(_synth_impl)
-adj_p.def_impl(_adj_impl)
+synth_p.def_impl(_native.eager_rule(_synth_impl, _synth_jax))
+adj_p.def_impl(_native.eager_rule(_adj_impl, _adj_jax))
 synth_p.def_abstract_eval(lambda c, *, spin, lmax, x: ShapedArray(
     c.shape[:-2] + (2, lmax + 1, x.x.shape[0]), jnp.complex128))
 adj_p.def_abstract_eval(lambda V, *, spin, lmax, x: ShapedArray(

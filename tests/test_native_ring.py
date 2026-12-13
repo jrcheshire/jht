@@ -34,7 +34,8 @@ import jht  # noqa: E402
 from jht import _native  # noqa: E402
 from jht.healpix import RingInfo, _ring_stage, alm_size  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not _native.available(), reason="native kernels not built")
+pytestmark = [pytest.mark.skipif(not _native.available(), reason="native kernels not built"),
+              pytest.mark.usefixtures("cpu_device")]  # the kernels, also on a GPU host
 
 RING_TOL = 1e-12
 ADJ_TOL = 1e-14
@@ -175,6 +176,7 @@ def test_thread_count_bitwise(tmp_path):
     for threads in ("1", None):
         env = dict(os.environ)
         env.pop("JHT_NATIVE_THREADS", None)
+        env["JAX_PLATFORMS"] = "cpu"  # the native kernels, also on a GPU host
         if threads is not None:
             env["JHT_NATIVE_THREADS"] = threads
         path = tmp_path / f"out_{threads}.npz"

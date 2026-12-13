@@ -34,7 +34,8 @@ from scipy.special import sph_harm_y  # noqa: E402
 from jht import _native  # noqa: E402
 from jht._recursion import normalized_legendre, spin_weighted_lambda  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not _native.available(), reason="native kernels not built")
+pytestmark = [pytest.mark.skipif(not _native.available(), reason="native kernels not built"),
+              pytest.mark.usefixtures("cpu_device")]  # the kernels, also on a GPU host
 
 LAMBDA_TOL = 1e-12
 WORST_RATIO = 2.0

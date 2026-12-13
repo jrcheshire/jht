@@ -101,8 +101,8 @@ def _adj_jax(g, *, lmax, spin, epsilon):
 
 synth_p = Primitive("jht_native_sphere_grid_synth")
 adj_p = Primitive("jht_native_sphere_grid_adjoint")
-synth_p.def_impl(_synth_impl)
-adj_p.def_impl(_adj_impl)
+synth_p.def_impl(_native.eager_rule(_synth_impl, _synth_jax))
+adj_p.def_impl(_native.eager_rule(_adj_impl, _adj_jax))
 synth_p.def_abstract_eval(
     lambda legs, *, lmax, spin, epsilon: _grid_aval(_prep(lmax, spin, epsilon), legs.shape[:-4]))
 adj_p.def_abstract_eval(lambda g, *, lmax, spin, epsilon: ShapedArray(

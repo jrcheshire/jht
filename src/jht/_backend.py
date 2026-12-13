@@ -116,6 +116,17 @@ def use_native_grid(what: str, data) -> bool:
     return True
 
 
+def default_platform() -> str:
+    """Platform of the default device: the ``jax.default_device`` setting (a device or a
+    platform name) if any, else ``jax.default_backend()``."""
+    import jax
+
+    d = jax.config.jax_default_device
+    if d is None:
+        return jax.default_backend()
+    return d if isinstance(d, str) else d.platform
+
+
 def refuse(what: str) -> None:
     """Under ``"native"``, raise for a call the native kernels do not cover."""
     if _BACKEND == "native":

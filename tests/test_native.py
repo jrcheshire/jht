@@ -30,7 +30,8 @@ import jht  # noqa: E402
 from _es_reference import near_edge_points, read_dx  # noqa: E402
 from jht import _native, _nufft, offgrid  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not _native.available(), reason="native kernels not built")
+pytestmark = [pytest.mark.skipif(not _native.available(), reason="native kernels not built"),
+              pytest.mark.usefixtures("cpu_device")]  # the kernels, also on a GPU host
 
 VALUE_TOL = 1e-13
 POINT_DERIV_TOL = 1e-12
@@ -422,6 +423,7 @@ def test_spread_thread_count_bitwise(tmp_path):
     for threads in ("1", None):
         env = dict(os.environ)
         env.pop("JHT_NATIVE_THREADS", None)
+        env["JAX_PLATFORMS"] = "cpu"  # the native kernels, also on a GPU host
         if threads is not None:
             env["JHT_NATIVE_THREADS"] = threads
         path = tmp_path / f"out_{threads}.npz"

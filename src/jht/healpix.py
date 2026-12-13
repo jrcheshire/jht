@@ -571,7 +571,8 @@ def _native_for(what: str, tables: Any) -> bool:
     """Whether the transform's Legendre contraction runs natively (:mod:`jht._backend`); warns
     once per process when stored ``tables`` go unused (native on a CPU default device)."""
     native = _backend.use_native_legendre(what)
-    if native and tables is not None and jax.default_backend() == "cpu" and not _warned_tables_unused:
+    if (native and tables is not None and _backend.default_platform() == "cpu"
+            and not _warned_tables_unused):
         _warned_tables_unused.append(True)
         warnings.warn(
             "jht: the native CPU Legendre contraction recomputes the recursion and does not "

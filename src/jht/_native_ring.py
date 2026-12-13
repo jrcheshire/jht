@@ -122,8 +122,8 @@ def _adj_jax(m, *, nside, lmax, spin, fft_mode="unrolled", cap_chunk="auto"):
 # --------------------------------------------------------------------------- #
 synth_p = Primitive("jht_native_ring_synth")
 adj_p = Primitive("jht_native_ring_adjoint")
-synth_p.def_impl(_synth_impl)
-adj_p.def_impl(_adj_impl)
+synth_p.def_impl(_native.eager_rule(_synth_impl, _synth_jax))
+adj_p.def_impl(_native.eager_rule(_adj_impl, _adj_jax))
 synth_p.def_abstract_eval(lambda F, *, nside, lmax, spin, minus_m0, **_: ShapedArray(
     F.shape[:-4] + _map_tail(spin, nside), jnp.float64))
 adj_p.def_abstract_eval(lambda m, *, nside, lmax, spin, **_: ShapedArray(

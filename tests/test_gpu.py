@@ -102,30 +102,33 @@ def _offgrid_alm(lmax, spin, rng):
     return _rand_alm(lmax, rng) if spin == 0 else np.stack([_rand_alm(lmax, rng, 2), _rand_alm(lmax, rng, 2)])
 
 
+@pytest.mark.parametrize("compiled", [True, False])
 @pytest.mark.parametrize("spin", [0, 2])
-def test_offgrid_gpu_matches_cpu(spin):
+def test_offgrid_gpu_matches_cpu(spin, compiled):
     cpu, gpu = jax.devices("cpu")[0], _gpu()
     lmax = 48
     rng = np.random.default_rng(40 + spin)
     loc = _offgrid_loc(lmax, 2000, 41)
     alm = _offgrid_alm(lmax, spin, rng)
     v = rng.standard_normal(loc.shape[0]) if spin == 0 else rng.standard_normal((2, loc.shape[0]))
+    wrap = jax.jit if compiled else (lambda f: f)  # eager: the native primitives' eager rules
 
     def fwd(dev):
-        return _on(dev, lambda: jax.jit(lambda a, x: jht.synthesis_general(a, x, spin=spin, lmax=lmax))(
+        return _on(dev, lambda: wrap(lambda a, x: jht.synthesis_general(a, x, spin=spin, lmax=lmax))(
             jax.device_put(alm, dev), jax.device_put(loc, dev)))
 
     def adj(dev):
-        return _on(dev, lambda: jax.jit(lambda u, x: jht.adjoint_synthesis_general(u, x, spin=spin, lmax=lmax))(
+        return _on(dev, lambda: wrap(lambda u, x: jht.adjoint_synthesis_general(u, x, spin=spin, lmax=lmax))(
             jax.device_put(v, dev), jax.device_put(loc, dev)))
 
     assert _relerr(fwd(gpu), fwd(cpu)) <= TOL
     assert _relerr(adj(gpu), adj(cpu)) <= TOL
 
 
+@pytest.mark.parametrize("compiled", [True, False])
 @pytest.mark.parametrize("spin", [0, 2])
 @pytest.mark.parametrize("store_weights", [False, True])
-def test_prepared_points_gpu_matches_cpu(spin, store_weights):
+def test_prepared_points_gpu_matches_cpu(spin, store_weights, compiled):
     cpu, gpu = jax.devices("cpu")[0], _gpu()
     lmax = 48
     rng = np.random.default_rng(50 + spin)
@@ -144,7 +147,7 @@ def test_prepared_points_gpu_matches_cpu(spin, store_weights):
         def call():
             pts = jax.device_put(jht.prepare_points(loc, lmax=lmax, store_weights=store_weights), dev)
             x = None if lc is None else jax.device_put(lc, dev)
-            return jax.jit(f)(jax.device_put(data, dev), pts, x)
+            return (jax.jit(f) if compiled else f)(jax.device_put(data, dev), pts, x)
         return _on(dev, call)
 
     assert _relerr(run(gpu, fwd, alm), run(cpu, fwd, alm)) <= TOL

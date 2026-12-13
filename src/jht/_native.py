@@ -13,8 +13,10 @@ points are first order: the derivative rule uses the kernel's derivative weights
 The derivative weights are accurate to rounding up to the support edge, where the
 kernel's derivative is singular.
 Under ``vmap`` over grids or values at fixed points, one kernel call handles the
-batch and computes the weights once per point; batched points loop. The primitives
-lower on CPU only; callers choose them through :mod:`jht._backend`.
+batch and computes the weights once per point; batched points loop. On CPU the primitives
+run the kernels; elsewhere, compiled or eager, the JAX implementation (as do the other
+native primitives, through :func:`eager_rule` and per-platform lowerings). Callers choose
+them through :mod:`jht._backend`.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from jax.interpreters import ad, batching, mlir
 
+from . import _backend
 from ._nufft import TWO_PI, NufftPlan
 
 _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128",
@@ -223,6 +226,20 @@ def _params(plan: NufftPlan) -> dict:
                 beta=float(plan.beta_k))
 
 
+def eager_rule(native_impl, jax_impl):
+    """Eager evaluation rule of a native primitive: ``native_impl`` (the FFI call) when the
+    first operand is on CPU, ``jax_impl`` otherwise, as the per-platform lowerings choose
+    under ``jit`` (the FFI targets are registered for CPU only)."""
+
+    def impl(*args, **params):
+        a = args[0]
+        platform = (next(iter(a.devices())).platform if isinstance(a, jax.Array)
+                    else _backend.default_platform())
+        return (native_impl if platform == "cpu" else jax_impl)(*args, **params)
+
+    return impl
+
+
 def _ffi(kind: str, data, x, y, out_shape, *, nk, k0, window, W, nm, beta, order, **_):
     """The FFI call on a batch-major ``data`` (``(B, nr, nm)`` grids or ``(B, N)`` values)."""
     _require()
@@ -254,8 +271,6 @@ def _spread_impl(v, x, y, *, nr, nm, **p):
 
 read_p = Primitive("jht_native_read")  # (*batch, nr, nm) grids, (N,) points -> (*batch, N)
 spread_p = Primitive("jht_native_spread")  # (*batch, N) values, (N,) points -> (*batch, nr, nm)
-read_p.def_impl(_read_impl)
-spread_p.def_impl(_spread_impl)
 read_p.def_abstract_eval(lambda g, x, y, **p: ShapedArray(g.shape[:-2] + x.shape, g.dtype))
 spread_p.def_abstract_eval(
     lambda v, x, y, *, nr, nm, **p: ShapedArray(v.shape[:-1] + (nr, nm), v.dtype))
@@ -305,6 +320,9 @@ def _spread_jax(v, x, y, *, nr, nm, order, **p):
     out = jax.vmap(one)(v.reshape((-1, x.shape[0])))
     return out.reshape(batch + (nr, nm))
 
+
+read_p.def_impl(eager_rule(_read_impl, _read_jax))
+spread_p.def_impl(eager_rule(_spread_impl, _spread_jax))
 
 # CPU: the native kernels. Elsewhere the JAX implementation, so that a program holding
 # these primitives (a platform_dependent branch never taken there) lowers on every

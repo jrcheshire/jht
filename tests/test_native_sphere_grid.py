@@ -33,7 +33,8 @@ import pytest  # noqa: E402
 import jht  # noqa: E402
 from jht import _native, _native_grid, offgrid  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not _native.available(), reason="native kernels not built")
+pytestmark = [pytest.mark.skipif(not _native.available(), reason="native kernels not built"),
+              pytest.mark.usefixtures("cpu_device")]  # the kernels, also on a GPU host
 
 GRID_TOL = 1e-14
 ADJ_TOL = 1e-15
