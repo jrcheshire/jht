@@ -111,17 +111,22 @@ The fused form runs by default where it measured faster (`kFusedByDefault` in
 `native/src/legendre.cc`): on arm64 in every case; on x86-64 with AVX-512 in all but the
 spin-s adjoint; with AVX2 only in the spin-0 adjoint, since its register groups exceed
 AVX2's 16 vector registers. Fused / buffered time on the AMD Zen 5 workstation (one thread,
-nside 512, both in one process): AVX-512 spin 0 0.98 (synthesis) / 0.89 (adjoint), spin 2
-0.93 / 1.64; AVX2 spin 0 1.09 / 0.89, spin 2 1.31 / 1.03.
+nside 512, both in one process): AVX-512 spin 0 0.88 (synthesis, fused at 8 doubles; see
+below) / 0.89 (adjoint), spin 2 0.93 / 1.64; AVX2 spin 0 1.09 / 0.89, spin 2 1.31 / 1.03.
 
 On x86-64 (one thread, nside 512 / lmax 768, jht / ducc0 whole-transform time, synthesis /
-adjoint; measured before the fused path, which on x86-64 runs only in the cases above): with AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.00 / 1.01–1.02 for
-spin 2 and 0.91–0.94 / 0.93–0.94 for spin 0 on an AMD Zen 5 workstation, 1.05–1.09 /
-1.00–1.02 and 0.91–0.97 / 0.89–0.92 on an Intel i7-14700; built for AVX-512 (`x86-64-v4`, e.g. `pixi
-run build-native` on such a machine) 0.89 / 0.87 and 0.87 / 0.90 on the Zen 5. AVX2 keeps
-the kernels' hot loops within its 16 vector registers (smaller register groups than on
-arm64; `native/src/legendre_kernels.inc`); with AVX-512 the spin-s kernels use 8-double
-vectors and spin 0 keeps 4 (its synthesis is slower at 8).
+adjoint), on an AMD Zen 5 workstation: built for AVX-512 (`x86-64-v4`, e.g. `pixi run
+build-native` on such a machine) 0.85 / 0.87 for spin 2 and 0.81 / 0.87 for spin 0; with
+AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.03 / 1.05 and 0.97 / 0.88. On an
+Intel i7-14700 with AVX2, measured before the fused path: 1.05–1.09 / 1.00–1.02 and
+0.91–0.97 / 0.89–0.92. AVX2 keeps the kernels' hot loops within its 16 vector registers
+(smaller register groups than on arm64; `native/src/legendre_kernels.inc`). With AVX-512
+the spin-s kernels and the fused spin-0 synthesis use 8-double vectors: the synthesis of
+one spin-0 map takes 0.89–0.98x the time it takes at 4, with the same output (Zen 5, one
+thread, nside 512 and 1024, off-grid lmax 2000). The rest of spin 0 keeps 4: at 8 its
+fused adjoint is 2.2x slower and its buffered forms up to 1.17x. A block holds 32 rings
+at 8 doubles; blocks of 16, which reach the ready phase sooner near the poles, measured
+slower everywhere, the polar caps included (spin 2, 1.0–1.4x).
 
 Compile and first call do not grow with nside, since the program is the same few kernel
 calls: at nside 1024 / lmax 1536 the first call (trace, compile and run) takes 0.17–0.44

@@ -463,7 +463,9 @@ def test_fused_synthesis_matches_buffered_and_jax(monkeypatch, name, make_x, lma
         assert not np.any(fused)
         return
     assert np.all(np.isfinite(fused))
-    assert _rel(fused, buffered) <= FUSED_TOL
+    # bitwise: each ring's sums take the same steps in the same order in both forms (with
+    # AVX-512 also across vector widths: the fused spin-0 synthesis runs at 8 doubles)
+    np.testing.assert_array_equal(fused, buffered)
     assert _rel(fused, want) <= CONTRACT_TOL
 
 

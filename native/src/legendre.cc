@@ -278,13 +278,15 @@ inline bool sorted_polar_first(const double* x, int64_t T) {
   return true;
 }
 
-// Vector widths of the kernels, per spin: doubles per vector, 2 on arm64 NEON and 4 with AVX2
-// for every spin; with AVX-512, 8 for spin s != 0 and 4 for spin 0 (whose synthesis is slower
-// at 8 on Zen 5: its recursion gains nothing and its contraction loses, while the spin-s
-// contraction gains). -DJHT_LEG_VW forces one width for both (tuning).
+// Vector widths of the kernels: doubles per vector, 2 on arm64 NEON and 4 with AVX2 for every
+// spin; with AVX-512, 8 (JHT_LEG_VWS) for spin s != 0 and for the fused spin-0 synthesis, 4
+// (JHT_LEG_VW0) for the rest of spin 0 (on Zen 5, one thread: at 8 the fused spin-0 adjoint is
+// 2.2x slower and the buffered forms 1.0-1.17x; the fused synthesis 0.89-0.98x). -DJHT_LEG_VW
+// forces one width for all; -DJHT_LEG_VW0=a -DJHT_LEG_VWS=b sets the two (tuning, tests).
 #if defined(JHT_LEG_VW)
 #define JHT_LEG_VW0 JHT_LEG_VW
 #define JHT_LEG_VWS JHT_LEG_VW
+#elif defined(JHT_LEG_VW0) && defined(JHT_LEG_VWS)
 #elif defined(__AVX512F__)
 #define JHT_LEG_VW0 4
 #define JHT_LEG_VWS 8
@@ -375,8 +377,10 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   auto* o = reinterpret_cast<double*>(out->typed_data());
   const double* xv = x.typed_data();
   const RingLogs rl(xv, sh.T);
-  auto* synth_m_fn = spin == 0 ? &spin0::synth_m : &spins::synth_m;
   const bool fused = use_fused(sh.B, spin, false);
+  // spin 0 at the spin-s width when fused (see the vector widths above); bitwise the same
+  // output, as each ring's sums take the same steps in the same order at either width
+  auto* synth_m_fn = spin == 0 && !fused ? &spin0::synth_m : &spins::synth_m;
   parallel_for(pool, sh.M, [&](int64_t m) { synth_m_fn(sd, sh, m, xv, rl, c, o, fused); });
   return ffi::Error::Success();
 }

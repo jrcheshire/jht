@@ -22,9 +22,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   passes, which share the recursion. A batch and a loop
   of single maps now agree to rounding rather than bitwise (spin-s adjoint).
 - The native Legendre kernels fit their hot loops to the vector registers of each ISA (16
-  with AVX2, 32 on arm64 and with AVX-512); built for AVX-512, the spin-1-3 kernels use
-  8-double vectors (spin 0 keeps 4). On one thread at nside 512 the on-grid transforms take
-  0.87-1.09x ducc0's time on x86-64 (AVX2 and AVX-512 builds).
+  with AVX2, 32 on arm64 and with AVX-512); built for AVX-512, the spin-1-3 kernels and the
+  fused spin-0 synthesis use 8-double vectors (the rest of spin 0 keeps 4). On one thread
+  at nside 512 the on-grid transforms take 0.81-0.87x ducc0's time with AVX-512 and
+  0.88-1.05x with AVX2 on an AMD Zen 5 (0.89-1.09x with AVX2 on an Intel i7-14700).
 - **Native CPU kernel for the off-grid grid stage** (`native/src/sphere_grid.cc`): from
   the Legendre kernel's output to the oversampled grid (north / south assembly, theta and
   phi passes) and back, multi-threaded, in place of XLA's single-threaded copies and 2-D
