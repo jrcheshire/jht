@@ -8,7 +8,9 @@ Kinds (spin 0 unless ``--spins``):
 * ``ring`` / ``ring_adj``: the ring stage alone, synthesis / adjoint: the primitive
   (``jht._native_ring``: native kernels) against the JAX ring stage at ``--fft-mode``;
 * ``synthesis`` / ``adjoint``: the whole ``jht.synthesis`` / ``jht.adjoint_synthesis`` under
-  ``set_backend("auto")`` and ``("jax")``.
+  ``set_backend("auto")`` and ``("jax")``;
+* ``offgrid`` / ``offgrid_adj``: ``jht.synthesis_general`` / ``adjoint_synthesis_general`` at
+  ``--npts`` random points, same lmax, both backends.
 
 ``peak_gb`` is the device's peak memory in use so far in the process (where reported): run one
 nside per process for per-size peaks.
@@ -59,7 +61,7 @@ def _rand(rng, shape):
     return jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
 
 
-def cases(kind, nside, spin, batch, fft_mode, rng):
+def cases(kind, nside, spin, batch, fft_mode, rng, npts=10**6):
     """(path, jitted fn, args) for one case."""
     lmax = 3 * nside // 2 - 1 if nside > 1 else 1
     if kind == "contraction":
@@ -100,6 +102,24 @@ def cases(kind, nside, spin, batch, fft_mode, rng):
             # a fresh jit, traced at its first call (in _time) while this backend is set
             yield path, jax.jit(jax.vmap(op)), (x,)
         jht.set_backend("auto")
+    elif kind in ("offgrid", "offgrid_adj"):
+        loc = jnp.asarray(np.stack([np.arccos(rng.uniform(-1, 1, npts)),
+                                    rng.uniform(0, 2 * np.pi, npts)], axis=1))
+        if kind == "offgrid":
+            shape = (batch, alm_size(lmax)) if spin == 0 else (batch, 2, alm_size(lmax))
+            x = _rand(rng, shape)
+
+            def op(a):
+                return jht.synthesis_general(a, loc, spin=spin, lmax=lmax)
+        else:
+            x = jnp.asarray(rng.standard_normal((batch, npts) if spin == 0 else (batch, 2, npts)))
+
+            def op(f):
+                return jht.adjoint_synthesis_general(f, loc, spin=spin, lmax=lmax)
+        for path, backend in (("native", "auto"), ("jax", "jax")):
+            jht.set_backend(backend)
+            yield path, jax.jit(jax.vmap(op)), (x,)
+        jht.set_backend("auto")
     else:
         raise ValueError(kind)
 
@@ -112,6 +132,7 @@ def main():
     ap.add_argument("--spins", nargs="+", type=int, default=[0])
     ap.add_argument("--batch", nargs="+", type=int, default=[1])
     ap.add_argument("--reps", type=int, default=10)
+    ap.add_argument("--npts", type=int, default=10**6, help="points of the off-grid kinds")
     ap.add_argument("--fft-mode", default="looped", choices=["looped", "unrolled"])
     ap.add_argument("--paths", nargs="+", default=["native", "jax"], choices=["native", "jax"],
                     help="paths to time (e.g. native only: the JAX path on CPU at large nside)")
@@ -124,7 +145,8 @@ def main():
         for nside in args.nside:
             for spin in args.spins:
                 for batch in args.batch:
-                    for path, fn, fargs in cases(kind, nside, spin, batch, args.fft_mode, rng):
+                    for path, fn, fargs in cases(kind, nside, spin, batch, args.fft_mode, rng,
+                                                     args.npts):
                         if path not in args.paths:
                             continue
                         rec = dict(kind=kind, nside=nside, lmax=3 * nside // 2 - 1, spin=spin,
