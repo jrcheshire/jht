@@ -509,10 +509,7 @@ def _point_weights(points: PreparedPoints, plan: NufftPlan, loc):
     ``loc``); without, the stored weights are used.
     """
     if loc is None:
-        if not points.stores_weights:
-            raise ValueError(
-                "loc is required: these points were prepared without store_weights=True"
-            )
+        _require_stored(points)
         return points.wk, points.wm, None
     x, y, ok = _point_loc(points, plan, loc)
     return _prepared_weights(points, plan, x, y) + (ok,)
@@ -525,9 +522,16 @@ def _prepared_weights(points: PreparedPoints, plan: NufftPlan, x, y):
     return wk, wm
 
 
-def _native_prepared(what: str, plan: NufftPlan, data, loc) -> bool:
+def _require_stored(points: PreparedPoints) -> None:
+    """A call without ``loc`` needs stored weights (an input error under any backend)."""
+    if not points.stores_weights:
+        raise ValueError("loc is required: these points were prepared without store_weights=True")
+
+
+def _native_prepared(what: str, points: PreparedPoints, plan: NufftPlan, data, loc) -> bool:
     """Whether a prepared-point call takes the native branch: it needs ``loc``."""
     if loc is None:
+        _require_stored(points)
         _backend.refuse(f"{what} without loc (stored weights)")
         return False
     return _backend.use_native(what, plan, data, jnp.asarray(loc))
@@ -586,7 +590,7 @@ def grid_to_points(grid, points: PreparedPoints, loc=None, *, spin: int = 0):
     """
     plan = _check_points(points)
     grid = _check_grid(grid, plan, spin)
-    if _native_prepared("grid_to_points", plan, grid, loc):
+    if _native_prepared("grid_to_points", points, plan, grid, loc):
         from . import _native
 
         x, y, ok = _point_loc(points, plan, loc)
@@ -619,7 +623,7 @@ def points_to_grid(field, points: PreparedPoints, loc=None, *, spin: int = 0):
     if field.shape != expect:
         raise ValueError(f"field shape {field.shape} != expected {expect}")
     v = field if spin == 0 else field[0] + 1j * field[1]
-    if _native_prepared("points_to_grid", plan, v, loc):
+    if _native_prepared("points_to_grid", points, plan, v, loc):
         from . import _native
 
         x, y, ok = _point_loc(points, plan, loc)
