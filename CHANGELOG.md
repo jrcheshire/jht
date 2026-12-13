@@ -17,9 +17,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with AVX2, 32 on arm64 and with AVX-512); built for AVX-512, the spin-1-3 kernels use
   8-double vectors (spin 0 keeps 4). On one thread at nside 512 the on-grid transforms take
   0.87-1.09x ducc0's time on x86-64 (AVX2 and AVX-512 builds).
-- Native CPU kernels for the NUFFT's step between the 2D Fourier modes and the
-  oversampled grid (kernel deconvolution and zero padding, in both directions), which
-  XLA's gather runs on one thread; agree with the JAX path to ~2e-16.
+- **Native CPU kernel for the off-grid grid stage** (`native/src/sphere_grid.cc`): from
+  the Legendre kernel's output to the oversampled grid (north / south assembly, theta and
+  phi passes) and back, multi-threaded, in place of XLA's single-threaded copies and 2-D
+  FFT. Agrees with the JAX implementation to ~6e-16. With it, on a 16-core Apple M4 Max
+  (1e5-1e6 points, 16 threads), `synthesis_general` / `adjoint_synthesis_general` take
+  1.4-1.6x / 1.5-1.9x ducc0's time at lmax 1000 and 1.5-2.0x / 1.8-2.1x at lmax 2000; at
+  lmax 256, 0.65-1.3x.
 - `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; native on CPU when
   installed and applicable), `"jax"`, `"native"`. Off CPU the JAX implementation runs.
 - The kernels ship as the optional package `jaxht-native` (`pip install "jaxht[native]"`,
@@ -45,11 +49,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `native/third_party/pocketfft/`); `jaxht-native` is licensed MIT AND BSD-3-Clause.
 
 ### Changed
-- Off-grid harmonic stage: the DFS θ FFT runs along the last axis of an `(m, θ)` array
-  (XLA's CPU FFT along a leading axis transposes around the transform, 4-20x the time),
-  and the south reflection is built by slices instead of a scatter. Results unchanged
-  (bitwise); the point-independent stage (`sky_to_grid` / `grid_to_sky`) is 9-17% faster
-  at lmax 1000-2000 on a 16-core Apple M4 Max.
+- **The off-grid grid covers θ in [0, π] only.** The oversampled NUFFT grid holds the θ
+  rows over `[0, π]` plus a margin past each pole (`offgrid_grid_shape(lmax, epsilon)` is
+  now `(nk/2 + W + 2, nm)`, half the rows of the double-Fourier-sphere torus) and is built
+  by separable θ and φ passes (FFT, kernel deconvolution, zero padding, inverse FFT per m,
+  then an inverse FFT per row, real for spin 0) instead of a 2-D FFT of the zero-padded
+  torus. Grid memory halves for spin > 0 and quarters for spin 0 (lmax 2000: 1.06 GB ->
+  0.53 / 0.27 GB). Results change at the rounding level. Grids and prepared point sets
+  from earlier versions do not carry over: prepare the points again.
+- **θ must lie in [0, π]** in the off-grid transforms and `prepare_points` (up to one
+  oversampled grid cell beyond a pole). A concrete `loc` outside raises `ValueError`; a
+  traced one makes the whole output NaN. Earlier versions evaluated any θ on the torus
+  extension.
+- The native spread writes the grid rows each chunk of points owns directly and buffers
+  only the rows past them (no grid-sized buffers); its chunk count follows the point count
+  and the grid (32-256, was 16). Deterministic and independent of the thread count, as
+  before; at lmax 2000, spin 2 on 16 threads: 25 / 28 / 39 ms -> 11 / 15 / 26 ms at 1e4 /
+  1e5 / 1e6 points.
+- The JAX implementation reads a real grid through its complex cast: XLA's gather of a
+  real grid does not fuse into the stencil sum (it materializes `(N, W, W)`); the complex
+  gather does, ~5x faster.
 - **Requires jax >= 0.12.1 and Python >= 3.12** (jax 0.12.1's own floor). The
   `jaxht-native` wheels are built against jax 0.12.1: a native library built with newer
   FFI headers does not register under an older jaxlib.

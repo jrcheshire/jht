@@ -3,8 +3,8 @@
 Some kernels have a compiled CPU implementation (``jht._native``, built from
 ``native/``) next to the JAX one: the Legendre contraction and the ring stage (per-ring
 FFTs and assembly) of the on-grid transforms (``synthesis``, ``adjoint_synthesis`` and
-everything built on them), the Legendre contraction of the off-grid harmonic stage, and
-the off-grid stencil read and its transpose (``synthesis_general``,
+everything built on them), the Legendre contraction and the grid stage (theta and phi
+passes) of the off-grid transforms, and the off-grid stencil read and its transpose (``synthesis_general``,
 ``adjoint_synthesis_general``, ``grid_to_points``, ``points_to_grid`` and their real-DOF
 wrappers). :func:`set_backend` chooses between them; on other platforms (GPU) the JAX
 implementation always runs.
@@ -103,8 +103,8 @@ def use_native_legendre(what: str) -> bool:
 
 
 def use_native_grid(what: str, data) -> bool:
-    """Whether the NUFFT's mode <-> grid step of ``what`` takes the native CPU branch: the
-    kernels are available, float64 is enabled and ``data`` is complex128 or float64. Under
+    """Whether the off-grid grid stage of ``what`` takes the native CPU branch: the kernels
+    are available, float64 is enabled and ``data`` is complex128 or float64. Under
     ``"native"``, raises where it cannot."""
     if not use_native_legendre(what):
         return False

@@ -24,14 +24,15 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `_azimuth.py` | per-ring azimuthal FFTs (unrolled, or the looped/chirp-z mode for O(1) compiled kernels) |
 | `_analysis.py`, `weights.py` | `analysis` / `map2alm` (ring quadrature weights + Jacobi iteration), `bare_analysis` |
 | `diff.py` | real-DOF transforms (`synthesis_real`, `analysis_real`, …), `bandpower`, reverse-only `*_vjp` |
-| `offgrid.py`, `_nufft.py` | `synthesis_general` / `adjoint_synthesis_general` at arbitrary pointings (spin 0–3); the two-stage form on prepared point sets (`prepare_points`, `sky_to_grid` / `grid_to_sky`, `grid_to_points` / `points_to_grid`) |
+| `offgrid.py`, `_nufft.py` | `synthesis_general` / `adjoint_synthesis_general` at arbitrary pointings (spin 0–3); the grid over theta in [0, pi] plus margins, built by theta and phi passes; the two-stage form on prepared point sets (`prepare_points`, `sky_to_grid` / `grid_to_sky`, `grid_to_points` / `points_to_grid`) |
 | `masked.py` | `pseudo_alm`, `deconvolve`, `wiener`, `constrained_realization`, `wiener_preconditioner`, `SolveInfo` |
 | `_cache.py` | opt-in persistent compilation cache |
 | `_backend.py` | `set_backend` / `get_backend`: JAX or native CPU kernels, decided at trace time |
-| `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread and the NUFFT mode <-> grid step (deconvolution, zero padding): FFI primitives with derivative, transpose and batching rules; kernel polynomial fits; loads and registers every FFI target |
+| `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread (periodic or theta-windowed grid): FFI primitives with derivative, transpose and batching rules; kernel polynomial fits; loads and registers every FFI target |
+| `_native_grid.py`, `native/src/sphere_grid.cc` | native off-grid grid stage: Legendre output <-> oversampled grid (north / south assembly, theta and phi passes, pocketfft) and its transpose; real-linear primitives whose non-CPU lowering is `offgrid._legs_to_grid_jax` / `_grid_to_legs_jax` |
 | `_native_legendre.py`, `native/src/legendre.cc`, `legendre_kernels.inc` | native half-grid Legendre / Wigner-d contraction (on-grid spin 0/2, off-grid harmonic stage spin 0–3); dispatch via `platform_dependent`; the `.inc` holds the vector-width-dependent kernels, compiled once per width (AVX-512: 4 doubles for spin 0, 8 for spin s) |
 | `_native_ring.py`, `native/src/ring.cc` | native on-grid ring stage (assembly, exact phase, m-fold, per-ring FFTs); real-linear primitives whose non-CPU lowering is `healpix._ring_stage` |
-| `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` |
+| `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` and `sphere_grid.cc` |
 
 Docs: `docs/design.md` (design, conventions, differentiability), `docs/accuracy.md`
 (the accuracy contract and the measured HEALPix floor), `docs/masked.md`,
@@ -75,7 +76,8 @@ operator seam a downstream depends on).
   `JHT_NATIVE_LIB`). With them built, the test tasks run the native path under `"auto"`;
   `pixi run test-fast-jax` runs the fast subset on the JAX implementation
   (`JHT_TEST_BACKEND`, `tests/conftest.py`). Build `offgrid.cc` with `-ffp-contract=off`
-  (the stencil base must round as in jht); `legendre.cc` and `ring.cc` contract freely.
+  (the stencil base must round as in jht); `legendre.cc`, `ring.cc` and `sphere_grid.cc`
+  contract freely.
 - Runtime dependencies are `jax` + `numpy` only; healpy / ducc0 are test oracles in
   the pixi env, never `[project.dependencies]`.
 - GPU env: `pixi run -e gpu ...` on an NVIDIA machine (see `docs/gpu.md`).

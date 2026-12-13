@@ -178,8 +178,12 @@ implementation runs.
   ring length cached for the process (≈ 2·nside² complex values at the largest nside
   used). Tasks are blocks of 8 adjacent rings, so spectra are read and written in
   contiguous runs. `set_azimuth_fft_mode` / `set_cap_chunk` do not apply.
-- **Off-grid stencil and NUFFT grid step** (`native/src/offgrid.cc`, `jht._native`):
-  `docs/offgrid.md`.
+- **Off-grid stencil and grid stage** (`native/src/offgrid.cc`, `jht._native`;
+  `native/src/sphere_grid.cc`, `jht._native_grid`): the stencil read / spread, and the
+  path between the Legendre output and the oversampled grid (north / south assembly, θ and
+  φ passes; pocketfft); `docs/offgrid.md`. The grid stage is real-linear and its two
+  primitives are each other's transposes in the pairing Re Σ conj(x)·y, so in JAX's pairing
+  transpose(synth)(c) = conj(adj(conj c)) and vice versa.
 
 Each kernel is a linear JAX primitive with JVP (the primitive on the tangent), transpose
 and batching rules; a `vmap` batch is one call. The contraction's synthesis and adjoint

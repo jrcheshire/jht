@@ -204,12 +204,41 @@ traced function.
 Ring weights and the accuracy matrix are in `docs/accuracy.md`; partial-sky analysis in
 `docs/masked.md`.
 
-## Off-grid stencil step (CPU)
+## Off-grid transforms (CPU)
 
-The off-grid transforms (`docs/offgrid.md`) cost a point-independent half (Legendre
-step + DFS + FFTs: 84 ms forward, 92 ms transposed at lmax 256, spin 2) plus a stencil
-step per point. Stencil step, ns per point, positions and values in, kernel weights
-computed in the call (`pixi run python scripts/bench_offgrid_spread.py`; M4 Max, 12
+The off-grid transforms (`docs/offgrid.md`) cost a point-independent half (`sky_to_grid`
+/ `grid_to_sky`: the Legendre step and the grid's θ and φ passes) plus a stencil step per
+point.
+
+**Against ducc0**, native kernels, ε = 1e-10, uniform points, ms (`pixi run python
+scripts/bench_offgrid_vs_ducc.py`; M4 Max, 16 threads, jax 0.12.1, ducc0 at the same thread
+count):
+
+| lmax | points | spin | synthesis jht / ducc0 | adjoint jht / ducc0 |
+|---|---:|---|---:|---:|
+| 256 | 1e5 | 0 | 1.5 / 1.7 | 1.8 / 2.0 |
+| 256 | 1e5 | 2 | 1.7 / 2.7 | 2.3 / 3.0 |
+| 256 | 1e6 | 2 | 7.6 / 7.3 | 11.3 / 9.0 |
+| 1000 | 1e5 | 0 | 10.5 / 6.5 | 12.3 / 6.6 |
+| 1000 | 1e6 | 2 | 28.8 / 20.7 | 36.2 / 22.0 |
+| 2000 | 1e6 | 0 | 59.6 / 39.8 | 69.4 / 38.6 |
+| 2000 | 1e6 | 2 | 150.5 / 77.6 | 149.8 / 76.1 |
+
+One thread (1e5 points): 1.65–1.75x ducc0's time for the synthesis and 1.9–2.1x for the
+adjoint at lmax 1000–2000. The fields agree with ducc0's to 3e-12–2e-11 relative. Per
+stage at lmax 2000, spin 2, 16 threads (`scripts/profile_offgrid_stages.py`): Legendre step
+73 ms, θ and φ passes 39 ms (transposed 47), read of 1e6 points 9 ms, spread 26 ms. The Legendre
+contraction is the largest remaining difference: on this machine the native kernel takes
+1.3–1.6x ducc0's Legendre time (see "Native CPU kernels (on-grid)"; on x86-64 the on-grid
+transforms run at 0.87–1.09x ducc0's time on one thread).
+
+On macOS, a compiled program holding the Legendre output and the grid as temporaries
+(`synthesis_general`, or `sky_to_grid` followed by a read) takes ~87,000 minor page faults
+per call at lmax 2000, spin 2, about 35 ms; `sky_to_grid` alone, returning the grid, takes
+~200.
+
+**Stencil step.** ns per point, positions and values in, kernel weights computed in the
+call, JAX implementation (`pixi run python scripts/bench_offgrid_spread.py`; M4 Max, 12
 performance cores, jax 0.9.2, lmax 256, ε = 1e-10 so W = 14, spin 2 unless noted):
 
 | point set | per-cell scatter-add (reference) | per-point window (`adjoint_synthesis_general`) | grouped (`points_to_grid`, prepared) | grouped, stored weights |

@@ -58,7 +58,8 @@ def main():
     ap.add_argument("--eps", type=float, default=1e-10)
     a = ap.parse_args()
     assert _native.available(), "build the library first: pixi run bash native/build.sh"
-    plan = offgrid._prepare(a.lmax, 0, a.eps).nplan
+    p = offgrid._prepare(a.lmax, 0, a.eps)
+    plan = _nufft.nufft_plan(p.ntheta_d, 2 * a.lmax + 1, a.eps)  # the periodic grid
     print(f"jax {jax.__version__}  lmax {a.lmax}  grid {plan.nk}x{plan.nm}  W {plan.W}  "
           f"cpus {os.cpu_count()}  gate {TOL:g}")
     rng = np.random.default_rng(1)
