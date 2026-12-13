@@ -68,6 +68,10 @@ operator seam a downstream depends on).
 - Pixi: `pixi run test` (full suite), `pixi run test-fast` (excludes `slow`),
   `pixi run lint`, `pixi run typecheck`. Tests marked `heavy` exceed a hosted CI
   runner's memory and run locally only.
+- The fast subset is CI's gate (JAX path on a 4-core hosted runner, 35-minute job limit).
+  A new test puts one representative case per feature and convention in it; size and
+  variant sweeps (more spins, geometries, larger nside / lmax) are marked `slow` from
+  the start (`pytest.param(..., marks=pytest.mark.slow)`).
 - The suites run `-n auto` (one worker per core). Memory scales with the workers: the
   fast subset peaks at ~51 GB total over 16 workers (largest worker 5.4 GB). On smaller
   machines pass a count after the task, e.g. `pixi run test-fast -n 5` (it overrides

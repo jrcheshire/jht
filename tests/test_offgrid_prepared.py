@@ -356,7 +356,7 @@ def test_stages_vs_ducc(spin):
 # --------------------------------------------------------------------------- #
 # real-DOF stage wrappers
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("spin", SPINS)
+@pytest.mark.parametrize("spin", [0, pytest.param(1, marks=pytest.mark.slow), 2, pytest.param(3, marks=pytest.mark.slow)])
 def test_real_dof_stage_wrappers(spin):
     from jht.diff import grid_to_sky_real, sky_to_grid_real, synthesis_general_real
     from jht.masked import n_dof

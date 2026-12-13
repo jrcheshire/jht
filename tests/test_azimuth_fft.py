@@ -237,7 +237,7 @@ def test_mode_toggle_validation():
 # only FFT roundoff (XLA's CPU FFT pairs rows, and a paired row differs from the same row
 # transformed alone at the ulp level -- DISCREPANCIES.md), so the gate is IDENT_TOL.
 @pytest.mark.parametrize("spin", [0, 2])
-@pytest.mark.parametrize("nside,lmax", [(8, 12), (16, 24), (32, 40)])
+@pytest.mark.parametrize("nside,lmax", [(8, 12), (16, 24), pytest.param(32, 40, marks=pytest.mark.slow)])
 def test_cap_chunk_matches_one_ring_per_step(nside, lmax, spin):
     rng = np.random.default_rng(900 + nside + spin)
     npix = 12 * nside**2

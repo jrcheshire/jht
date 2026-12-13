@@ -57,7 +57,7 @@ def test_wrapper_equals_composition(spin):
     assert float(jnp.max(jnp.abs(got - ref))) == 0.0  # same call path -> bit-identical
 
 
-@pytest.mark.parametrize("spin", [0, 1, 2, 3])
+@pytest.mark.parametrize("spin", [0, pytest.param(1, marks=pytest.mark.slow), 2, pytest.param(3, marks=pytest.mark.slow)])
 def test_jacfwd_eq_jacrev(spin):
     x, loc = jnp.asarray(_rand_x(spin, 10 + spin)), _rand_loc(60, 200 + spin)
     f = lambda xx: synthesis_general_real(xx, loc, spin=spin, lmax=LMAX)  # noqa: E731
