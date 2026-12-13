@@ -22,9 +22,14 @@ import jax
 
 # (C symbol in the library, FFI target name it is registered under)
 _TARGETS = (("jht_cuda_legendre_lambda", "jht_legendre_lambda"),
-            ("jht_cuda_legendre_synth", "jht_legendre_synth"))
+            ("jht_cuda_legendre_synth", "jht_legendre_synth"),
+            ("jht_cuda_ring_pre_synth", "jht_ring_pre_synth"),
+            ("jht_cuda_ring_post_synth", "jht_ring_post_synth"),
+            ("jht_cuda_ring_pre_adjoint", "jht_ring_pre_adjoint"),
+            ("jht_cuda_ring_post_adjoint", "jht_ring_post_adjoint"))
 # (primitive kind, spin) pairs the kernels implement
-_COVERED = frozenset({("legendre_synth", 0)})
+_COVERED = frozenset({("legendre_synth", 0), ("ring_synth", 0), ("ring_synth", 2),
+                      ("ring_adjoint", 0), ("ring_adjoint", 2)})
 
 _state: dict[str, bool] = {}
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages

@@ -226,19 +226,21 @@ def _params(plan: NufftPlan) -> dict:
                 beta=float(plan.beta_k))
 
 
-def eager_rule(native_impl, jax_impl, gpu_ok=None):
+def eager_rule(native_impl, jax_impl, gpu_ok=None, gpu_impl=None):
     """Eager evaluation rule of a native primitive, choosing as its per-platform lowerings do
     under ``jit``: ``native_impl`` (the FFI call) when the first operand is on CPU and the CPU
-    kernels are loaded, or on a GPU and ``gpu_ok(**params)`` (the CUDA kernels cover the call);
-    ``jax_impl`` otherwise."""
+    kernels are loaded; on a GPU, ``gpu_impl`` (default ``native_impl``) when
+    ``gpu_ok(**params)`` (the CUDA kernels cover the call); ``jax_impl`` otherwise."""
 
     def impl(*args, **params):
         a = args[0]
         platform = (next(iter(a.devices())).platform if isinstance(a, jax.Array)
                     else _backend.default_platform())
-        native = ((platform == "cpu" and available())
-                  or (platform == "gpu" and gpu_ok is not None and gpu_ok(**params)))
-        return (native_impl if native else jax_impl)(*args, **params)
+        if platform == "cpu" and available():
+            return native_impl(*args, **params)
+        if platform == "gpu" and gpu_ok is not None and gpu_ok(**params):
+            return (gpu_impl or native_impl)(*args, **params)
+        return jax_impl(*args, **params)
 
     return impl
 
