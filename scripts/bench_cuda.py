@@ -113,6 +113,8 @@ def main():
     ap.add_argument("--batch", nargs="+", type=int, default=[1])
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--fft-mode", default="looped", choices=["looped", "unrolled"])
+    ap.add_argument("--paths", nargs="+", default=["native", "jax"], choices=["native", "jax"],
+                    help="paths to time (e.g. native only: the JAX path on CPU at large nside)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     jht.set_azimuth_fft_mode(args.fft_mode)
@@ -123,14 +125,21 @@ def main():
             for spin in args.spins:
                 for batch in args.batch:
                     for path, fn, fargs in cases(kind, nside, spin, batch, args.fft_mode, rng):
-                        first, best, med = _time(fn, fargs, args.reps)
-                        stats = dev.memory_stats() or {}
+                        if path not in args.paths:
+                            continue
                         rec = dict(kind=kind, nside=nside, lmax=3 * nside // 2 - 1, spin=spin,
-                                   batch=batch, path=path, first_s=round(first, 3),
-                                   best_ms=round(best, 3), median_ms=round(med, 3),
-                                   fft_mode=args.fft_mode, device=dev.device_kind,
-                                   platform=dev.platform, backend=jht.get_backend(),
-                                   peak_gb=round(stats.get("peak_bytes_in_use", 0) / 1e9, 2))
+                                   batch=batch, path=path, fft_mode=args.fft_mode,
+                                   device=dev.device_kind, platform=dev.platform,
+                                   backend=jht.get_backend())
+                        try:
+                            first, best, med = _time(fn, fargs, args.reps)
+                        except Exception as e:  # e.g. RESOURCE_EXHAUSTED: record, go on
+                            rec["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+                        else:
+                            rec.update(first_s=round(first, 3), best_ms=round(best, 3),
+                                       median_ms=round(med, 3))
+                        stats = dev.memory_stats() or {}
+                        rec["peak_gb"] = round(stats.get("peak_bytes_in_use", 0) / 1e9, 2)
                         print(json.dumps(rec), flush=True)
                         if args.out:
                             with open(args.out, "a") as fh:
