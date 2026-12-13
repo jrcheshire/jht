@@ -621,6 +621,20 @@ ffi::Error AdjointImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 5> V,
   return spin == 0 ? dispatch_adjoint<1>(stream, a, bt, r) : dispatch_adjoint<2>(stream, a, bt, r);
 }
 
+auto lambda_binding() {
+  return ffi::Ffi::Bind()
+      .Ctx<ffi::PlatformStream<cudaStream_t>>()
+      .Arg<ffi::Buffer<ffi::F64, 1>>()
+      .Arg<ffi::Buffer<ffi::S64, 1>>()
+      .Arg<SeedArg>()
+      .Arg<SeedArg>()
+      .Arg<PowArg>()
+      .Arg<PowArg>()
+      .Ret<ffi::Buffer<ffi::F64, 3>>()
+      .Attr<int64_t>("spin")
+      .Attr<int64_t>("lmax");
+}
+
 template <int RankIn, int RankOut>
 auto contract_binding() {
   return ffi::Ffi::Bind()
