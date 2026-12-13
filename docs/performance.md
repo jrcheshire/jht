@@ -79,25 +79,36 @@ native [--threads 1] --reps 20`):
 
 | nside | lmax | spin | threads | jht synth | jht adjoint | ducc0 synth | ducc0 adjoint |
 |------:|-----:|:----:|--------:|----------:|------------:|------------:|--------------:|
-| 128 | 192 | 0 | 16 | 0.34 | 0.39 | 0.38 | 0.37 |
-| 128 | 192 | 2 | 16 | 0.63 | 0.66 | 0.75 | 0.66 |
-| 512 | 768 | 0 | 16 | 6.0 | 6.5 | 5.0 | 4.6 |
-| 512 | 768 | 2 | 16 | 15.0 | 16.3 | 11.2 | 9.4 |
-| 128 | 192 | 0 | 1 | 1.9 | 1.9 | 1.6 | 1.5 |
-| 128 | 192 | 2 | 1 | 4.0 | 3.7 | 4.7 | 4.2 |
-| 512 | 768 | 0 | 1 | 68 | 71 | 52 | 45 |
-| 512 | 768 | 2 | 1 | 163 | 160 | 110 | 97 |
+| 128 | 192 | 0 | 16 | 0.32 | 0.40 | 0.33 | 0.33 |
+| 128 | 192 | 2 | 16 | 0.64 | 0.64 | 0.77 | 0.65 |
+| 512 | 768 | 0 | 16 | 5.1 | 5.4 | 4.9 | 4.6 |
+| 512 | 768 | 2 | 16 | 14.5 | 15.9 | 11.1 | 9.4 |
+| 128 | 192 | 0 | 1 | 1.8 | 1.8 | 1.8 | 1.6 |
+| 128 | 192 | 2 | 1 | 3.9 | 3.7 | 5.0 | 4.3 |
+| 512 | 768 | 0 | 1 | 61 | 61 | 55 | 48 |
+| 512 | 768 | 2 | 1 | 162 | 156 | 116 | 102 |
 
 16-thread times can vary by up to ~20% between processes (the 16 cores include
 efficiency cores). At nside 512 the contraction is most of the time (spin 2 at 16
-threads: 13 of 15–16 ms); the ring stage takes 2–3.5 ms there. Against ducc0's Legendre
+threads: 12.5 of 14.5–16 ms); the ring stage takes 2–3.5 ms there. Against ducc0's Legendre
 stage alone (`alm2leg` / `leg2alm`, also printed by the script), the contraction takes
-1.4–1.7x (spin 0) and 1.6–2.0x (spin 2) at nside 512. In this kernel the recursion and the
-contraction run as separate passes over a block of rings, which lets a batch of maps share
-one recursion; ducc0 fuses the two.
+1.1–1.3x (spin 0) and 1.6–1.9x (spin 2) at nside 512.
+
+The kernel works per order m on blocks of rings. Near the poles, where some values of a
+block are still below the floating-point range, it writes the recursion values into a
+buffer of 32 l and contracts the buffer. Once every value of the block is in range (most of
+the work), a single map runs fused: the rest of the l range with the recursion and the
+contraction together in registers, where the contraction's multiply-adds fill the time the
+recursion's dependent steps leave idle. On the M4 (one thread, nside 512, both forms timed
+in one process) this makes the contraction 1.25–1.35x faster at spin 0 and ~1.1x at spin 2
+than the two separate passes. A batch of maps keeps the
+separate passes, which share one recursion among its members: from two maps on that is
+faster (1.1–1.6x at 2–16 maps). Of the remaining spin-2 difference, part is work: ducc0
+leaves out the rings where an order's values are negligible, while this kernel computes
+them down to ~5e-91.
 
 On x86-64 (one thread, nside 512 / lmax 768, jht / ducc0 whole-transform time, synthesis /
-adjoint): with AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.00 / 1.01–1.02 for
+adjoint; measured before the fused path, which has not been timed on x86-64): with AVX2 (`x86-64-v3`, the `jaxht-native` wheel target) 1.00 / 1.01–1.02 for
 spin 2 and 0.91–0.94 / 0.93–0.94 for spin 0 on an AMD Zen 5 workstation, 1.05–1.09 /
 1.00–1.02 and 0.91–0.97 / 0.89–0.92 on an Intel i7-14700; built for AVX-512 (`x86-64-v4`, e.g. `pixi
 run build-native` on such a machine) 0.89 / 0.87 and 0.87 / 0.90 on the Zen 5. AVX2 keeps
@@ -229,8 +240,9 @@ adjoint at lmax 1000–2000. The fields agree with ducc0's to 3e-12–2e-11 rela
 stage at lmax 2000, spin 2, 16 threads (`scripts/profile_offgrid_stages.py`): Legendre step
 73 ms, θ and φ passes 39 ms (transposed 47), read of 1e6 points 9 ms, spread 26 ms. The Legendre
 contraction is the largest remaining difference: on this machine the native kernel takes
-1.3–1.6x ducc0's Legendre time (see "Native CPU kernels (on-grid)"; on x86-64 the on-grid
-transforms run at 0.87–1.09x ducc0's time on one thread).
+1.3x (spin 0) and 1.5–2.0x (spin 1–2) ducc0's Legendre time at lmax 2000 on 16 threads (see
+"Native CPU kernels (on-grid)"; on x86-64 the on-grid transforms ran at 0.87–1.09x ducc0's
+time on one thread).
 
 On macOS, a compiled program holding the Legendre output and the grid as temporaries
 (`synthesis_general`, or `sky_to_grid` followed by a read) takes ~87,000 minor page faults

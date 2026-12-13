@@ -33,6 +33,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 #include "pool.h"
@@ -250,8 +252,16 @@ auto lambda_binding() {
 //            out[1][0] = sum_l cm pref lambda-        (Fm north)
 //            out[1][1] = sum_l par cm pref lambda+    (Fm south, before (-1)^m)
 // The adjoint is the exact transpose: from V with the layout of out to b[ch][l]. As in jht,
-// synthesis multiplies the coefficients by pref_l and the adjoint the ring sums. Each order m is one task and owns its rows of the output,
-// so results do not depend on the thread count.
+// synthesis multiplies the coefficients by pref_l and the adjoint the ring sums. Each order m is
+// one task and owns its rows of the output, so results do not depend on the thread count.
+//
+// Per order m the rings go in blocks; a block runs silent (no value in range), checked (some
+// lanes below range) and ready (all in range) phases. The silent and checked phases write the
+// recursion values into a buffer of 32 l, then contract it. In the ready phase, which carries
+// most of the work, one map (B = 1) runs fused: the rest of the l range with the recursion and
+// the contraction together in registers (the recursion's step latency hides the contraction's
+// multiply-adds), M4 nside 512, one thread: 1.25-1.35x faster at spin 0, ~1.1x at spin 2. A
+// batch stays buffered there, its members sharing one recursion.
 // --------------------------------------------------------------------------- //
 struct Shape {
   int64_t B, nch, M, L1, T, spin, lmax;
@@ -299,6 +309,27 @@ constexpr int kVW = JHT_LEG_VWS;
 namespace spins = spin0;
 #endif
 
+// Whether a ready block's remaining l run fused (recursion and contraction in registers) or
+// buffered (recursion into the lambda buffer, then the contraction), legendre_kernels.inc.
+// $JHT_NATIVE_LEGENDRE_KERNEL = fused | buffered forces one (tests, benchmarks; read per call).
+enum class Kernel { kAuto, kFused, kBuffered };
+
+inline Kernel kernel_choice() {
+  const char* e = std::getenv("JHT_NATIVE_LEGENDRE_KERNEL");
+  if (e == nullptr) return Kernel::kAuto;
+  const std::string v(e);
+  if (v == "fused") return Kernel::kFused;
+  if (v == "buffered") return Kernel::kBuffered;
+  return Kernel::kAuto;
+}
+
+// By default fused for one map: a batch shares one recursion in the buffered form, which is
+// faster from two maps on (M4: 1.1-1.6x at 2-16 maps).
+inline bool use_fused(int64_t B) {
+  const Kernel k = kernel_choice();
+  return k == Kernel::kFused || (k == Kernel::kAuto && B == 1);
+}
+
 using SeedArg = ffi::Buffer<ffi::F64, 1>;
 using PowArg = ffi::Buffer<ffi::S64, 1>;
 
@@ -332,7 +363,8 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   const double* xv = x.typed_data();
   const RingLogs rl(xv, sh.T);
   auto* synth_m_fn = spin == 0 ? &spin0::synth_m : &spins::synth_m;
-  parallel_for(pool, sh.M, [&](int64_t m) { synth_m_fn(sd, sh, m, xv, rl, c, o); });
+  const bool fused = use_fused(sh.B);
+  parallel_for(pool, sh.M, [&](int64_t m) { synth_m_fn(sd, sh, m, xv, rl, c, o, fused); });
   return ffi::Error::Success();
 }
 
@@ -358,7 +390,8 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const double* xv = x.typed_data();
   const RingLogs rl(xv, sh.T);
   auto* adjoint_m_fn = spin == 0 ? &spin0::adjoint_m : &spins::adjoint_m;
-  parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m_fn(sd, sh, m, xv, rl, v, o); });
+  const bool fused = use_fused(sh.B);
+  parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m_fn(sd, sh, m, xv, rl, v, o, fused); });
   return ffi::Error::Success();
 }
 

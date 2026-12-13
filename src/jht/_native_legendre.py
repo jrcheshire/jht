@@ -10,9 +10,9 @@ tables (``lam``).
 
 Two primitives carry the native kernels, ``synth_p`` (coefficients ``(*batch, nch, M,
 L1)`` -> ``(*batch, nch, 2, M, T)``) and ``adj_p`` (its exact transpose); both are linear,
-with JVP, transpose and batching rules (a batch is one kernel call, the recursion shared by
-all its members). :func:`lambda_table` evaluates the recursion alone, for tests. The library
-is loaded and registered by :mod:`jht._native`.
+with JVP, transpose and batching rules (one map runs the kernels' fused path; a batch is one
+kernel call, the recursion shared by all its members). :func:`lambda_table` evaluates the
+recursion alone, for tests. The library is loaded and registered by :mod:`jht._native`.
 """
 
 from __future__ import annotations

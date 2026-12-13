@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (spread) the JAX implementation per point on CPU, on a par with ducc0; no
   `(Npts, W, W)` intermediates. Differentiable (first order in the points), batched under
   `vmap`, deterministic. Results agree with the JAX implementation to ~1e-14.
+- The native Legendre kernels contract a single map fused: once a block of rings is in
+  floating-point range, the recursion and the contraction run together in registers. On a
+  16-core Apple M4 Max at nside 512 (one thread) the contraction is 1.25-1.35x faster at
+  spin 0 and ~1.1x at spin 2. Batches keep the separate passes, which share the recursion. A batch and a loop
+  of single maps now agree to rounding rather than bitwise (spin-s adjoint).
 - The native Legendre kernels fit their hot loops to the vector registers of each ISA (16
   with AVX2, 32 on arm64 and with AVX-512); built for AVX-512, the spin-1-3 kernels use
   8-double vectors (spin 0 keeps 4). On one thread at nside 512 the on-grid transforms take

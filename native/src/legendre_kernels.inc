@@ -238,8 +238,11 @@ inline int fill_checked(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam
 // Fill lam[j] for l0 + j, j < nl (l0 >= lmin; at lmin the block is started): ready blocks by
 // fill_ready, others by fill_checked, rescaling at each overflow. Returns whether any value
 // counted.
+// With `filled`, it stops once the block is ready (for the fused kernels to take over) and
+// sets *filled to the count of values written.
 inline bool fill(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const double* x,
-                 const RingLogs& rl, int64_t t0, int n, int64_t l0, int nl, Block& bk, Lam& lam) {
+                 const RingLogs& rl, int64_t t0, int n, int64_t l0, int nl, Block& bk, Lam& lam,
+                 int* filled = nullptr) {
   bool counted = false;
   int j = 0;
   if (l0 == c.lmin) {
@@ -267,6 +270,10 @@ inline bool fill(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const d
     counted = counted || !bk.silent;
     ++j;
   }
+  if (filled != nullptr) {
+    *filled = j;
+    return counted || (j < nl && bk.ready);
+  }
   if (j < nl) {
     fill_ready(c, l0 + j, nl - j, bk, lam + j);
     counted = true;
@@ -278,7 +285,16 @@ inline bool fill(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const d
 // are ready. Returns whether any value counted.
 inline bool fill_pair(const Seeds* sd, const Coeffs& cp, const Coeffs& cm, int64_t m, int64_t s,
                       const double* x, const RingLogs& rl, int64_t t0, int n, int64_t l0, int nl,
-                      Block& bp, Block& bm, Lam& lp, Lam& lm) {
+                      Block& bp, Block& bm, Lam& lp, Lam& lm, int* filled = nullptr) {
+  if (filled != nullptr) {  // stop once both are ready, at the same l
+    int jp, jm;
+    bool counted = fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp, &jp);
+    counted = fill(sd[1], cm, m, -s, x, rl, t0, n, l0, nl, bm, lm, &jm) || counted;
+    if (jp < jm) fill_ready(cp, l0 + jp, jm - jp, bp, lp + jp);
+    if (jm < jp) fill_ready(cm, l0 + jm, jp - jm, bm, lm + jm);
+    *filled = std::max(jp, jm);
+    return counted;
+  }
   if (kPairTogether && l0 > cp.lmin && bp.ready && bm.ready) {
     fill_ready2(cp, l0, nl, bp, bm, lp, lm);
     return true;
@@ -287,10 +303,136 @@ inline bool fill_pair(const Seeds* sd, const Coeffs& cp, const Coeffs& cm, int64
   return fill(sd[1], cm, m, -s, x, rl, t0, n, l0, nl, bm, lm) || counted;
 }
 
+// Fused synthesis of spin 0 for G ring vectors (g .. g + G - 1) of a ready block, from l to
+// lmax: the recursion steps of fill_ready with each value contracted at once, state and sums
+// in registers. a holds the block's sums [even re, even im, odd re, odd im][N]; c the
+// coefficients times pref (l, re/im). The block's state is not changed.
+template <int G>
+inline void fused_synth0(const Coeffs& cf, int64_t l, int64_t lmax, const Block& bk, int g,
+                         const double* c, vd* a) {
+  constexpr int N = kNV;
+  vd x[G], p[G], q[G], r0[G], i0[G], r1[G], i1[G];
+  const int o0 = l & 1 ? 2 : 0, o1 = 2 - o0;  // slot 0: the parity of l; slot 1: the other
+  for (int k = 0; k < G; ++k) {
+    x[k] = bk.x[g + k];
+    p[k] = bk.p[g + k];
+    q[k] = bk.q[g + k];
+    r0[k] = a[o0 * N + g + k];
+    i0[k] = a[(o0 + 1) * N + g + k];
+    r1[k] = a[o1 * N + g + k];
+    i1[k] = a[(o1 + 1) * N + g + k];
+  }
+  const double* al = cf.alpha.data();
+  const double* be = cf.beta.data();
+  for (; l + 1 <= lmax; l += 2) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]), a1 = splat(al[l + 1]), b1 = splat(be[l + 1]);
+    const vd cr0 = splat(c[2 * l]), ci0 = splat(c[2 * l + 1]);
+    const vd cr1 = splat(c[2 * l + 2]), ci1 = splat(c[2 * l + 3]);
+    for (int k = 0; k < G; ++k) {
+      q[k] += (a0 * x[k] + b0) * p[k];  // the value at l
+      r0[k] += cr0 * q[k];
+      i0[k] += ci0 * q[k];
+      p[k] += (a1 * x[k] + b1) * q[k];  // at l + 1
+      r1[k] += cr1 * p[k];
+      i1[k] += ci1 * p[k];
+    }
+  }
+  if (l <= lmax) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]);
+    const vd cr0 = splat(c[2 * l]), ci0 = splat(c[2 * l + 1]);
+    for (int k = 0; k < G; ++k) {
+      const vd r = q[k] + (a0 * x[k] + b0) * p[k];
+      r0[k] += cr0 * r;
+      i0[k] += ci0 * r;
+    }
+  }
+  for (int k = 0; k < G; ++k) {
+    a[o0 * N + g + k] = r0[k];
+    a[(o0 + 1) * N + g + k] = i0[k];
+    a[o1 * N + g + k] = r1[k];
+    a[(o1 + 1) * N + g + k] = i1[k];
+  }
+}
+
+// Fused synthesis of one recursion of a spin-s pair (cf: its coefficients, bk: its block) for G
+// ring vectors, from l to lmax, as fused_synth0: north sums (an: [re, im][N]) take cn (l,
+// re/im), south sums (as) take cps, the coefficients times (-1)^l.
+template <int G>
+inline void fused_synth_s(const Coeffs& cf, int64_t l, int64_t lmax, const Block& bk, int g,
+                          const double* cn, const double* cps, vd* an, vd* as) {
+  constexpr int N = kNV;
+  vd x[G], p[G], q[G], nr[G], ni[G], sr[G], si[G];
+  for (int k = 0; k < G; ++k) {
+    x[k] = bk.x[g + k];
+    p[k] = bk.p[g + k];
+    q[k] = bk.q[g + k];
+    nr[k] = an[g + k];
+    ni[k] = an[N + g + k];
+    sr[k] = as[g + k];
+    si[k] = as[N + g + k];
+  }
+  const double* al = cf.alpha.data();
+  const double* be = cf.beta.data();
+  for (; l + 1 <= lmax; l += 2) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]), a1 = splat(al[l + 1]), b1 = splat(be[l + 1]);
+    const vd nr0 = splat(cn[2 * l]), ni0 = splat(cn[2 * l + 1]);
+    const vd sr0 = splat(cps[2 * l]), si0 = splat(cps[2 * l + 1]);
+    const vd nr1 = splat(cn[2 * l + 2]), ni1 = splat(cn[2 * l + 3]);
+    const vd sr1 = splat(cps[2 * l + 2]), si1 = splat(cps[2 * l + 3]);
+    for (int k = 0; k < G; ++k) {
+      q[k] += (a0 * x[k] + b0) * p[k];  // the value at l
+      nr[k] += nr0 * q[k];
+      ni[k] += ni0 * q[k];
+      sr[k] += sr0 * q[k];
+      si[k] += si0 * q[k];
+      p[k] += (a1 * x[k] + b1) * q[k];  // at l + 1
+      nr[k] += nr1 * p[k];
+      ni[k] += ni1 * p[k];
+      sr[k] += sr1 * p[k];
+      si[k] += si1 * p[k];
+    }
+  }
+  if (l <= lmax) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]);
+    const vd nr0 = splat(cn[2 * l]), ni0 = splat(cn[2 * l + 1]);
+    const vd sr0 = splat(cps[2 * l]), si0 = splat(cps[2 * l + 1]);
+    for (int k = 0; k < G; ++k) {
+      const vd r = q[k] + (a0 * x[k] + b0) * p[k];
+      nr[k] += nr0 * r;
+      ni[k] += ni0 * r;
+      sr[k] += sr0 * r;
+      si[k] += si0 * r;
+    }
+  }
+  for (int k = 0; k < G; ++k) {
+    an[g + k] = nr[k];
+    an[N + g + k] = ni[k];
+    as[g + k] = sr[k];
+    as[N + g + k] = si[k];
+  }
+}
+
+// Ring vectors per register group of the fused kernels (spin 0, spin s), overridable at build
+// time for tuning; a value larger than the block is cut to kNV.
+#ifdef JHT_LEG_FG0
+constexpr int kFusedG0 = JHT_LEG_FG0;
+#else
+constexpr int kFusedG0 = std::min(4, kNV);
+#endif
+#ifdef JHT_LEG_FGS
+constexpr int kFusedGS = JHT_LEG_FGS;
+#else
+constexpr int kFusedGS = std::min(4, kNV);
+#endif
+static_assert(kNV % kFusedG0 == 0 && kNV % kFusedGS == 0,
+              "kNV must be a multiple of the fused group sizes");
+
 // Synthesis of order m: coef (B, nch, M, L1) complex -> out (B, nch, 2, M, T) complex.
-// Spin 0 sums even and odd l apart (north = even + odd, south = even - odd).
+// Spin 0 sums even and odd l apart (north = even + odd, south = even - odd). With fused, a
+// block's l from where it is ready run fused (fused_synth0 / fused_synth_s): the same sums in
+// the same order, so the output is bitwise that of the buffered path.
 void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const RingLogs& rl,
-             const double* coef, double* out) {
+             const double* coef, double* out, bool fused) {
   const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
   Coeffs cp, cm;
   cp.build(m, s, sh.lmax);
@@ -310,6 +452,9 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
       d[2 * l + 1] = c[2 * l + 1] * cp.pref[l];
     }
   }
+  // spin s, fused: the same times (-1)^l, for the south sums
+  std::vector<double> csp(fused && s != 0 ? cs.size() : 0);
+  for (size_t i = 0; i < csp.size(); ++i) csp[i] = (i / 2) % L1 & 1 ? -cs[i] : cs[i];
   Lam lp, lm;
   bool rest_silent = false;
   for (int64_t t0 = ((T - 1) / K) * K; t0 >= 0; t0 -= K) {
@@ -317,10 +462,40 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
     std::fill(acc.begin(), acc.end(), vd{});
     Block bp, bm;
     bool any = false;
+    // fused: the ready block's values from lf to lmax, contracted in registers
+    auto run_fused = [&](int64_t lf) {
+      for (int64_t b = 0; b < B; ++b) {
+        vd* a = acc.data() + b * per_b;
+        if (s == 0) {
+          for (int g = 0; g < N; g += kFusedG0)
+            fused_synth0<kFusedG0>(cp, lf, sh.lmax, bp, g, cs.data() + 2 * b * L1, a);
+          continue;
+        }
+        // acc per b: [Fp north, Fp south, Fm north, Fm south][re/im][N]
+        const double* cpb = cs.data() + 2 * (b * 2 + 0) * L1;
+        const double* cmb = cs.data() + 2 * (b * 2 + 1) * L1;
+        const double* cpp = csp.data() + 2 * (b * 2 + 0) * L1;
+        const double* cmp = csp.data() + 2 * (b * 2 + 1) * L1;
+        for (int g = 0; g < N; g += kFusedGS) {
+          fused_synth_s<kFusedGS>(cp, lf, sh.lmax, bp, g, cpb, cmp, a, a + 6 * N);  // +s
+          fused_synth_s<kFusedGS>(cm, lf, sh.lmax, bm, g, cmb, cpp, a + 4 * N, a + 2 * N);  // -s
+        }
+      }
+    };
     for (int64_t l0 = lmin; l0 <= sh.lmax && !rest_silent; l0 += kChunk) {
-      const int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
-      const bool counted = s == 0 ? fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp)
-                                  : fill_pair(sd, cp, cm, m, s, x, rl, t0, n, l0, nl, bp, bm, lp, lm);
+      int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
+      if (fused && l0 > lmin && bp.ready && (s == 0 || bm.ready)) {
+        run_fused(l0);
+        any = true;
+        break;
+      }
+      // fused: fill stops once the block is ready, at l0 + filled (>= 1)
+      int filled = nl;
+      int* fp = fused ? &filled : nullptr;
+      const bool counted = s == 0 ? fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp, fp)
+                                  : fill_pair(sd, cp, cm, m, s, x, rl, t0, n, l0, nl, bp, bm, lp, lm, fp);
+      const int64_t lf = filled < nl ? l0 + filled : -1;
+      nl = filled;
       if (!counted) continue;
       any = true;
       for (int64_t b = 0; b < B; ++b) {
@@ -430,6 +605,10 @@ void synth_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const
           }
         }
       }
+      if (lf >= 0) {
+        run_fused(lf);
+        break;
+      }
     }
     if (!any && sh.polar_first && lmin <= sh.lmax) rest_silent = true;
     for (int64_t b = 0; b < B; ++b) {
@@ -495,12 +674,151 @@ inline void adj_step_s(vd* a0, vd* a1, const vd* lp, const vd* lm, const vd (*w)
   a1[1] = mi;
 }
 
-// Adjoint of order m: V (B, nch, 2, M, T) complex -> out (B, nch, M, L1) complex. Spin 0
+// Fused adjoint of spin 0 for G ring vectors of a ready block, from l to lmax: the recursion
+// steps of fill_ready with each value contracted at once (as adj_step0), state and ring data
+// in registers. w: the block's ring data [k][N+S re, N+S im, N-S re, N-S im]; a: the sums (l,
+// re/im). The block's state is not changed.
+template <int G>
+inline void fused_adj0(const Coeffs& cf, int64_t l, int64_t lmax, const Block& bk, int g,
+                       const vd* w, vd* a) {
+  vd x[G], p[G], q[G], w0r[G], w0i[G], w1r[G], w1i[G];
+  const int o0 = l & 1 ? 2 : 0, o1 = 2 - o0;  // slot 0: the parity of l; slot 1: the other
+  for (int k = 0; k < G; ++k) {
+    x[k] = bk.x[g + k];
+    p[k] = bk.p[g + k];
+    q[k] = bk.q[g + k];
+    w0r[k] = w[(g + k) * 4 + o0];
+    w0i[k] = w[(g + k) * 4 + o0 + 1];
+    w1r[k] = w[(g + k) * 4 + o1];
+    w1i[k] = w[(g + k) * 4 + o1 + 1];
+  }
+  const double* al = cf.alpha.data();
+  const double* be = cf.beta.data();
+  for (; l + 1 <= lmax; l += 2) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]), a1 = splat(al[l + 1]), b1 = splat(be[l + 1]);
+    vd r0 = a[2 * l], i0 = a[2 * l + 1], r1 = a[2 * l + 2], i1 = a[2 * l + 3];
+    for (int k = 0; k < G; ++k) {
+      q[k] += (a0 * x[k] + b0) * p[k];  // the value at l
+      r0 += q[k] * w0r[k];
+      i0 += q[k] * w0i[k];
+    }
+    for (int k = 0; k < G; ++k) {
+      p[k] += (a1 * x[k] + b1) * q[k];  // at l + 1
+      r1 += p[k] * w1r[k];
+      i1 += p[k] * w1i[k];
+    }
+    a[2 * l] = r0;
+    a[2 * l + 1] = i0;
+    a[2 * l + 2] = r1;
+    a[2 * l + 3] = i1;
+  }
+  if (l <= lmax) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]);
+    vd r0 = a[2 * l], i0 = a[2 * l + 1];
+    for (int k = 0; k < G; ++k) {
+      const vd r = q[k] + (a0 * x[k] + b0) * p[k];
+      r0 += r * w0r[k];
+      i0 += r * w0i[k];
+    }
+    a[2 * l] = r0;
+    a[2 * l + 1] = i0;
+  }
+}
+
+// Fused adjoint of one recursion of a spin-s pair for G ring vectors, from l to lmax: per l the
+// sums of value times the north data (w: [k][8], at offset on, re / im) into an, and (-1)^l
+// value times the south data (offset os) into as. Odd0: l is odd.
+template <int G, bool Odd0>
+inline void fused_adj_s(const Coeffs& cf, int64_t l, int64_t lmax, const Block& bk, int g,
+                        const vd* w, int on, int os, vd* an, vd* as) {
+  vd x[G], p[G], q[G], wnr[G], wni[G], wsr[G], wsi[G];
+  for (int k = 0; k < G; ++k) {
+    x[k] = bk.x[g + k];
+    p[k] = bk.p[g + k];
+    q[k] = bk.q[g + k];
+    wnr[k] = w[(g + k) * 8 + on];
+    wni[k] = w[(g + k) * 8 + on + 1];
+    wsr[k] = w[(g + k) * 8 + os];
+    wsi[k] = w[(g + k) * 8 + os + 1];
+  }
+  const double* al = cf.alpha.data();
+  const double* be = cf.beta.data();
+  for (; l + 1 <= lmax; l += 2) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]), a1 = splat(al[l + 1]), b1 = splat(be[l + 1]);
+    vd nr = an[2 * l], ni = an[2 * l + 1], sr = as[2 * l], si = as[2 * l + 1];
+    for (int k = 0; k < G; ++k) {
+      q[k] += (a0 * x[k] + b0) * p[k];  // the value at l
+      nr += q[k] * wnr[k];
+      ni += q[k] * wni[k];
+      if (Odd0) {
+        sr -= q[k] * wsr[k];
+        si -= q[k] * wsi[k];
+      } else {
+        sr += q[k] * wsr[k];
+        si += q[k] * wsi[k];
+      }
+    }
+    an[2 * l] = nr;
+    an[2 * l + 1] = ni;
+    as[2 * l] = sr;
+    as[2 * l + 1] = si;
+    nr = an[2 * l + 2], ni = an[2 * l + 3], sr = as[2 * l + 2], si = as[2 * l + 3];
+    for (int k = 0; k < G; ++k) {
+      p[k] += (a1 * x[k] + b1) * q[k];  // at l + 1
+      nr += p[k] * wnr[k];
+      ni += p[k] * wni[k];
+      if (Odd0) {
+        sr += p[k] * wsr[k];
+        si += p[k] * wsi[k];
+      } else {
+        sr -= p[k] * wsr[k];
+        si -= p[k] * wsi[k];
+      }
+    }
+    an[2 * l + 2] = nr;
+    an[2 * l + 3] = ni;
+    as[2 * l + 2] = sr;
+    as[2 * l + 3] = si;
+  }
+  if (l <= lmax) {
+    const vd a0 = splat(al[l]), b0 = splat(be[l]);
+    vd nr = an[2 * l], ni = an[2 * l + 1], sr = as[2 * l], si = as[2 * l + 1];
+    for (int k = 0; k < G; ++k) {
+      const vd r = q[k] + (a0 * x[k] + b0) * p[k];
+      nr += r * wnr[k];
+      ni += r * wni[k];
+      if (Odd0) {
+        sr -= r * wsr[k];
+        si -= r * wsi[k];
+      } else {
+        sr += r * wsr[k];
+        si += r * wsi[k];
+      }
+    }
+    an[2 * l] = nr;
+    an[2 * l + 1] = ni;
+    as[2 * l] = sr;
+    as[2 * l + 1] = si;
+  }
+}
+
+template <int G>
+inline void fused_adj_s_any(const Coeffs& cf, int64_t l, int64_t lmax, const Block& bk, int g,
+                            const vd* w, int on, int os, vd* an, vd* as) {
+  if (l & 1)
+    fused_adj_s<G, true>(cf, l, lmax, bk, g, w, on, os, an, as);
+  else
+    fused_adj_s<G, false>(cf, l, lmax, bk, g, w, on, os, an, as);
+}
+
+// Adjoint of order m: V (B, nch, 2, M, T) complex -> out (B, nch, M, L1) complex. With fused,
+// a block's l from where it is ready run fused (fused_adj0 / fused_adj_s; spin s sums the +s
+// and the -s terms in separate passes, so it agrees with the buffered path to rounding). Spin 0
 // contracts even l with V_north + V_south and odd l with V_north - V_south. Per l the sums
 // over rings stay vectors across all ring blocks (one horizontal sum per (m, l) at the end);
 // within a block the ring data of a few vectors at a time is held in registers.
 void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, const RingLogs& rl,
-               const double* V, double* out) {
+               const double* V, double* out, bool fused) {
   const int64_t s = sh.spin, B = sh.B, nch = sh.nch, M = sh.M, L1 = sh.L1, T = sh.T;
   Coeffs cp, cm;
   cp.build(m, s, sh.lmax);
@@ -540,10 +858,37 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
     }
     Block bp, bm;
     bool any = false;
+    // fused: the ready block's values from lf to lmax, contracted in registers
+    auto run_fused = [&](int64_t lf) {
+      for (int64_t b = 0; b < B; ++b) {
+        const vd* wb = v.data() + b * N * per_k;
+        if (s == 0) {
+          for (int g = 0; g < N; g += kFusedG0)
+            fused_adj0<kFusedG0>(cp, lf, sh.lmax, bp, g, wb, acc.data() + 2 * b * L1);
+          continue;
+        }
+        vd* a0 = acc.data() + 2 * (b * 2 + 0) * L1;
+        vd* a1 = acc.data() + 2 * (b * 2 + 1) * L1;
+        for (int g = 0; g < N; g += kFusedGS) {
+          fused_adj_s_any<kFusedGS>(cp, lf, sh.lmax, bp, g, wb, 0, 6, a0, a1);  // +s: Vpn, Sm
+          fused_adj_s_any<kFusedGS>(cm, lf, sh.lmax, bm, g, wb, 4, 2, a1, a0);  // -s: Vmn, Sp
+        }
+      }
+    };
     for (int64_t l0 = lmin; l0 <= sh.lmax; l0 += kChunk) {
-      const int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
-      const bool counted = s == 0 ? fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp)
-                                  : fill_pair(sd, cp, cm, m, s, x, rl, t0, n, l0, nl, bp, bm, lp, lm);
+      int nl = static_cast<int>(std::min<int64_t>(kChunk, sh.lmax + 1 - l0));
+      if (fused && l0 > lmin && bp.ready && (s == 0 || bm.ready)) {
+        run_fused(l0);
+        any = true;
+        break;
+      }
+      // fused: fill stops once the block is ready, at l0 + filled (>= 1)
+      int filled = nl;
+      int* fp = fused ? &filled : nullptr;
+      const bool counted = s == 0 ? fill(sd[0], cp, m, s, x, rl, t0, n, l0, nl, bp, lp, fp)
+                                  : fill_pair(sd, cp, cm, m, s, x, rl, t0, n, l0, nl, bp, bm, lp, lm, fp);
+      const int64_t lf = filled < nl ? l0 + filled : -1;
+      nl = filled;
       if (!counted) continue;
       any = true;
       for (int64_t b = 0; b < B; ++b) {
@@ -589,6 +934,10 @@ void adjoint_m(const Seeds* sd, const Shape& sh, int64_t m, const double* x, con
           }
           if (j < nl) adj_step_s<GS, false>(a0 + 2 * j, a1 + 2 * j, lp[j] + g, lm[j] + g, w);
         }
+      }
+      if (lf >= 0) {
+        run_fused(lf);
+        break;
       }
     }
     if (!any && sh.polar_first) break;  // the rings nearer the pole contribute zeros

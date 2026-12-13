@@ -152,8 +152,9 @@ def test_lambda_rejects_bad_arguments():
 # CONTRACT_TOL = 1e-12 of the largest output against the JAX contraction, on the grids the
 # transforms use (HEALPix north half with the equator, Clenshaw-Curtis north half); ADJ_TOL =
 # 1e-14 for the transpose identity on the scale sum |f| |v| of its rounding. A batch is one
-# kernel call that loops over its members with the same arithmetic as a single call, so batch
-# and loop agree bitwise, as do repeated calls (each order m is one task).
+# kernel call; one map runs the fused kernel and a batch the buffered one (legendre.cc), which
+# agree to FUSED_TOL (below), so batch and loop agree to that; repeated calls agree bitwise
+# (each order m is one task).
 # --------------------------------------------------------------------------- #
 import contextlib  # noqa: E402
 import warnings  # noqa: E402
@@ -244,7 +245,7 @@ def test_contraction_transpose_identity(kind, lmax, spin):
 
 
 @pytest.mark.parametrize("spin", [0, 2])
-def test_contraction_batch_and_repeat_bitwise(spin):
+def test_contraction_batch_and_repeat(spin):
     from jht import _native_legendre as NL
 
     lmax, x = 23, _half_grid("healpix", 23, spin)
@@ -257,8 +258,8 @@ def test_contraction_batch_and_repeat_bitwise(spin):
     adj = jax.vmap(lambda Vi: NL.adj_p.bind(Vi, **kw))
     Fb, Gb = synth(c), adj(V)
     for b in range(3):
-        assert bool(jnp.all(Fb[b] == NL.synth_p.bind(c[b], **kw)))
-        assert bool(jnp.all(Gb[b] == NL.adj_p.bind(V[b], **kw)))
+        assert _rel(Fb[b], NL.synth_p.bind(c[b], **kw)) <= FUSED_TOL
+        assert _rel(Gb[b], NL.adj_p.bind(V[b], **kw)) <= FUSED_TOL
     assert bool(jnp.all(synth(c) == Fb)) and bool(jnp.all(adj(V) == Gb))
 
 
@@ -387,3 +388,124 @@ def test_lowering_for_other_platforms():
         assert "jht_legendre_synth" in traced.lower(lowering_platforms=("cpu",)).as_text()
         assert "jht_legendre_synth" not in traced.lower(lowering_platforms=("cuda",)).as_text()
         traced.lower(lowering_platforms=("cpu", "cuda"))  # every branch lowers everywhere
+
+
+# --------------------------------------------------------------------------- #
+# The fused and the buffered path of the contraction kernels (legendre_kernels.inc), forced by
+# $JHT_NATIVE_LEGENDRE_KERNEL, against each other and against JAX.
+#
+# Both paths evaluate the same recursion values (same arithmetic) and differ at most in the
+# order of the contraction sums: FUSED_TOL = 1e-13 of the largest output. Against JAX,
+# CONTRACT_TOL with colatitudes theta >= 0.03 (nearer the poles both recursions drift as ~l^3;
+# the 50-digit gate above covers that range). The geometries cover many ring blocks; a
+# polar-first grid whose 128 rings in theta 0.03 .. 0.05 are silent for m >~ 70 (the early
+# exit); the same toward the south pole, where the +s recursion of a pair comes into range
+# before the -s one (the reverse of the north); an unsorted grid; ring counts that are not a
+# multiple of the vector width or block; small lmax (below one two-l step, lmax = spin).
+# --------------------------------------------------------------------------- #
+FUSED_TOL = 1e-13
+
+
+def _polar_grid(T, theta_min=0.03):
+    return np.cos(np.linspace(theta_min, np.pi / 2, T))  # |x| non-increasing: polar first
+
+
+def _clustered_grid():
+    """Polar first; the 128 rings in theta 0.03 .. 0.05 silent at high m."""
+    return np.cos(np.concatenate([np.linspace(0.03, 0.05, 128), np.linspace(0.06, np.pi / 2, 172)]))
+
+
+FUSED_GEOMETRIES = [
+    ("healpix383", lambda: _half_grid("healpix", 383, 0), 383, (0, 2)),
+    ("cc255", lambda: _half_grid("cc", 255, 1), 255, (1, 3)),
+    ("polar300", lambda: _polar_grid(300), 300, (0, 2)),
+    ("clustered300", _clustered_grid, 300, (0, 3)),
+    ("south300", lambda: -_clustered_grid(), 300, (1, 2)),  # x < 0: -s ready before +s
+    ("unsorted300", lambda: np.random.default_rng(8).permutation(_polar_grid(300)), 300, (0, 2)),
+    ("rings1", lambda: _polar_grid(1, 0.7), 40, (0, 2)),
+    ("rings3", lambda: _polar_grid(3), 40, (0, 1)),
+    ("rings129", lambda: _polar_grid(129, 0.2), 40, (0, 3)),
+    ("lmax0", lambda: _polar_grid(5), 0, (0,)),
+    ("lmax1", lambda: _polar_grid(5), 1, (0,)),
+    ("lmax2", lambda: _polar_grid(5), 2, (0, 2)),
+    ("lmax3", lambda: _polar_grid(5), 3, (1, 3)),
+]
+FUSED_CASES = [(g[0], g[1], g[2], s) for g in FUSED_GEOMETRIES for s in g[3]]
+
+
+def _kernel_out(monkeypatch, kernel, fn, *args):
+    monkeypatch.setenv("JHT_NATIVE_LEGENDRE_KERNEL", kernel)
+    try:
+        return np.asarray(fn(*args))
+    finally:
+        monkeypatch.delenv("JHT_NATIVE_LEGENDRE_KERNEL")
+
+
+def _fused_args(make_x, lmax, spin, B=1, seed=9):
+    from jht import _native_legendre as NL
+
+    x = np.asarray(make_x(), dtype=np.float64)
+    kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x))
+    rng = np.random.default_rng(seed)
+    nch, M, T = (1 if spin == 0 else 2), lmax + 1, x.shape[0]
+    return kw, _random(rng, B, nch, M, M), _random(rng, B, nch, 2, M, T)
+
+
+@pytest.mark.parametrize("name,make_x,lmax,spin", FUSED_CASES, ids=[f"{c[0]}-s{c[3]}" for c in FUSED_CASES])
+def test_fused_synthesis_matches_buffered_and_jax(monkeypatch, name, make_x, lmax, spin):
+    from jht import _native_legendre as NL
+
+    kw, c, _ = _fused_args(make_x, lmax, spin)
+    fused = _kernel_out(monkeypatch, "fused", lambda: NL.synth_p.bind(c, **kw))
+    buffered = _kernel_out(monkeypatch, "buffered", lambda: NL.synth_p.bind(c, **kw))
+    want = np.asarray(NL._synth_jax(c, **kw))
+    if not np.any(want):  # no order active (lmax < spin)
+        assert not np.any(fused)
+        return
+    assert np.all(np.isfinite(fused))
+    assert _rel(fused, buffered) <= FUSED_TOL
+    assert _rel(fused, want) <= CONTRACT_TOL
+
+
+@pytest.mark.parametrize("name,make_x,lmax,spin", FUSED_CASES, ids=[f"{c[0]}-s{c[3]}" for c in FUSED_CASES])
+def test_fused_adjoint_matches_buffered_and_jax(monkeypatch, name, make_x, lmax, spin):
+    from jht import _native_legendre as NL
+
+    kw, _, V = _fused_args(make_x, lmax, spin)
+    fused = _kernel_out(monkeypatch, "fused", lambda: NL.adj_p.bind(V, **kw))
+    buffered = _kernel_out(monkeypatch, "buffered", lambda: NL.adj_p.bind(V, **kw))
+    want = np.asarray(NL._adj_jax(V, **kw))
+    if not np.any(want):  # no order active (lmax < spin)
+        assert not np.any(fused)
+        return
+    assert np.all(np.isfinite(fused))
+    assert _rel(fused, buffered) <= FUSED_TOL
+    assert _rel(fused, want) <= CONTRACT_TOL
+
+
+@pytest.mark.parametrize("name,make_x,lmax,spin", FUSED_CASES, ids=[f"{c[0]}-s{c[3]}" for c in FUSED_CASES])
+def test_fused_transpose_identity(monkeypatch, name, make_x, lmax, spin):
+    from jht import _native_legendre as NL
+
+    kw, c, V = _fused_args(make_x, lmax, spin, seed=10)
+    F = _kernel_out(monkeypatch, "fused", lambda: NL.synth_p.bind(c, **kw))
+    G = _kernel_out(monkeypatch, "fused", lambda: NL.adj_p.bind(V, **kw))
+    scale = np.sum(np.abs(F) * np.abs(np.asarray(V)))
+    if scale == 0.0:
+        return
+    assert abs(np.sum(F * np.asarray(V)) - np.sum(np.asarray(c) * G)) / scale <= ADJ_TOL
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_fused_batch_bitwise(monkeypatch, spin):
+    """A batch of 1, 2, 3 or 5 maps gives each member the bits of the member alone."""
+    from jht import _native_legendre as NL
+
+    kw, c, V = _fused_args(lambda: _polar_grid(150), 60, spin, B=5)
+    for prim, arg in ((NL.synth_p, c), (NL.adj_p, V)):
+        single = [_kernel_out(monkeypatch, "fused", lambda b=b: prim.bind(arg[b : b + 1], **kw))
+                  for b in range(5)]
+        for B in (1, 2, 3, 5):
+            got = _kernel_out(monkeypatch, "fused", lambda B=B: prim.bind(arg[:B], **kw))
+            for b in range(B):
+                np.testing.assert_array_equal(got[b], single[b][0])

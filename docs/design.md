@@ -197,8 +197,10 @@ The contraction picks its branch per platform with `jax.lax.platform_dependent`;
 ring-stage primitives lower to the native kernels on CPU and to the JAX ring stage on
 other platforms, so a CPU program never traces the ~nside-op JAX ring stage. Programs
 exported for several platforms lower on each. Each output element is written by one
-task: results are bitwise repeatable, the same for a batch as for a loop, and independent
-of the thread count (XLA's CPU pool, capped by `JHT_NATIVE_THREADS`). Accuracy gates:
+task: results are bitwise repeatable and independent of the thread count (XLA's CPU pool,
+capped by `JHT_NATIVE_THREADS`), and the same for a batch as for a loop, except that the
+Legendre contraction runs one map fused and a batch buffered (`docs/performance.md`), whose
+spin-s adjoints agree to rounding (≤1e-13 of the largest output). Accuracy gates:
 `docs/accuracy.md`; speed: `docs/performance.md`.
 
 ## Non-goals
