@@ -140,6 +140,36 @@ def test_window_points_outside_read_nan_and_spread_nothing(npts):
     assert _rel(_native.spread(plan, v, xb, yb), _native.spread(plan, v[:-4], x, y)) <= VALUE_TOL
 
 
+def _clumped_points(plan, n, seed, window):
+    """Uniform points and two dense clumps (many spread chunks in one tile row), one at
+    phi ~ 0 (the periodic wrap); theta within the window on a windowed plan."""
+    rng = np.random.default_rng(seed)
+    top = np.pi if window else TWO_PI
+    x = np.concatenate([rng.uniform(0.0, top, n), 1.0 + 1e-3 * rng.random(n),
+                        top - 1e-4 * rng.random(n) if not window else np.pi - 1e-4 * rng.random(n)])
+    y = np.concatenate([rng.uniform(0.0, TWO_PI, n), 2.0 + 1e-3 * rng.random(n),
+                        TWO_PI - 1e-4 * rng.random(n)])
+    return jnp.asarray(x), jnp.asarray(y)
+
+
+@pytest.mark.parametrize("complex_", [False, True])
+@pytest.mark.parametrize("window", [False, True])
+def test_spread_chunks_dense_and_uniform(window, complex_):
+    """Many spread chunks: uniform points and dense clumps (chunks sharing tile rows), at the
+    periodic wraps / the window's poles: against the JAX spread; bitwise repeatable."""
+    plan = offgrid._prepare(24, 0, 1e-10).nplan if window else _plan(1e-10)
+    x, y = _clumped_points(plan, 20000, 35, window)
+    v = _data(np.random.default_rng(36), x.shape, complex_)
+    spread = jax.jit(lambda v, x, y: _native.spread(plan, v, x, y))
+    got = spread(v, x, y)
+    assert _rel(got, _nufft._spread_points_jax(plan, v, x, y)) <= VALUE_TOL
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(spread(v, x, y)))
+    g = _data(np.random.default_rng(37), got.shape, complex_)
+    f = _native.read(plan, g, x, y)
+    lhs, rhs = jnp.sum(v * f), jnp.sum(got * g)
+    assert float(jnp.abs(lhs - rhs) / jnp.sum(jnp.abs(v) * jnp.abs(f))) <= ADJ_TOL
+
+
 @pytest.mark.parametrize("complex_", [False, True])
 def test_spread_is_transpose_of_read(complex_):
     plan = _plan(1e-10)
@@ -364,3 +394,39 @@ def test_fallback_lowering_matches_native():
                     _native.read(plan, g, x, y, order=order)) <= tol
         assert _rel(_native._spread_jax(v, x, y, **p, order=order),
                     _native.spread(plan, v, x, y, order=order)) <= tol
+
+
+def test_spread_thread_count_bitwise(tmp_path):
+    """The spread with one native thread and with the default pool: bitwise equal, on the
+    periodic and the windowed grid (subprocesses: the thread cap is read once per process)."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    script = textwrap.dedent("""
+        import sys, jax, numpy as np
+        jax.config.update("jax_enable_x64", True)
+        sys.path.insert(0, sys.argv[2])
+        from test_native import _clumped_points, _plan
+        from jht import _native, offgrid
+        out = {}
+        for window in (False, True):
+            plan = offgrid._prepare(24, 0, 1e-10).nplan if window else _plan(1e-10)
+            x, y = _clumped_points(plan, 20000, 38, window)
+            v = np.random.default_rng(39).standard_normal((2, x.shape[0]))
+            out[f"w{int(window)}"] = np.asarray(_native.spread(plan, v[0] + 1j * v[1], x, y))
+        np.savez(sys.argv[1], **out)
+    """)
+    res = {}
+    for threads in ("1", None):
+        env = dict(os.environ)
+        env.pop("JHT_NATIVE_THREADS", None)
+        if threads is not None:
+            env["JHT_NATIVE_THREADS"] = threads
+        path = tmp_path / f"out_{threads}.npz"
+        subprocess.run([sys.executable, "-c", script, str(path), os.path.dirname(__file__)],
+                       env=env, check=True)
+        res[threads] = np.load(path)
+    for k in res["1"].files:
+        np.testing.assert_array_equal(res["1"][k], res[None][k])

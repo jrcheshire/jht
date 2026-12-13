@@ -10,10 +10,10 @@
 // point for the whole batch.
 //
 // Work runs on XLA's intra-op thread pool. Points are first put in grid-tile order
-// (tile_order), for memory locality. The spread is deterministic: the ordered points are
-// cut into a fixed number of contiguous chunks, each chunk accumulates into its own band
-// of grid rows (narrow, the points being ordered), and the bands are added onto the grid
-// in chunk order.
+// (tile_order), for memory locality. The spread is deterministic and independent of the
+// thread count: the ordered points are cut into contiguous chunks (their number set by the
+// point count), each chunk writes the grid rows it owns directly and the few rows beyond them
+// into a private buffer, and the buffers are added onto the grid in chunk order.
 //
 // Build with -ffp-contract=off: the stencil base must come from one correctly rounded
 // product, as in jht. Multiply-adds that may fuse are written as std::fma.
@@ -38,7 +38,6 @@ namespace ffi = xla::ffi;
 
 namespace {
 
-constexpr int64_t kSpreadChunks = 16;  // fixed, so the spread's summation order is too
 constexpr int64_t kReadChunk = 4096;   // points per read task
 
 using jht_native::parallel_for;
@@ -291,13 +290,26 @@ void read(ffi::ThreadPool& pool, const double* grid, const double* x, const doub
   });
 }
 
-// One chunk's band of grid rows, for all B grids: rows [lo, lo + len) (un-wrapped on a
-// periodic axis, stored rows in a window), or the whole grid (full) when the chunk's
-// stencils span a periodic axis.
-struct Band {
-  int64_t lo = 0, len = 0;
-  bool full = false;
-  std::vector<double> data;  // (B, len, nm) x C
+// The spread's work division. The points (in tile order, so their stencils' first rows are
+// non-decreasing by tile row) are cut into nchunks contiguous chunks of equal count; nchunks
+// depends on the point count and the grid only, so the summation order does not depend on
+// the threads. Cuts fall at the start of a tile row where one is near. Chunk c owns the
+// stored rows [own_lo, own_hi): from its first point's tile row up to the next chunk's (chunk 0
+// from row 0, the last to the end). It writes its own rows directly and keeps the rows it
+// touches beyond them, un-wrapped rows [own_hi, ext_hi), in a private buffer: W - 1 rows
+// after a cut between tile rows, up to kTile + W - 1 after a cut inside one (dense points),
+// plus a periodic axis's wrap. The buffers are then added onto the grid, per
+// row in chunk order. Unsorted points (few) form one chunk.
+constexpr int64_t kSpreadPerChunk = 4096;
+constexpr int64_t kSpreadMaxChunks = 256;
+constexpr int64_t kSpreadMinTileRows = 8;  // rows per chunk (uniform points): buffers ~1/8
+constexpr int64_t kSpreadMinChunks = 32;   // on small grids, where the buffers are cheap
+
+struct Chunk {
+  int64_t lo = 0, hi = 0;          // points [lo, hi) in processing order
+  int64_t own_lo = 0, own_hi = 0;  // owned stored rows
+  int64_t ext_hi = 0;              // private rows [own_hi, ext_hi), un-wrapped
+  std::vector<double> buf;         // (B, ext_hi - own_hi, nm) x C
 };
 
 // Transpose of read: grid[b] = sum_i vals[b, i] wk(x_i) wm(y_i), for B value sets. In a
@@ -310,35 +322,81 @@ void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const do
   Order order;
   const bool sorted = tile_order<W>(pool, x, y, npts, ak, am, order);
   if (sorted) x = order.xs.data(), y = order.ys.data();
-  const int64_t nchunks = std::max<int64_t>(1, std::min(kSpreadChunks, npts));
+  const int64_t max_chunks =
+      std::max<int64_t>(kSpreadMinChunks, nk / (kSpreadMinTileRows * kTile));
+  const int64_t nchunks =
+      sorted ? std::clamp<int64_t>(npts / kSpreadPerChunk, 1,
+                                   std::min(kSpreadMaxChunks, max_chunks))
+             : 1;
   const int64_t per = (npts + nchunks - 1) / nchunks;
-  std::vector<Band> bands(nchunks);
-  parallel_for(pool, nchunks, [&](int64_t c) {
-    const int64_t lo = c * per, hi = std::min(npts, lo + per);
-    Band& band = bands[c];
-    if (lo >= hi) return;
-    // stencil starts: un-wrapped bases (periodic), stored rows (window; in-grid points only)
-    int64_t kmin = INT64_MAX, kmax = INT64_MIN;
-    for (int64_t i = lo; i < hi; ++i) {
-      double u, d0, d1;
-      const int64_t bk = base_of<W>(x[i], ak.scale, &u, &d0, &d1);
-      const int64_t s = ak.periodic ? bk : bk - ak.origin;
-      if (!in_grid(ak, s, W)) continue;
-      kmin = std::min(kmin, s);
-      kmax = std::max(kmax, s);
+  // a point's stored start row (periodic: in [0, nk); window: may lie outside, then skipped)
+  auto start_row = [&](int64_t i) {
+    double u, d0, d1;
+    return row_start(ak, base_of<W>(x[i], ak.scale, &u, &d0, &d1));
+  };
+  // its tile row, as the sort keyed it (non-decreasing in the sorted order)
+  auto tile_row = [&](int64_t i) {
+    return std::clamp<int64_t>(start_row(i), 0, nk - 1) / kTile;
+  };
+  // Chunk cuts at the start of a tile row where one lies within per / 2 of the even cut
+  // (the chunk then spills W - 1 rows into the next one's), else at the even cut (dense).
+  auto first_of_row = [&](int64_t i, bool after) {  // first index of i's tile row / the next
+    const int64_t t = tile_row(i);
+    int64_t lo = after ? i : 0, hi = after ? npts : i;  // search [lo, hi]
+    while (lo < hi) {
+      const int64_t mid = lo + (hi - lo) / 2;
+      if (after ? tile_row(mid) > t : tile_row(mid) >= t) hi = mid;
+      else lo = mid + 1;
     }
-    if (kmin > kmax) return;  // no point of this chunk in the grid
-    band.full = ak.periodic && kmax + W - kmin >= nk;
-    band.lo = band.full ? 0 : kmin;
-    band.len = band.full ? nk : kmax + W - kmin;
-    const int64_t bplane = C * band.len * nm;
-    band.data.assign(static_cast<size_t>(B * bplane), 0.0);
-    constexpr int CW = C * W;
+    return lo;
+  };
+  std::vector<int64_t> cut(nchunks + 1, npts);
+  cut[0] = 0;
+  for (int64_t c = 1; c < nchunks; ++c) {
+    const int64_t even = std::min(npts, c * per);
+    int64_t at = even;
+    if (even > 0 && even < npts) {
+      const int64_t back = first_of_row(even, false), fwd = first_of_row(even, true);
+      if (even - back <= per / 2 && even - back <= fwd - even) at = back;
+      else if (fwd - even <= per / 2) at = fwd;
+    }
+    cut[c] = std::clamp(at, cut[c - 1], npts);
+  }
+  std::vector<Chunk> chunks(nchunks);
+  for (int64_t c = 0; c < nchunks; ++c) {
+    chunks[c].lo = cut[c];
+    chunks[c].hi = cut[c + 1];
+  }
+  // owned rows: from the first point's tile row (as the sort keyed it) to the next chunk's
+  for (int64_t c = 0; c < nchunks; ++c) {
+    Chunk& ch = chunks[c];
+    ch.own_lo = 0;
+    if (c > 0 && ch.lo < ch.hi)
+      ch.own_lo = tile_row(ch.lo) * kTile;
+    else if (c > 0)
+      ch.own_lo = chunks[c - 1].own_lo;
+    ch.own_lo = c > 0 ? std::max(ch.own_lo, chunks[c - 1].own_lo) : 0;
+  }
+  for (int64_t c = 0; c < nchunks; ++c)
+    chunks[c].own_hi = c + 1 < nchunks ? chunks[c + 1].own_lo : nk;
+  constexpr int CW = C * W;
+  parallel_for(pool, nchunks, [&](int64_t c) {
+    Chunk& ch = chunks[c];
+    for (int64_t bb = 0; bb < B; ++bb)
+      std::fill(grid + C * (bb * nk + ch.own_lo) * nm, grid + C * (bb * nk + ch.own_hi) * nm, 0.0);
+    int64_t smax = INT64_MIN;
+    for (int64_t i = ch.lo; i < ch.hi; ++i) {
+      const int64_t s = start_row(i);
+      if (in_grid(ak, s, W)) smax = std::max(smax, s);
+    }
+    ch.ext_hi = smax == INT64_MIN ? ch.own_hi : std::max(ch.own_hi, smax + W);
+    const int64_t brows = ch.ext_hi - ch.own_hi;
+    ch.buf.assign(static_cast<size_t>(B * brows * C * nm), 0.0);
     alignas(64) double wk[W], wm[W], wv[CW];
     int64_t cols[W];
-    for (int64_t i = lo; i < hi; ++i) {
+    for (int64_t i = ch.lo; i < ch.hi; ++i) {
       const int64_t bk = axis_weights<W, DX>(x[i], ak.scale, k, wk);
-      const int64_t s = ak.periodic ? bk : bk - ak.origin;
+      const int64_t s = row_start(ak, bk);
       if (!in_grid(ak, s, W)) continue;
       const int64_t bm = axis_weights<W, DY>(y[i], am.scale, k, wm);
       const int64_t src = sorted ? order.perm[i] : i;
@@ -346,17 +404,15 @@ void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const do
       const bool contiguous = m0 + W <= nm;
       if (!contiguous)
         for (int b = 0; b < W; ++b) cols[b] = wrap(bm + b, nm);
-      const int64_t k0 = band.full ? wrap(s, nk) : s - band.lo;
       for (int64_t bb = 0; bb < B; ++bb) {
         // The point's column profile wm[b] * v, then one contiguous add per row.
         const double* v = vals + C * (bb * npts + src);
         for (int b = 0; b < W; ++b)
           for (int cc = 0; cc < C; ++cc) wv[C * b + cc] = wm[b] * v[cc];
-        double* b0 = band.data.data() + bb * bplane;
         for (int a = 0; a < W; ++a) {
-          int64_t r = k0 + a;
-          if (band.full && r >= nk) r -= nk;
-          double* row = b0 + C * r * nm;
+          const int64_t u = s + a;  // un-wrapped stored row
+          double* row = u < ch.own_hi ? grid + C * (bb * nk + u) * nm
+                                      : ch.buf.data() + C * (bb * brows + u - ch.own_hi) * nm;
           const double f = wk[a];
           if (contiguous) {
             double* g = row + C * m0;
@@ -370,30 +426,30 @@ void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const do
       }
     }
   });
-  // Bands onto the grids, row blocks in parallel, chunks in order within each row.
+  // The private rows onto the grid, row blocks in parallel, chunks in order within each row.
+  bool any = false;
+  for (const Chunk& ch : chunks) any |= ch.ext_hi > ch.own_hi;
+  if (!any) return;
   constexpr int64_t kRows = 8;
   const int64_t nblocks = (nk + kRows - 1) / kRows;
   parallel_for(pool, B * nblocks, [&](int64_t job) {
     const int64_t bb = job / nblocks, blk = job % nblocks;
     const int64_t r0 = blk * kRows, r1 = std::min(nk, r0 + kRows);
-    for (int64_t r = r0; r < r1; ++r) {
-      double* out = grid + C * (bb * nk + r) * nm;
-      std::fill(out, out + C * nm, 0.0);
-      for (const Band& band : bands) {
-        if (band.len == 0) continue;
-        int64_t local;
-        if (band.full) {
-          local = r;
-        } else if (!ak.periodic) {
-          local = r - band.lo;
-          if (local < 0 || local >= band.len) continue;
-        } else {
-          const int64_t u = band.lo + wrap(r - band.lo, nk);
-          if (u >= band.lo + band.len) continue;
-          local = u - band.lo;
+    for (const Chunk& ch : chunks) {
+      const int64_t brows = ch.ext_hi - ch.own_hi;
+      if (brows == 0) continue;
+      for (int64_t r = r0; r < r1; ++r) {
+        // un-wrapped rows u = r + q nk of this buffer (q > 0 only on a periodic axis)
+        for (int64_t u = r; u < ch.ext_hi; u += nk) {
+          if (u < ch.own_hi) {
+            if (!ak.periodic) break;
+            continue;
+          }
+          const double* src = ch.buf.data() + C * (bb * brows + u - ch.own_hi) * nm;
+          double* out = grid + C * (bb * nk + r) * nm;
+          for (int64_t j = 0; j < C * nm; ++j) out[j] += src[j];
+          if (!ak.periodic) break;
         }
-        const double* src = band.data.data() + C * (bb * band.len + local) * nm;
-        for (int64_t j = 0; j < C * nm; ++j) out[j] += src[j];
       }
     }
   });
