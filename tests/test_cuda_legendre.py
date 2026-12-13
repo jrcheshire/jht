@@ -7,10 +7,14 @@ imported from there), with the CUDA kernels in place of the CPU ones:
 * the recursion alone (``lambda_table`` on the GPU): ``LAMBDA_TOL`` against the JAX recursion
   where both are well conditioned; toward the poles, worst error against 50-digit values at
   most ``WORST_RATIO`` times the JAX recursion's;
-* the spin-0 synthesis contraction: ``CONTRACT_TOL`` against the JAX contraction (theta >=
-  0.03) on every geometry; finite; zero where no order is active;
-* each output element is one thread's sum in a fixed order, so repeated calls, a batch
-  against its members alone, and eager against compiled calls agree bitwise.
+* the contraction (synthesis and adjoint, spin 0 .. 3): ``CONTRACT_TOL`` against the JAX
+  contraction (theta >= 0.03) on every geometry, finite, zero where no order is active;
+  ``ADJ_TOL`` for the transpose identity;
+* synthesis: each output element is one thread's sum in a fixed order, so repeated calls, a
+  batch against its members alone, and eager against compiled calls agree bitwise. Adjoint:
+  ring groups add with atomics in a varying order, so those agree to ``FUSED_TOL``;
+* the transforms built on it (on-grid spin 0 / 2 with their derivatives, the off-grid
+  harmonic stage spin 0 .. 3 and the off-grid transforms) against ``set_backend("jax")``.
 
 The CUDA and CPU kernels share the recursion but build the rescaling product f in a different
 order (a warp scan), so they agree to rounding, gated at ``CONTRACT_TOL`` / ``LAMBDA_TOL``.
@@ -132,82 +136,171 @@ def test_lambda_matches_cpu_kernels(spin):
 
 
 # --------------------------------------------------------------------------- #
-# spin-0 synthesis contraction
+# the contraction: synthesis and adjoint, spin 0 .. 3
 # --------------------------------------------------------------------------- #
-SPIN0_CASES = ([(f"{k}{lmax}", (lambda k=k, lmax=lmax: TNL._half_grid(k, lmax, 0)), lmax)
-                for k, lmax, s in TNL.GEOMETRIES if s == 0]
-               + [(c[0], c[1], c[2]) for c in TNL.FUSED_CASES if c[3] == 0])
+CASES = ([(f"{k}{lmax}-s{sp}", (lambda k=k, lmax=lmax, sp=sp: TNL._half_grid(k, lmax, sp)), lmax, sp)
+          for k, lmax, sp in TNL.GEOMETRIES]
+         + [(f"{c[0]}-s{c[3]}", c[1], c[2], c[3]) for c in TNL.FUSED_CASES])
+IDS = [c[0] for c in CASES]
 
 
-@pytest.mark.parametrize("name,make_x,lmax", SPIN0_CASES, ids=[c[0] for c in SPIN0_CASES])
-def test_synthesis_matches_jax(name, make_x, lmax):
-    kw, c, _ = TNL._fused_args(make_x, lmax, 0)
-    got = np.asarray(NL.synth_p.bind(c, **kw))
-    want = np.asarray(NL._synth_jax(c, **kw))
+def _check(got, want):
+    got, want = np.asarray(got), np.asarray(want)
+    if not np.any(want):  # no order active (lmax < spin)
+        assert not np.any(got)
+        return
     assert np.all(np.isfinite(got))
     assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
 
 
+@pytest.mark.parametrize("name,make_x,lmax,spin", CASES, ids=IDS)
+def test_synthesis_matches_jax(name, make_x, lmax, spin):
+    kw, c, _ = TNL._fused_args(make_x, lmax, spin)
+    _check(NL.synth_p.bind(c, **kw), NL._synth_jax(c, **kw))
+
+
+@pytest.mark.parametrize("name,make_x,lmax,spin", CASES, ids=IDS)
+def test_adjoint_matches_jax(name, make_x, lmax, spin):
+    kw, _, V = TNL._fused_args(make_x, lmax, spin)
+    _check(NL.adj_p.bind(V, **kw), NL._adj_jax(V, **kw))
+
+
+@pytest.mark.parametrize("name,make_x,lmax,spin", CASES, ids=IDS)
+def test_transpose_identity(name, make_x, lmax, spin):
+    kw, c, V = TNL._fused_args(make_x, lmax, spin, seed=10)
+    F = np.asarray(NL.synth_p.bind(c, **kw))
+    G = np.asarray(NL.adj_p.bind(V, **kw))
+    scale = np.sum(np.abs(F) * np.abs(np.asarray(V)))
+    if scale == 0.0:
+        return
+    assert abs(np.sum(F * np.asarray(V)) - np.sum(np.asarray(c) * G)) / scale <= TNL.ADJ_TOL
+
+
 @pytest.mark.skipif(not _native.available(), reason="CPU kernels not built")
-@pytest.mark.parametrize("name,make_x,lmax", SPIN0_CASES[:4], ids=[c[0] for c in SPIN0_CASES[:4]])
-def test_synthesis_matches_cpu_kernels(name, make_x, lmax):
-    kw, c, _ = TNL._fused_args(make_x, lmax, 0)
-    got = np.asarray(NL.synth_p.bind(c, **kw))
+@pytest.mark.parametrize("name,make_x,lmax,spin", CASES[:8], ids=IDS[:8])
+def test_matches_cpu_kernels(name, make_x, lmax, spin):
+    kw, c, V = TNL._fused_args(make_x, lmax, spin)
     cpu = jax.devices("cpu")[0]
-    want = np.asarray(NL.synth_p.bind(jax.device_put(c, cpu), **kw))
-    assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
+    _check(NL.synth_p.bind(c, **kw), NL.synth_p.bind(jax.device_put(c, cpu), **kw))
+    _check(NL.adj_p.bind(V, **kw), NL.adj_p.bind(jax.device_put(V, cpu), **kw))
 
 
-def test_synthesis_repeat_batch_eager_bitwise():
-    kw, c, _ = TNL._fused_args(lambda: TNL._polar_grid(300), 120, 0, B=4)
-    eager = np.asarray(NL.synth_p.bind(c, **kw))
-    np.testing.assert_array_equal(np.asarray(NL.synth_p.bind(c, **kw)), eager)
-    np.testing.assert_array_equal(np.asarray(jax.jit(lambda c: NL.synth_p.bind(c, **kw))(c)),
-                                  eager)
-    for b in range(4):
-        np.testing.assert_array_equal(np.asarray(NL.synth_p.bind(c[b: b + 1], **kw))[0], eager[b])
-    vm = jax.vmap(lambda ci: NL.synth_p.bind(ci, **kw))(c[:, None])[:, 0]
-    np.testing.assert_array_equal(np.asarray(vm), eager)
+@pytest.mark.parametrize("spin", [0, 2, 3])
+def test_batch_repeat_eager(spin):
+    """Synthesis: bitwise across batch sizes 1 .. 9 (batch tiles 1, 2, 4 and partial tiles),
+    repeats, compiled vs eager and vmap. Adjoint: the same to FUSED_TOL (its ring groups add
+    with atomics, in an order that varies)."""
+    kw, c, V = TNL._fused_args(lambda: TNL._polar_grid(300), 120, spin, B=9)
+    single_s = [np.asarray(NL.synth_p.bind(c[b: b + 1], **kw))[0] for b in range(9)]
+    single_a = [np.asarray(NL.adj_p.bind(V[b: b + 1], **kw))[0] for b in range(9)]
+    for B in (1, 2, 3, 4, 5, 9):
+        got_s = np.asarray(NL.synth_p.bind(c[:B], **kw))
+        got_a = np.asarray(NL.adj_p.bind(V[:B], **kw))
+        for b in range(B):
+            np.testing.assert_array_equal(got_s[b], single_s[b])
+            assert TNL._rel(got_a[b], single_a[b]) <= TNL.FUSED_TOL
+    np.testing.assert_array_equal(
+        np.asarray(jax.jit(lambda c: NL.synth_p.bind(c, **kw))(c)), np.stack(single_s))
+    np.testing.assert_array_equal(
+        np.asarray(jax.vmap(lambda ci: NL.synth_p.bind(ci, **kw))(c[:, None])[:, 0]),
+        np.stack(single_s))
+    assert TNL._rel(jax.jit(lambda V: NL.adj_p.bind(V, **kw))(V), np.stack(single_a)) <= TNL.FUSED_TOL
 
 
-def test_cuda_lowering_covers_spin0_synthesis_only():
+def test_lmax_below_spin_is_zero():
+    kw, c, V = TNL._fused_args(lambda: TNL._polar_grid(7), 1, 2)
+    assert not np.any(np.asarray(NL.synth_p.bind(c, **kw)))
+    assert not np.any(np.asarray(NL.adj_p.bind(V, **kw)))
+
+
+def test_cuda_lowering_covers_the_contraction():
     a = jnp.zeros(TNL.alm_size(23), jnp.complex128)
+    m = jnp.zeros((2, 12 * 16**2))
 
-    def cuda_text(spin, alm):  # a fresh jit per call: the backend is read when tracing
-        f = jax.jit(lambda a: jht.synthesis(a, 16, 23, spin))
-        return f.trace(alm).lower(lowering_platforms=("cuda",)).as_text()
+    def cuda_text(fn, arg):  # a fresh jit per call: the backend is read when tracing
+        return jax.jit(fn).trace(arg).lower(lowering_platforms=("cuda",)).as_text()
 
+    synth2 = lambda a: jht.synthesis(a, 16, 23, 2)  # noqa: E731
+    adj2 = lambda m: jht.adjoint_synthesis(m, 16, 23, 2)  # noqa: E731
     with TNL.backend("auto"):
-        assert "jht_legendre_synth" in cuda_text(0, a)
-        assert "jht_legendre_synth" not in cuda_text(2, jnp.stack([a, a]))
+        assert "jht_legendre_synth" in cuda_text(synth2, jnp.stack([a, a]))
+        assert "jht_legendre_adjoint" in cuda_text(adj2, m)
     with TNL.backend("jax"):
-        assert "jht_legendre_synth" not in cuda_text(0, a)
+        assert "jht_legendre_synth" not in cuda_text(synth2, jnp.stack([a, a]))
+        assert "jht_legendre_adjoint" not in cuda_text(adj2, m)
 
 
 @pytest.mark.parametrize("nside,lmax", [(16, 23), (32, 47), (64, 95)])
-def test_synthesis_transform_vs_jax_backend(nside, lmax):
+@pytest.mark.parametrize("spin", [0, 2])
+def test_transforms_vs_jax_backend(nside, lmax, spin):
     rng = np.random.default_rng(4)
-    a = TNL._alm(rng, lmax, 0)
+    a, m = TNL._alm(rng, lmax, spin), TNL._maps(rng, nside, spin)
     out = {}
     for name in ("auto", "jax"):
         with TNL.backend(name):
-            out[name] = jht.synthesis(a, nside, lmax, 0)
-    assert TNL._rel(out["auto"], out["jax"]) <= TNL.CONTRACT_TOL
+            out[name] = (jht.synthesis(a, nside, lmax, spin),
+                         jht.adjoint_synthesis(m, nside, lmax, spin),
+                         jht.analysis(m, nside, lmax, spin))
+    for got, want in zip(out["auto"], out["jax"]):
+        assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
 
 
-def test_derivatives_vs_jax_backend():
+@pytest.mark.parametrize("spin", [0, 2])
+def test_derivatives_vs_jax_backend(spin):
+    """grad, jvp and a scanned reverse pass, CUDA kernels vs the JAX path."""
     nside, lmax = 16, 23
     rng = np.random.default_rng(6)
-    a, da = TNL._alm(rng, lmax, 0), TNL._alm(rng, lmax, 0)
-    w = jnp.asarray(rng.standard_normal(12 * nside**2))
+    a, da, m = TNL._alm(rng, lmax, spin), TNL._alm(rng, lmax, spin), TNL._maps(rng, nside, spin)
+    w = jnp.asarray(rng.standard_normal(m.shape))
 
     def loss(a):
-        return jnp.sum(w * jht.synthesis(a, nside, lmax, 0))
+        return jnp.sum(w * jht.synthesis(a, nside, lmax, spin)) + jnp.sum(
+            jnp.abs(jht.synthesis(a, nside, lmax, spin)) ** 2)
+
+    def scanned(a):
+        return jnp.sum(jax.lax.map(lambda s: jnp.sum(jht.synthesis(s * a, nside, lmax, spin) ** 2),
+                                   jnp.arange(1.0, 3.0)))
 
     out = {}
     for name in ("auto", "jax"):
         with TNL.backend(name):
             out[name] = (jax.grad(loss)(a),
-                         jax.jvp(lambda b: jht.synthesis(b, nside, lmax, 0), (a,), (da,))[1])
+                         jax.jvp(lambda v: jht.adjoint_synthesis(v, nside, lmax, spin), (m,), (m,))[1],
+                         jax.jvp(lambda b: jht.synthesis(b, nside, lmax, spin), (a,), (da,))[1],
+                         jax.grad(scanned)(a))
+    for got, want in zip(out["auto"], out["jax"]):
+        assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
+
+
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
+def test_offgrid_harmonic_stage_vs_jax_backend(spin):
+    from jht import offgrid
+
+    lmax = 30
+    rng = np.random.default_rng(5)
+    p = offgrid._prepare(lmax, spin, 1e-10)
+    a = TNL._alm(rng, lmax, spin)
+    out = {}
+    for name in ("auto", "jax"):
+        with TNL.backend(name):
+            legs = offgrid._alm_to_legs(p, a)
+            out[name] = (legs, offgrid._legs_to_alm(p, legs))
+    for got, want in zip(out["auto"], out["jax"]):
+        assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_offgrid_transforms_vs_jax_backend(spin):
+    lmax = 64
+    rng = np.random.default_rng(8)
+    a = TNL._alm(rng, lmax, spin)
+    loc = jnp.asarray(np.stack([np.arccos(rng.uniform(-1, 1, 500)),
+                                rng.uniform(0, 2 * np.pi, 500)], axis=1))
+    f = jnp.asarray(rng.standard_normal(500 if spin == 0 else (2, 500)))
+    out = {}
+    for name in ("auto", "jax"):
+        with TNL.backend(name):
+            out[name] = (jht.synthesis_general(a, loc, spin=spin, lmax=lmax),
+                         jht.adjoint_synthesis_general(f, loc, spin=spin, lmax=lmax))
     for got, want in zip(out["auto"], out["jax"]):
         assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
