@@ -130,9 +130,11 @@ adj_p.def_abstract_eval(lambda m, *, nside, lmax, spin, **_: ShapedArray(
     m.shape[: m.ndim - len(_map_tail(spin, nside))] + (_nch(spin), 2, lmax + 1, 2 * nside),
     jnp.complex128))
 
-mlir.register_lowering(synth_p, mlir.lower_fun(_synth_impl, multiple_results=False),
+# the native kernels on CPU when loaded (the primitives are also bound for a CUDA-only install)
+mlir.register_lowering(synth_p, _native.platform_lowering(_synth_impl, _synth_jax, _native.cpu_ok),
                        platform="cpu")
-mlir.register_lowering(adj_p, mlir.lower_fun(_adj_impl, multiple_results=False), platform="cpu")
+mlir.register_lowering(adj_p, _native.platform_lowering(_adj_impl, _adj_jax, _native.cpu_ok),
+                       platform="cpu")
 for _platform in ("cuda", "rocm", "tpu"):
     mlir.register_lowering(synth_p, mlir.lower_fun(_synth_jax, multiple_results=False),
                            platform=_platform)

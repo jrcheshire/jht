@@ -226,18 +226,37 @@ def _params(plan: NufftPlan) -> dict:
                 beta=float(plan.beta_k))
 
 
-def eager_rule(native_impl, jax_impl):
-    """Eager evaluation rule of a native primitive: ``native_impl`` (the FFI call) when the
-    first operand is on CPU, ``jax_impl`` otherwise, as the per-platform lowerings choose
-    under ``jit`` (the FFI targets are registered for CPU only)."""
+def eager_rule(native_impl, jax_impl, gpu_ok=None):
+    """Eager evaluation rule of a native primitive, choosing as its per-platform lowerings do
+    under ``jit``: ``native_impl`` (the FFI call) when the first operand is on CPU and the CPU
+    kernels are loaded, or on a GPU and ``gpu_ok(**params)`` (the CUDA kernels cover the call);
+    ``jax_impl`` otherwise."""
 
     def impl(*args, **params):
         a = args[0]
         platform = (next(iter(a.devices())).platform if isinstance(a, jax.Array)
                     else _backend.default_platform())
-        return (native_impl if platform == "cpu" else jax_impl)(*args, **params)
+        native = ((platform == "cpu" and available())
+                  or (platform == "gpu" and gpu_ok is not None and gpu_ok(**params)))
+        return (native_impl if native else jax_impl)(*args, **params)
 
     return impl
+
+
+def platform_lowering(native_impl, jax_impl, ok):
+    """A lowering rule that lowers ``native_impl`` when ``ok(**params)`` holds at lowering
+    time (the kernels for this platform are loaded and cover the call), else ``jax_impl``."""
+
+    def lower(ctx, *args, **params):
+        fn = native_impl if ok(**params) else jax_impl
+        return mlir.lower_fun(fn, multiple_results=False)(ctx, *args, **params)
+
+    return lower
+
+
+def cpu_ok(**_) -> bool:
+    """``ok`` of :func:`platform_lowering` for the CPU kernels: the library is loaded."""
+    return available()
 
 
 def _ffi(kind: str, data, x, y, out_shape, *, nk, k0, window, W, nm, beta, order, **_):

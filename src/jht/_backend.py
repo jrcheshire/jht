@@ -7,7 +7,8 @@ everything built on them), the Legendre contraction and the grid stage (theta an
 passes) of the off-grid transforms, and the off-grid stencil read and its transpose (``synthesis_general``,
 ``adjoint_synthesis_general``, ``grid_to_points``, ``points_to_grid`` and their real-DOF
 wrappers). :func:`set_backend` chooses between them; on other platforms (GPU) the JAX
-implementation always runs.
+implementation runs, except where native CUDA kernels (``jht._native_cuda``, built from
+``native/cuda/``) cover a Legendre contraction.
 """
 
 from __future__ import annotations
@@ -57,6 +58,14 @@ def _why() -> str:
     return "this JAX is too old for them" if native is None else native.why_unavailable
 
 
+def _cuda_available() -> bool:
+    try:
+        from . import _native_cuda
+    except (ImportError, AttributeError):
+        return False
+    return _native_cuda.available()
+
+
 def get_backend() -> str:
     """Return the current backend setting (see :func:`set_backend`)."""
     return _BACKEND
@@ -85,15 +94,16 @@ def use_native(what: str, plan, data, *coords) -> bool:
 
 def use_native_legendre(what: str) -> bool:
     """Whether the Legendre contraction (and, for the on-grid transforms, the ring stage) of
-    ``what`` takes the native CPU branch: the kernels are available and float64 is enabled.
-    Under ``"native"``, raises where it cannot."""
+    ``what`` takes the native branch: the CPU or the CUDA kernels are available and float64 is
+    enabled (each platform then runs its kernels where they cover the call, the JAX
+    implementation elsewhere). Under ``"native"``, raises where it cannot."""
     if _BACKEND == "jax":
         return False
     import jax
 
     _native = _native_module()
     reason = None
-    if _native is None or not _native.available():
+    if _native is None or not (_native.available() or _cuda_available()):
         reason = f"are unavailable ({_why()})"
     elif not getattr(jax.config, "jax_enable_x64", False):
         reason = "need float64 (jax_enable_x64)"
@@ -103,10 +113,13 @@ def use_native_legendre(what: str) -> bool:
 
 
 def use_native_grid(what: str, data) -> bool:
-    """Whether the off-grid grid stage of ``what`` takes the native CPU branch: the kernels
+    """Whether the off-grid grid stage of ``what`` takes the native CPU branch: the CPU kernels
     are available, float64 is enabled and ``data`` is complex128 or float64. Under
     ``"native"``, raises where it cannot."""
     if not use_native_legendre(what):
+        return False
+    _native = _native_module()
+    if _native is None or not _native.available():
         return False
     if jnp.result_type(data) not in (jnp.float64, jnp.complex128):
         if _BACKEND == "native":

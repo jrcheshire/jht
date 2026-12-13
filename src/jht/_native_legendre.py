@@ -4,8 +4,9 @@ The half-grid contraction of the on-grid transforms and of the off-grid harmonic
 :func:`synth_eo` / :func:`adjoint_eo` (spin 0) and :func:`synth_ns` / :func:`adjoint_ns`
 (a +s / -s pair) take the arguments and return the values of their counterparts in
 :mod:`jht._recursion` (``synth_contract_eo`` etc.). With ``native=True`` they run the
-native kernels on CPU (other platforms: the JAX contraction, chosen when the program is
-lowered); otherwise the JAX contraction. The native path ignores ``ell_block`` and stored
+native kernels on CPU, and on a CUDA GPU where the CUDA kernels (:mod:`jht._native_cuda`)
+cover the call (elsewhere the JAX contraction, chosen when the program is lowered); otherwise
+the JAX contraction. The native path ignores ``ell_block`` and stored
 tables (``lam``).
 
 Two primitives carry the native kernels, ``synth_p`` (coefficients ``(*batch, nch, M,
@@ -26,7 +27,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from jax.interpreters import ad, batching, mlir
 
-from . import _native
+from . import _backend, _native, _native_cuda
 from ._recursion import (
     RecursionPlan,
     _seed_vectors_np,
@@ -50,9 +51,15 @@ def lambda_table(x, ms, spin: int, lmax: int) -> jax.Array:
 
     The functions of :func:`jht._recursion.spin_weighted_lambda` (``spin = 0``:
     :func:`jht._recursion.normalized_legendre`), indexed by ``l`` from 0. Values below
-    ~5e-91 are returned as zero. Needs float64 (``jax_enable_x64``).
+    ~5e-91 are returned as zero. Needs float64 (``jax_enable_x64``). Runs on the default
+    device: the CPU or the CUDA kernels.
     """
-    _native._require()
+    if _backend.default_platform() == "gpu":
+        _native_cuda.require()
+        if any(not 0 <= int(m) <= lmax for m in np.asarray(ms)):
+            raise ValueError("orders must be in [0, lmax]")
+    else:
+        _native._require()
     x = jnp.asarray(x, jnp.float64)
     ms = jnp.asarray(ms, jnp.int64)
     if x.ndim != 1 or ms.ndim != 1:
@@ -83,7 +90,6 @@ class _Colat:
 
 
 def _ffi_contract(name: str, data, out_shape, *, spin: int, lmax: int, x: _Colat):
-    _native._require()
     seeds = _seed_args(spin, lmax) + _seed_args(-spin, lmax)
     return jax.ffi.ffi_call(name, jax.ShapeDtypeStruct(out_shape, jnp.complex128))(
         data, jnp.asarray(x.x), *seeds, spin=np.int64(spin), lmax=np.int64(lmax))
@@ -148,17 +154,29 @@ def _adj_jax(V, *, spin, lmax, x):
 
 synth_p = Primitive("jht_native_legendre_synth")
 adj_p = Primitive("jht_native_legendre_adjoint")
-synth_p.def_impl(_native.eager_rule(_synth_impl, _synth_jax))
-adj_p.def_impl(_native.eager_rule(_adj_impl, _adj_jax))
+def _cuda_ok(kind):
+    return lambda *, spin, **_: _native_cuda.covers(kind, spin)
+
+
+synth_p.def_impl(_native.eager_rule(_synth_impl, _synth_jax, _cuda_ok("legendre_synth")))
+adj_p.def_impl(_native.eager_rule(_adj_impl, _adj_jax, _cuda_ok("legendre_adjoint")))
 synth_p.def_abstract_eval(lambda c, *, spin, lmax, x: ShapedArray(
     c.shape[:-2] + (2, lmax + 1, x.x.shape[0]), jnp.complex128))
 adj_p.def_abstract_eval(lambda V, *, spin, lmax, x: ShapedArray(
     V.shape[:-3] + (lmax + 1, lmax + 1), jnp.complex128))
 
-mlir.register_lowering(synth_p, mlir.lower_fun(_synth_impl, multiple_results=False),
+# native kernels where loaded and covering the call (decided at lowering time), else JAX
+mlir.register_lowering(synth_p, _native.platform_lowering(_synth_impl, _synth_jax, _native.cpu_ok),
                        platform="cpu")
-mlir.register_lowering(adj_p, mlir.lower_fun(_adj_impl, multiple_results=False), platform="cpu")
-for _platform in ("cuda", "rocm", "tpu"):
+mlir.register_lowering(adj_p, _native.platform_lowering(_adj_impl, _adj_jax, _native.cpu_ok),
+                       platform="cpu")
+mlir.register_lowering(synth_p, _native.platform_lowering(_synth_impl, _synth_jax,
+                                                          _cuda_ok("legendre_synth")),
+                       platform="cuda")
+mlir.register_lowering(adj_p, _native.platform_lowering(_adj_impl, _adj_jax,
+                                                        _cuda_ok("legendre_adjoint")),
+                       platform="cuda")
+for _platform in ("rocm", "tpu"):
     mlir.register_lowering(synth_p, mlir.lower_fun(_synth_jax, multiple_results=False),
                            platform=_platform)
     mlir.register_lowering(adj_p, mlir.lower_fun(_adj_jax, multiple_results=False),
@@ -208,8 +226,19 @@ def _complex(a):
     return jnp.asarray(a).astype(jnp.complex128)
 
 
-def _on_cpu(native_fn, jax_fn, *args):
-    return jax.lax.platform_dependent(*args, cpu=native_fn, default=jax_fn)
+def _on_native(native_fn, jax_fn, *args, kind: str, spin: int):
+    """``native_fn`` (the primitive) on the platforms whose kernels are loaded and cover
+    ``kind`` at ``spin`` (CPU: all; CUDA: :func:`jht._native_cuda.covers`), ``jax_fn``
+    elsewhere. Platforms without kernels keep ``jax_fn``, which honours ``ell_block`` and stored
+    tables."""
+    branches = {}
+    if _native.available():
+        branches["cpu"] = native_fn
+    if _native_cuda.covers(kind, spin):
+        branches["cuda"] = native_fn
+    if not branches:
+        return jax_fn(*args)
+    return jax.lax.platform_dependent(*args, **branches, default=jax_fn)
 
 
 def synth_eo(plan, x, alm_dense, ell_block="auto", lam=None, *, native=False):
@@ -217,9 +246,9 @@ def synth_eo(plan, x, alm_dense, ell_block="auto", lam=None, *, native=False):
     if not native:
         return synth_contract_eo(plan, x, alm_dense, ell_block, lam)
     kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
-    out = _on_cpu(lambda c: synth_p.bind(c[None], **kw)[0],
-                  lambda c: jnp.stack(synth_contract_eo(plan, x, c, ell_block, lam)),
-                  _complex(alm_dense))
+    out = _on_native(lambda c: synth_p.bind(c[None], **kw)[0],
+                     lambda c: jnp.stack(synth_contract_eo(plan, x, c, ell_block, lam)),
+                     _complex(alm_dense), kind="legendre_synth", spin=0)
     return out[0], out[1]
 
 
@@ -228,9 +257,9 @@ def adjoint_eo(plan, x, Vn, Vs, ell_block="auto", lam=None, *, native=False):
     if not native:
         return adjoint_contract_eo(plan, x, Vn, Vs, ell_block, lam)
     kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
-    return _on_cpu(lambda a, b: adj_p.bind(jnp.stack([a, b])[None], **kw)[0],
-                   lambda a, b: adjoint_contract_eo(plan, x, a, b, ell_block, lam),
-                   _complex(Vn), _complex(Vs))
+    return _on_native(lambda a, b: adj_p.bind(jnp.stack([a, b])[None], **kw)[0],
+                      lambda a, b: adjoint_contract_eo(plan, x, a, b, ell_block, lam),
+                      _complex(Vn), _complex(Vs), kind="legendre_adjoint", spin=0)
 
 
 def synth_ns(plan_p, plan_m, x, bp, bm, ell_block="auto", lam=None, *, native=False):
@@ -248,7 +277,8 @@ def synth_ns(plan_p, plan_m, x, bp, bm, ell_block="auto", lam=None, *, native=Fa
     def jax_fn(cp, cm):
         return jnp.stack(synth_contract_ns(plan_p, plan_m, x, cp, cm, ell_block, lam))
 
-    out = _on_cpu(native_fn, jax_fn, _complex(bp), _complex(bm))
+    out = _on_native(native_fn, jax_fn, _complex(bp), _complex(bm), kind="legendre_synth",
+                     spin=kw["spin"])
     return out[0], out[1], out[2], out[3]
 
 
@@ -266,7 +296,8 @@ def adjoint_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block="auto", lam=None, 
     def jax_fn(a, b, c, d):
         return jnp.stack(adjoint_contract_ns(plan_p, plan_m, x, a, b, c, d, ell_block, lam))
 
-    out = _on_cpu(native_fn, jax_fn, *(_complex(v) for v in (Vpn, Sp, Vmn, Sm)))
+    out = _on_native(native_fn, jax_fn, *(_complex(v) for v in (Vpn, Sp, Vmn, Sm)),
+                     kind="legendre_adjoint", spin=kw["spin"])
     return out[0], out[1]
 
 
@@ -287,8 +318,9 @@ def synth_legs(plan_p, plan_m, x, bp, bm, ell_block="auto", *, native=False):
     if plan_p.spin < 0:
         raise ValueError("synth_legs: plan_p must be the +s plan")
     kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
-    return _on_cpu(lambda cp, cm: synth_p.bind(cp[None] if spin0 else jnp.stack([cp, cm]), **kw),
-                   jax_fn, _complex(bp), _complex(bm))
+    return _on_native(lambda cp, cm: synth_p.bind(cp[None] if spin0 else jnp.stack([cp, cm]),
+                                                  **kw),
+                      jax_fn, _complex(bp), _complex(bm), kind="legendre_synth", spin=kw["spin"])
 
 
 def adjoint_legs(plan_p, plan_m, x, V, ell_block="auto", *, native=False):
@@ -307,4 +339,5 @@ def adjoint_legs(plan_p, plan_m, x, V, ell_block="auto", *, native=False):
     if plan_p.spin < 0:
         raise ValueError("adjoint_legs: plan_p must be the +s plan")
     kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
-    return _on_cpu(lambda V: adj_p.bind(V, **kw), jax_fn, _complex(V))
+    return _on_native(lambda V: adj_p.bind(V, **kw), jax_fn, _complex(V),
+                      kind="legendre_adjoint", spin=kw["spin"])

@@ -1,0 +1,102 @@
+"""Native CUDA kernels (``native/cuda/``) through the XLA FFI: loader and coverage.
+
+The library registers its handlers under the CPU library's target names
+(``jht_legendre_synth`` etc.) for the CUDA platform, so the native primitives' implementations
+are shared and the platform being compiled for picks the handler. It is found as
+``$JHT_NATIVE_CUDA_LIB``, the installed ``jht_native_cuda`` package (pinned to jht's version),
+or ``native/build/libjht_native_cuda.so`` of a source checkout (``native/cuda/build.sh``), and
+loaded only when JAX has a CUDA backend.
+
+:func:`covers` says which primitive / spin the kernels implement; the primitives' CUDA
+lowerings use them there and the JAX implementation elsewhere.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import warnings
+from pathlib import Path
+
+import jax
+
+# (C symbol in the library, FFI target name it is registered under)
+_TARGETS = (("jht_cuda_legendre_lambda", "jht_legendre_lambda"),
+            ("jht_cuda_legendre_synth", "jht_legendre_synth"))
+# (primitive kind, spin) pairs the kernels implement
+_COVERED = frozenset({("legendre_synth", 0)})
+
+_state: dict[str, bool] = {}
+why_unavailable = "not loaded yet"  # the reason available() is False, for messages
+
+
+def _library_path() -> Path | None:
+    env = os.environ.get("JHT_NATIVE_CUDA_LIB")
+    if env:
+        return Path(env)
+    try:
+        import jht_native_cuda  # type: ignore[import-not-found]
+    except ImportError:
+        pass
+    else:
+        from . import __version__
+
+        if jht_native_cuda.__version__ != __version__:
+            raise RuntimeError(f"jht_native_cuda {jht_native_cuda.__version__} does not match "
+                               f"jaxht {__version__}")
+        return Path(jht_native_cuda.library_path())
+    path = Path(__file__).resolve().parents[2] / "native" / "build" / "libjht_native_cuda.so"
+    return path if path.exists() else None
+
+
+def _has_cuda_backend() -> bool:
+    try:
+        return len(jax.devices("cuda")) > 0
+    except RuntimeError:
+        return False
+
+
+def _load() -> bool:
+    global why_unavailable
+    try:
+        path = _library_path()
+    except RuntimeError as e:
+        why_unavailable = str(e)
+        warnings.warn(f"jht: native CUDA kernels not used: {e}", stacklevel=3)
+        return False
+    if path is None:
+        why_unavailable = "not installed (native/cuda/build.sh)"
+        return False
+    if not _has_cuda_backend():
+        why_unavailable = "JAX has no CUDA backend"
+        return False
+    try:
+        lib = ctypes.cdll.LoadLibrary(str(path))
+    except OSError as e:
+        why_unavailable = f"failed to load {path}: {e}"
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
+    for symbol, target in _TARGETS:
+        jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(getattr(lib, symbol)),
+                                    platform="CUDA")
+    why_unavailable = ""
+    return True
+
+
+def available() -> bool:
+    """Load and register the kernels once; True if they are usable (else see
+    ``why_unavailable``)."""
+    if "ok" not in _state:
+        _state["ok"] = _load()
+    return _state["ok"]
+
+
+def covers(kind: str, spin: int) -> bool:
+    """Whether the CUDA kernels are available and implement primitive ``kind`` (e.g.
+    ``"legendre_synth"``) at ``spin``."""
+    return (kind, abs(int(spin))) in _COVERED and available()
+
+
+def require() -> None:
+    if not available():
+        raise RuntimeError(f"jht native CUDA kernels unavailable: {why_unavailable}")
