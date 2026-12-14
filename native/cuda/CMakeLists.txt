@@ -16,8 +16,12 @@ set_target_properties(jht_native_cuda PROPERTIES
   CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
   CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
   CUDA_RUNTIME_LIBRARY Static
-  # SASS for the RTX 30xx (8.6), Hopper (9.0) and Blackwell (10.0); PTX for later GPUs
-  CUDA_ARCHITECTURES "86-real;90-real;100-real;100-virtual")
+  # SASS for Ampere (8.0: A100; also what other 8.x GPUs without their own image run),
+  # the RTX 30xx (8.6), Hopper (9.0) and Blackwell (10.0); PTX for later GPUs
+  CUDA_ARCHITECTURES "80-real;86-real;90-real;100-real;100-virtual")
+# the lowest compute capability these images run on (10 major + minor): jht checks the
+# devices against it before using the library (jht_cuda_required_capability)
+target_compile_definitions(jht_native_cuda PRIVATE JHT_CUDA_MIN_CAPABILITY=80)
 target_include_directories(jht_native_cuda PRIVATE "${XLA_FFI_INCLUDE}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(jht_native_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
 # the C++ runtime statically too: the library loads into any Python process, whose libstdc++

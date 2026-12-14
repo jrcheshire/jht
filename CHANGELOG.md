@@ -17,9 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repeatable, the adjoint to rounding. Speed: `docs/gpu.md`.
 - The CUDA kernels ship as `jaxht-native-cuda12` and `jaxht-native-cuda13` (`pip install
   "jaxht[cuda12]"` / `"jaxht[cuda13]"`, pinned to jaxht's version): Linux x86-64 and aarch64,
-  static CUDA runtime, native code for compute capability 8.6 / 9.0 / 10.0 and PTX beyond;
-  built by `.github/workflows/native-wheels.yml` on a version tag. jht checks that the driver
-  supports the library's CUDA major version before using it.
+  static CUDA runtime, native code for compute capability 8.0 / 8.6 / 9.0 / 10.0 and PTX
+  beyond; built by `.github/workflows/native-wheels.yml` on a version tag. jht checks that
+  the driver supports the library's CUDA major version and that the GPUs have the compute
+  capability it needs before using it (else a warning, and the JAX implementation).
 - pixi environment `gpu13` (CUDA 13) next to `gpu` (CUDA 12.9), both with the CUDA compiler;
   `pixi run -e gpu build-native-cuda` builds the CUDA kernels from a checkout.
 - **Native CPU kernels for the off-grid stencil** (`native/`, through the XLA FFI): the

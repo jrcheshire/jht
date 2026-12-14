@@ -56,10 +56,11 @@ under every backend setting.
 Install with `pip install "jaxht[cuda12]"` or `"jaxht[cuda13]"`, matching your JAX's CUDA
 major version; each pins `jaxht-native-cuda12` / `-cuda13` to jaxht's version. The CUDA
 runtime is linked statically (only the driver is needed); native code for compute
-capability 8.6, 9.0 and 10.0, PTX beyond. From a checkout: `pixi run -e gpu
+capability 8.0, 8.6, 9.0 and 10.0, PTX beyond (run on 8.6 and 9.0 GPUs). From a checkout: `pixi run -e gpu
 build-native-cuda` writes `native/build/libjht_native_cuda.so`, which jht finds there or at
 `$JHT_NATIVE_CUDA_LIB`. jht loads the library when JAX has a CUDA backend, after checking
-that the driver supports its CUDA major version. `jht.set_backend` applies on GPU as on CPU:
+that the driver supports its CUDA major version and that every visible GPU has the compute
+capability the wheel needs (8.0); otherwise it warns once and runs its JAX implementation. `jht.set_backend` applies on GPU as on CPU:
 `"auto"` and `"native"` use the CUDA kernels, `"jax"` never.
 
 **Accuracy.** Gated against the JAX implementation on the same GPU and against the CPU

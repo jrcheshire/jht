@@ -64,6 +64,15 @@ def _has_cuda_backend() -> bool:
         return False
 
 
+def _capability_problem(need: int, have: int) -> str | None:
+    """Why devices of lowest compute capability ``have`` (10 major + minor; negative: unknown)
+    cannot run a library that needs ``need`` (0: no requirement recorded); None if they can."""
+    if need <= 0 or have >= need:
+        return None
+    found = "the devices could not be queried" if have < 0 else f"found {have // 10}.{have % 10}"
+    return f"needs GPUs of compute capability {need // 10}.{need % 10} or newer ({found})"
+
+
 def _load() -> bool:
     global why_unavailable
     try:
@@ -95,6 +104,13 @@ def _load() -> bool:
         rt = lib.jht_cuda_runtime_version()
         why_unavailable = (f"built for CUDA {rt // 1000}.{rt % 1000 // 10}, newer than this "
                            "NVIDIA driver supports")
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
+    need = getattr(lib, "jht_cuda_required_capability", None)
+    problem = _capability_problem(need() if need else 0,
+                                  lib.jht_cuda_lowest_device_capability() if need else -1)
+    if problem is not None:
+        why_unavailable = problem
         warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
         return False
     missing = [symbol for symbol, _ in _TARGETS if not hasattr(lib, symbol)]

@@ -687,6 +687,32 @@ extern "C" int jht_cuda_driver_supported() {
 
 extern "C" int jht_cuda_runtime_version() { return CUDART_VERSION; }
 
+// The compute capability (10 major + minor) the library's GPU images need of a device; 0 when
+// the build does not say (a development build for the machine's own GPU). The wheels set it
+// (native/cuda/CMakeLists.txt).
+#ifndef JHT_CUDA_MIN_CAPABILITY
+#define JHT_CUDA_MIN_CAPABILITY 0
+#endif
+extern "C" int jht_cuda_required_capability() { return JHT_CUDA_MIN_CAPABILITY; }
+
+// The lowest compute capability (10 major + minor) among the visible devices; -1 if they
+// cannot be queried. jht compares it with jht_cuda_required_capability before registering the
+// handlers: a kernel launched on a device without an image fails at the launch.
+extern "C" int jht_cuda_lowest_device_capability() {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return -1;
+  int lowest = -1;
+  for (int d = 0; d < n; ++d) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess)
+      return -1;
+    const int cap = 10 * major + minor;
+    if (lowest < 0 || cap < lowest) lowest = cap;
+  }
+  return lowest;
+}
+
 // The kernels' interface version (FFI arguments and their meaning): jht loads a library only
 // if it matches jht._native_cuda._ABI. Bump both when a handler's signature or semantics change.
 extern "C" int jht_cuda_abi() { return 2; }

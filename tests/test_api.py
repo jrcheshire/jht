@@ -209,3 +209,14 @@ def test_native_refuses_a_library_of_another_interface(monkeypatch):
     assert ctypes.cdll.LoadLibrary(str(path)).jht_native_abi() == _native._ABI - 1
     with pytest.warns(UserWarning, match="kernel interface"):
         assert _native._load() is None
+
+
+def test_cuda_capability_check():
+    """The CUDA loader's device check: a library that records the compute capability it needs
+    is used only on devices that have it."""
+    from jht._native_cuda import _capability_problem
+
+    assert _capability_problem(0, -1) is None  # a development build: no requirement
+    assert _capability_problem(80, 80) is None and _capability_problem(80, 90) is None
+    assert "8.0 or newer (found 7.5)" in _capability_problem(80, 75)
+    assert "could not be queried" in _capability_problem(80, -1)

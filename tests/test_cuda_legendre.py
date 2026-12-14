@@ -104,6 +104,16 @@ def test_seeds_at_true_colatitude(nside):
     TS.check_kernel_seeds(nside)
 
 
+def test_device_capability_is_reported():
+    """The loaded library reports this machine's lowest GPU compute capability (the loader
+    compares it with what the build needs)."""
+    import ctypes
+
+    lib = ctypes.cdll.LoadLibrary(str(_native_cuda._library_path()))
+    assert lib.jht_cuda_lowest_device_capability() >= 80
+    assert lib.jht_cuda_required_capability() in (0, 80)
+
+
 def test_lambda_rejects_bad_orders():
     with pytest.raises(ValueError):
         NL.lambda_table(np.zeros(3), [9], 0, 8)
