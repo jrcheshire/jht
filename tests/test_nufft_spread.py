@@ -3,11 +3,13 @@
 ``_spread_points`` writes one ``(W, W)`` window per point on a padded grid and folds the
 padding back. Gates, eager and compiled:
 
-* equal to the per-cell scatter-add (the jaxht 0.4.1 formulation, kept here as the
-  reference) to roundoff, for grids smaller and larger than the stencil, real and complex
-  values, points at the periodic edges, outside ``[0, 2 pi)`` and exactly on grid nodes;
+* equal to the per-cell scatter-add reference (``_spread_reference``) to roundoff, for
+  grids smaller and larger than the stencil, real and complex values, points at the
+  periodic edges, outside ``[0, 2 pi)`` and exactly on grid nodes;
 * the exact transpose of ``_interp_points``: ``Re<interp(g), v> == Re<g, spread(v)>``;
-* ``vmap`` over values with fixed points == a loop.
+* ``vmap`` over values with fixed points == a loop;
+* the grouped spread of prepared points and the per-cell spreads used off CPU, against
+  the same reference.
 
 Under the strict ``"native"`` backend a plan the native kernels do not cover (a stencil wider
 than the grid) is refused; the dispatching calls are then expected to raise.

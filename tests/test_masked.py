@@ -1,25 +1,22 @@
-"""Gates for partial-sky / masked analysis (:mod:`jht.masked`).
+"""Partial-sky / masked analysis (:mod:`jht.masked`), against healpy and dense oracles.
 
-Two estimators, with distinct, non-conflated contracts:
+Two estimators, with separate contracts (gate labels as in ``docs/masked.md``):
 
-* :func:`jht.masked.pseudo_alm` -- the masked pseudo-a_lm.  The **unweighted**
-  (uniform) pseudo-a_lm ``(4pi/Npix) S^T(M m)`` is the canonical,
-  weight-unambiguous quantity, gated == healpy/ducc to machine precision
-  (``M-pseudo``).  (The ring-weighted/iterated pseudo-a_lm is jht's own
-  conditioned estimator -- a different weight solver from healpy's -- so it is
-  only *comparable*, not identical; that is characterised in ``scripts/masked_sweep.py``,
-  not gated here, exactly as the full-sky ``test_vs_healpy`` is.)
-* :func:`jht.masked.deconvolve` -- the cut-sky CG deconvolution.  For noiseless
-  band-limited data it recovers the **true a_lm** wherever the cut leaves the
-  modes constrained (the operator is well-conditioned on the active band),
-  *independently of the weights*; gated == truth and == the explicit dense
-  normal-equations solve (``M-deconv``).  Recovery degrades as the cut grows
-  (near-null modes) -- characterised, not gated tight, per the project's
-  "never conflate cut-information-loss with quadrature" rule.
+* :func:`jht.masked.pseudo_alm` -- the masked pseudo-a_lm. The unweighted pseudo-a_lm
+  ``(4pi/Npix) S^T(M m)`` is weight-independent and gated == healpy to machine precision
+  (``M-pseudo``). The ring-weighted, iterated pseudo-a_lm uses a different weight solver
+  from healpy's, so it is comparable but not identical; it is characterized in
+  ``scripts/masked_sweep.py``, not gated here.
+* :func:`jht.masked.deconvolve` -- the cut-sky CG deconvolution. For noiseless
+  band-limited data it recovers the true a_lm wherever the cut leaves the modes
+  constrained, independently of the weights; gated == truth and == the dense
+  normal-equations solve (``M-deconv``). Recovery degrades as the cut grows (near-null
+  modes); that is characterized, not gated, so cut information loss is not confused with
+  quadrature error.
 
-Plus the machinery the above rests on: the ``(2-delta_{m0})``-weighted isometry
-``T`` (``M-isometry``) and the masked normal operator (``M-operator``: matches
-the explicit dense matrix, symmetric, PSD).
+Also the ``(2-delta_{m0})``-weighted isometry ``T`` (``M-isometry``), the masked normal
+operator (``M-operator``: matches the dense matrix, symmetric, PSD) and the mask = 1
+limit (``M-fsky->1``).
 """
 
 from __future__ import annotations

@@ -1,23 +1,18 @@
-"""GPU (CUDA) parity + benchmark harness for the jht on-grid transforms.
+"""GPU parity check and timing of the on-grid transforms.
 
-jht is pure JAX, so the transforms run on a CUDA GPU with no code change. This
-script validates and characterizes that on hardware::
+    pixi run -e gpu python scripts/gpu_check.py            # on an NVIDIA machine
+    pixi run -e gpu python scripts/gpu_check.py --max 1024 [--parity-only]
 
-    pixi run -e gpu python scripts/gpu_check.py            # on an NVIDIA box
-    pixi run -e gpu python scripts/gpu_check.py --max 1024
+Prints the visible devices; if a GPU is present, the float64 GPU-vs-CPU relative
+difference of ``synthesis`` and ``map2alm`` (``niter=3``) per ``(nside, lmax, spin)``
+(gate ~1e-12; an OOM or compile failure is reported in the row); then, on the default
+device, the compile time and steady-state times of synthesis / adjoint / map2alm and of a
+``vmap`` batch; finally host peak RSS and (on GPU) device peak bytes. Without a GPU the
+parity table is skipped and timing runs on the CPU. See ``docs/gpu.md``.
 
-It (1) reports the visible devices; (2) if a GPU is present, checks **fp64 parity
-GPU-vs-CPU** to ~1e-12 across the supported regime; (3) times synthesis / adjoint /
-map2alm and a ``vmap``-over-realizations batch on the default device; (4) reports
-host peak RSS and (on GPU) device peak bytes.
-
-On a CPU-only machine (e.g. osx-arm64 dev) it still runs -- parity is skipped and
-timing is on the CPU -- so it is never dead code. The *measured* GPU numbers are
-deferred to the NVIDIA box. See ``docs/gpu.md``.
-
-Parity note: ``jht.healpix._prepare`` is ``lru_cache``-d (its large tables are built
-inside each kernel's trace), so to genuinely run the same program on each device we
-clear the caches and rebuild under ``jax.default_device(dev)``.
+``jht.healpix._prepare`` and ``jht._analysis._wvec`` are ``lru_cache``-d, so each parity
+leg clears them and rebuilds under ``jax.default_device(dev)`` to run the same program on
+each device.
 """
 
 from __future__ import annotations
@@ -37,7 +32,7 @@ import jht  # noqa: E402
 from jht import _analysis  # noqa: E402  (the analysis impl module, for _wvec cache)
 from jht import healpix as _healpix  # noqa: E402
 
-# nside -> lmax (the band-limit caps lmax ~ 1000; below that ~1.5*nside)
+# (nside, lmax): lmax = 1.5 nside through nside 512, capped at 1000 above.
 LADDER = [(64, 96), (128, 192), (256, 384), (512, 768), (1024, 1000), (2048, 1000)]
 
 
@@ -109,9 +104,8 @@ def _relerr(a, b) -> float:
 
 
 def _safe_relerr(make_gpu, make_cpu) -> float | str:
-    """``relerr(make_gpu(), make_cpu())`` but report OOM / ptxas / error in-band, so a
-    small MIG slice (a 5 GB MIG can't hold nside=2048 map2alm at runtime) still
-    yields the row -- the synth parity is reported even when map2alm OOMs."""
+    """``relerr(make_gpu(), make_cpu())``, or ``"OOM"`` / ``"ptxas-FAIL"`` / ``"ERR:..."``
+    on failure, so the row still reports synthesis parity when map2alm does not fit."""
     try:
         return _relerr(make_gpu(), make_cpu())
     except Exception as exc:  # noqa: BLE001 -- in-band slice/compile failure reporting
@@ -146,7 +140,7 @@ def bench(nside, lmax, spin, rng, batch=8) -> dict:
     c_syn, r_syn = timed(lambda: jht.synthesis(alm, nside, lmax, spin))
     _, r_adj = timed(lambda: jht.adjoint_synthesis(m0, nside, lmax, spin))
     _, r_m2a = timed(lambda: jht.map2alm(m0, nside, lmax, spin, niter=3), n=2)
-    # vmap over realizations (pre-warm the prepared-kernel cache before vmap)
+    # vmap over realizations (the prepared-kernel cache is warm from the calls above)
     batch_alm = jax.device_put(np.stack([alm] * batch))
     vsyn = jax.vmap(lambda a: jht.synthesis(a, nside, lmax, spin))
     _, r_vsyn = timed(lambda: vsyn(batch_alm), n=2)

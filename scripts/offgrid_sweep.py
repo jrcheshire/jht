@@ -1,10 +1,13 @@
-"""Off-grid NUFFT characterization: accuracy vs (epsilon) and timing/memory.
+"""Accuracy of ``jht.synthesis_general`` against epsilon, and a timing pass.
 
-Exercises the production ``jht.synthesis_general`` / ``adjoint_synthesis_general``
-(spin 0-3) against the exact direct sum (the perfect oracle) and ducc0 (if present),
-across the kernel-DB epsilon tiers, plus a synthesis/adjoint timing pass.
+Accuracy: for spin 0 .. 3 at ``--npts`` random points and lmax ``--max``, prints the
+max-abs difference from the exact direct sum (and from ducc0, if installed) at
+epsilon 1e-6, 1e-8, 1e-10; the source of the kernel table ``_nufft._KERNEL_DB`` and of the
+accuracy table in ``docs/offgrid.md``. Timing: one jitted synthesis and adjoint call
+(after a warm-up) for spin 0 and 2 at 50,000 points, epsilon 1e-10, lmax
+``min(--max, 512)``, with rough grid and stencil footprints.
 
-Run:  pixi run python scripts/offgrid_sweep.py [--max LMAX] [--npts N]
+    pixi run python scripts/offgrid_sweep.py [--max LMAX] [--npts N]
 """
 
 from __future__ import annotations
@@ -118,9 +121,9 @@ def timing(lmax, npts):
         adj(f, loc).block_until_ready()
         t_adj = time.time() - t0
         print(f"  spin={spin}: synthesis {1e3 * t_syn:6.0f} ms   adjoint {1e3 * t_adj:6.0f} ms")
-    # footprint is dominated by the NUFFT (Npts, W, W) stencil, not the DFS grid.
+    # rough footprints: the oversampled grid, and an (Npts, W, W) stencil if materialized
     grid = (2.0**2) * (2 * lmax) ** 2 * 16 / 1e9  # ~sigma^2 (2 lmax)^2 complex
-    W = 14  # eps=1e-10 kernel half-width (_nufft._KERNEL_DB)
+    W = 14  # kernel width at eps=1e-10 (_nufft._KERNEL_DB)
     stencil = npts * W * W * 16 / 1e9
     print(f"  (DFS grid ~{grid:.2f} GB; NUFFT stencil Npts*W^2 ~{stencil:.2f} GB at W=14)")
 

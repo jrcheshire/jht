@@ -13,6 +13,7 @@ Per ``(lmax, spin)``, best-of steady-state times of each stage, jitted on its ow
   transpose;
 * ``sky_to_grid`` / ``grid_to_sky`` and ``synthesis_general`` / ``adjoint`` whole, for scale.
 
+Prints the times per case (ms) and the peak RSS; ``--out`` appends one JSON line per case.
 ``--threads N`` as in ``bench_legendre.py`` (XLA: only ``N = 1`` is enforced); fixed per
 process.
 """

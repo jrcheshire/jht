@@ -1,27 +1,27 @@
-"""Numerically stable normalized associated-Legendre recursion (spin-0).
+"""Normalized associated-Legendre and Wigner-d recursions, and the l-contractions built on them.
 
-Computes the fully-normalized associated Legendre functions
+The fully normalized associated Legendre functions
 
     lambda_{l,m}(theta) = sqrt((2l+1)/(4 pi) * (l-m)!/(l+m)!) * P_l^m(cos theta)
 
-with the Condon-Shortley phase, so that ``lambda_{l,m}(theta) == Re Y_{l,m}(theta, phi=0)``
-in the orthonormal spherical-harmonic convention used by healpy and ducc0
-(``map = sum_{l,m} a_{l,m} Y_{l,m}``, no extra 4 pi factor).
+carry the Condon-Shortley phase, so ``lambda_{l,m}(theta) == Re Y_{l,m}(theta, phi=0)`` in
+the orthonormal convention of healpy and ducc0 (``map = sum_{l,m} a_{l,m} Y_{l,m}``, no
+extra 4 pi factor). Their spin-weighted counterparts ``{}_s lambda_{l,m}`` come from the
+Wigner-d functions.
 
-It uses the three-term recursion in ``l`` at fixed ``m`` (libsharp /
-Kostelec-Rockmore), run in the **increasing-l** direction, stabilized by a
-**branch-free per-step log-renormalization**: at every step the running pair is
-rescaled to unit norm and the logarithm of the scale is accumulated, so the
-mantissas stay O(1) while the true magnitude is carried in the (real-valued)
-log-scale.  This avoids the under/overflow that kills a naive recursion near the
-poles (where the sectoral seed carries ``sin(theta)**m``); float64 roundoff grows
-as ~eps*sqrt(l) and is measured flat to l = 32000.
+Both use the three-term recursion in increasing ``l`` at fixed ``m`` (libsharp /
+Kostelec-Rockmore) with branch-free per-step log-renormalization: each step rescales the
+running pair to unit norm and accumulates the log of the scale, so the mantissas stay O(1)
+and the magnitude, which under/overflows near the poles (the sectoral seed carries
+``sin(theta)**m``), is carried in the log. float64 roundoff grows as ~eps*sqrt(l).
 
-The spin-weighted functions use the Wigner-d three-term recursion with the same
-renormalization (:func:`wigner_d_column`, :func:`spin_weighted_lambda`).
+The per-order functions (:func:`normalized_legendre`, :func:`wigner_d_column`,
+:func:`spin_weighted_lambda`) are the reference. The transforms use the all-m form below:
+every order in one ``lax.scan`` over l, with triangle folding, l-blocked contractions and
+the north/south reflection, never materializing the full lambda table.
 
-Library code does **not** enable x64; callers opt in per entry point via
-``jax.config.update("jax_enable_x64", True)``.  Accuracy work needs float64.
+Library code does not enable x64; callers opt in per entry point via
+``jax.config.update("jax_enable_x64", True)``. Accuracy needs float64.
 """
 
 from __future__ import annotations
@@ -75,7 +75,8 @@ _half_log_lock = threading.Lock()
 
 def _half_log_central(j: int) -> list[float]:
     """``log(C(2n, n) / 4^n) / 2`` for ``n = 0 .. j`` (at least): half the sum of
-    ``log1p(-1 / 2k)``, ``k <= n``, accumulated with a compensated (Neumaier) sum."""
+    ``log1p(-1 / 2k)``, ``k <= n``, accumulated with a compensated (Neumaier) sum. The
+    shared table is extended under a lock."""
     if j >= len(_HALF_LOG_CENTRAL):
         with _half_log_lock:
             total, comp = _half_log_state
@@ -173,9 +174,9 @@ def normalized_legendre(x, m: int, lmax: int, versine=None) -> jax.Array:
         p, q, s = carry
         a_l, b_l = coef
         raw = a_l * x * p - b_l * q  # mantissa of lambda_l at scale s
-        # renormalize the new pair (lambda_l, lambda_{l-1}) = (raw, p) to unit norm.
-        # using the pair norm (never the single iterant) avoids dividing by a near-zero
-        # when lambda_l crosses a root, which would inflate the carried lambda_{l-1}.
+        # renormalize the new pair (lambda_l, lambda_{l-1}) = (raw, p) to unit norm. The pair
+        # norm, not |lambda_l|: that is near zero at a root of lambda_l and dividing by it
+        # would inflate the carried lambda_{l-1}.
         r = jnp.sqrt(raw * raw + p * p)
         r = jnp.where(r == 0.0, 1.0, r)
         new_p = raw / r
@@ -189,20 +190,20 @@ def normalized_legendre(x, m: int, lmax: int, versine=None) -> jax.Array:
 
 
 # --------------------------------------------------------------------------- #
-# Spin-weighted (Wigner-d) recursion -- spin-0 is the m'=0 special case.
+# Spin-weighted (Wigner-d) recursion; spin 0 is the M' = 0 case.
 #
-# The spin-weighted harmonics relate to the Wigner small-d functions by
-# (libsharp Eq. 10):   {}_s lambda_{l,m}(theta) = (-1)^m sqrt((2l+1)/4pi) d^l_{-m,s}(theta).
-# The d^l_{M,M'} obey a three-term recursion in l (libsharp Eq. 11 /
-# Kostelec-Rockmore), solved upward for d^{l+1}:
+# The spin-weighted functions relate to the Wigner small-d functions by (libsharp Eq. 10)
+#   {}_s lambda_{l,m}(theta) = (-1)^m sqrt((2l+1)/4pi) d^l_{-m,s}(theta).
+# The d^l_{M,M'} obey a three-term recursion in l (libsharp Eq. 11 / Kostelec-Rockmore),
+# solved upward for d^{l+1}:
 #
 #   d^{l+1} = [ (A_l x + C_l) d^l - B_l d^{l-1} ],  x = cos(theta),
 #   A_l = (2l+1) l (l+1) / D_l,  C_l = -(2l+1) M M' / D_l,
 #   B_l = (l+1) sqrt((l^2-M^2)(l^2-M'^2)) / D_l,
 #   D_l = l sqrt(((l+1)^2-M^2)((l+1)^2-M'^2)).
 #
-# Same branch-free log-renorm as the scalar case.  Seeded at l_min=max(|M|,|M'|),
-# where the explicit Wigner formula collapses to a single (exact) term.
+# Same branch-free log-renormalization as the scalar case. Seeded at l_min = max(|M|, |M'|),
+# where Wigner's explicit formula has a single term.
 # --------------------------------------------------------------------------- #
 def wigner_recurrence_coeffs(M: int, Mp: int, lmin: int, lmax: int):
     """Static A_l, C_l, B_l for l = lmin .. lmax-1 (each produces d^{l+1})."""
@@ -268,10 +269,11 @@ def wigner_d_column(x, M: int, Mp: int, lmax: int, versine=None) -> jax.Array:
 
 
 def spin_weighted_lambda(x, m: int, spin: int, lmax: int, versine=None) -> jax.Array:
-    """``{}_s lambda_{l,m}(theta)`` for ``l = max(m,|spin|) .. lmax``.
+    """``{}_s lambda_{l,m}(theta)`` for ``l = lmin .. lmax``, ``lmin = max(m, |spin|)``.
 
-    spin-0 (``spin=0``) returns the same functions as :func:`normalized_legendre`
-    (it is the m'=0 case of the shared Wigner-d recursion).
+    Returns ``(lmax - lmin + 1, T)`` for ``T`` colatitudes ``x = cos(theta)``
+    (``versine``: :func:`ring_logs`). ``spin=0`` gives the functions of
+    :func:`normalized_legendre`, through the Wigner-d recursion.
     """
     m, spin = int(m), int(spin)
     lmin = max(m, abs(spin))
@@ -282,23 +284,19 @@ def spin_weighted_lambda(x, m: int, spin: int, lmax: int, versine=None) -> jax.A
 
 
 # --------------------------------------------------------------------------- #
-# Vectorized all-m recursion + fused contraction.
+# All-m recursion.
 #
-# The per-m functions above are the reference.  The transforms run every m through
-# a single ``lax.scan`` over l (one fused, jit/vmap-clean kernel
-# instead of lmax+1 eager scans), and **fuse the l-contraction into the scan** so
-# the full lambda table is never materialized -- peak memory is O(M.n_theta), not
-# O(L.M.n_theta) (~16 GB/component at nside=2048).  The static recurrence/seed
-# tables are built once in numpy by reusing the exact coefficient helpers above,
-# so the numerics are identical to the reference by construction:
+# The transforms advance every order m together in one ``lax.scan`` over l and contract
+# inside the scan, so the full (L, M, n_theta) lambda table is never materialized: peak
+# memory is O(M n_theta) plus a block stack. The per-(l, m) tables use the coefficient
+# formulas of the per-order functions above:
 #
-#   spin-0 -> Legendre 3-term (a_l, b_l) + sectoral seed   (pref == 1)
-#   spin-2 -> Wigner-d 3-term (A_l, C_l, B_l) + exact seed  (pref = (-1)^m * sqrt((2l+1)/4pi))
+#   spin 0 -> Legendre 3-term (a_l, b_l) + sectoral seed   (pref = 1)
+#   spin s -> Wigner-d 3-term (A_l, C_l, B_l) + exact seed (pref = (-1)^m * sqrt((2l+1)/4pi))
 #
-# Tables are stored l-major ((lmax+1, M)) so the scan iterates over the leading
-# axis directly.  lambda_{l,m} carries an O(1) mantissa + a log-scale (the same
-# branch-free log-renorm as the reference); inactive (l<lmin(m)) and seed
-# (l==lmin(m)) steps are handled branch-free via per-(l,m) masks.
+# Tables are l-major ((lmax+1, M)), so the scan iterates over the leading axis. Each
+# lambda_{l,m} is an O(1) mantissa and a log-scale, as in the reference; inactive
+# (l < lmin(m)) and seed (l == lmin(m)) steps are handled branch-free by per-(l, m) masks.
 # --------------------------------------------------------------------------- #
 class RecursionPlan(NamedTuple):
     """Recursion inputs for one spin: colatitudes ``x = cos(theta)``, ``spin``, ``lmax`` and
@@ -318,11 +316,10 @@ class RecursionPlan(NamedTuple):
 def build_recursion_plan(x, spin: int, lmax: int, versine=None) -> RecursionPlan:
     """Plan for the vectorized all-m recursion at colatitudes ``x = cos(theta)``.
 
-    ``spin`` is an integer with ``|spin| <= 3`` (on-grid uses 0, +-2; the off-grid
-    NUFFT path also uses +-1, +-3 for pointing-derivative templates).  ``x`` is a
-    concrete ``(n_theta,)`` array (geometry is static).  ``versine``: ``(1 - cos theta,
-    1 + cos theta)`` from the ring geometry, which a grid with rings near a pole should
-    pass (:func:`ring_logs`; default: from ``x``).
+    ``spin``: integer, ``|spin| <= 3`` (on-grid uses 0 and +-2; off-grid also +-1, +-3).
+    ``x``: concrete ``(n_theta,)`` array (geometry is static). ``versine``:
+    ``(1 - cos theta, 1 + cos theta)`` from the ring geometry, which a grid with rings near
+    a pole should pass (:func:`ring_logs`; default: from ``x``).
     """
     spin = int(spin)
     if abs(spin) > 3:
@@ -436,8 +433,7 @@ def _plan_arrays(plan: RecursionPlan):
     ``(M, n_theta)`` grids are computed in-graph and passed through
     ``optimization_barrier``, so XLA neither folds them back into embedded constants nor
     keeps a copy per use site. Every table matches the reference exactly except
-    ``seed_log``, which differs by <= 1 ulp under jit (XLA contracts multiply-add); through
-    the recursion that is ~5e-15 relative at lmax=192 and ~2e-13 at lmax=4000.
+    ``seed_log``, which differs by at most 1 ulp under jit (XLA contracts multiply-add).
     """
     spin, lmax = plan.spin, plan.lmax
     M = lmax + 1
@@ -485,10 +481,12 @@ def _plan_arrays(plan: RecursionPlan):
 
 
 def _rec_step(p, q, s, A_c, B_c, C_c, is_seed_c, is_active_c, x, seed_sign, seed_log):
-    """One l-step of the all-m recursion; returns the new carry and lambda row.
+    """One l-step of the all-m recursion; returns the new carry ``(p, q, s)`` and lambda row.
 
-    ``p, q, s`` are ``(M, T)`` (mantissa of lambda_{l-1}, lambda_{l-2}, and the
-    log-scale).  ``A_c, B_c, C_c, is_*_c`` are the ``(M,)`` column for this l.
+    ``p, q, s`` are ``(M, T)``: the mantissas of lambda_{l-1} and lambda_{l-2}, and their
+    shared log-scale. ``A_c, B_c, C_c, is_*_c`` are the ``(M,)`` columns for this l; a
+    seed step loads ``seed_sign`` / ``seed_log``, an inactive step keeps the carry and
+    emits 0.
     """
     raw = (A_c[:, None] * x[None, :] + C_c[:, None]) * p - B_c[:, None] * q
     r = jnp.sqrt(raw * raw + p * p)
@@ -507,16 +505,14 @@ def _rec_step(p, q, s, A_c, B_c, C_c, is_seed_c, is_active_c, x, seed_sign, seed
 # --------------------------------------------------------------------------- #
 # l-blocked contraction.
 #
-# The recursion state (p, q, s) does not depend on the data, so under ``vmap`` over
-# maps it is computed once and shared; only the contraction scales with the batch.
-# Contracting one l-row at a time streams the whole (batch, M, T) accumulator (or,
-# for the adjoint, the batched data) through memory once per l, which is
-# bandwidth-bound.  Every contraction below instead runs the unchanged per-l
-# recursion over a block of K steps (an inner ``lax.scan`` emitting a (K, R, T)
-# lambda stack over the R folded rows, see "Triangle folding") and contracts the
-# block as one batched-over-rows matrix product.  lambda is bitwise unchanged; only
-# the order of the l-sum differs.  Peak extra memory is the lambda stack, O(K.R.T),
-# never the full (L, M, T) table.
+# The recursion state (p, q, s) does not depend on the data, so under ``vmap`` over maps
+# it is computed once and shared; only the contraction scales with the batch. Contracting
+# one l-row at a time would stream the whole (batch, M, T) accumulator (or, for the
+# adjoint, the batched data) through memory once per l. Each contraction below instead
+# runs the per-l recursion over a block of K steps (an inner ``lax.scan`` emitting a
+# (K, R, T) lambda stack over the R folded rows; see "Triangle folding") and contracts the
+# block as one matrix product batched over rows. lambda is bitwise unchanged; only the
+# order of the l-sum differs. The extra memory is the lambda stack, O(K R T).
 # --------------------------------------------------------------------------- #
 _ELL_BLOCK: int | str = "auto"
 _ELL_BLOCK_MAX = 32
@@ -524,17 +520,18 @@ _ELL_BLOCK_BUDGET_BYTES = 512 * 2**20  # lambda-stack budget for the "auto" rule
 
 
 def set_ell_block(k: int | str) -> None:
-    """Set the l-block size ``K`` of the Legendre contraction for subsequent transforms.
+    """Set the l-block size ``K`` of the JAX Legendre contraction for subsequent transforms.
 
-    ``"auto"`` (default) picks ``K = clamp(budget // (n_stacks * R * T * 8), 1, 32)``
-    (``R = ceil((lmax+1)/2)`` folded rows, ``T`` colatitudes) with a 512 MiB budget for
-    the per-block lambda stack(s): ``K = 32`` to beyond nside 512, smaller at high nside.  An integer ``k >= 1`` pins it; ``k = 1``
-    contracts one l-row at a time.  Results agree to rounding for every ``K``; the
-    choice trades memory (O(K M T) per stack) for fewer passes over the
-    accumulators, which matters for batched (``vmap``) transforms.
+    ``"auto"`` (default) picks ``K = clamp(budget // (n_stacks * R * T * 8), 1, 32)`` with
+    a 512 MiB budget for the per-block lambda stacks (``R = ceil((lmax+1)/2)`` folded rows,
+    ``T`` colatitudes, ``n_stacks`` = 1 for spin 0, 2 otherwise): ``K = 32`` to beyond
+    nside 512, smaller above. An integer ``k >= 1`` pins it; ``k = 1`` contracts one l-row
+    at a time. Results agree to rounding for every ``K``; a larger ``K`` costs memory
+    (O(K R T) per stack) for fewer passes over the accumulators, which matters for batched
+    (``vmap``) transforms. The native kernels ignore it.
 
-    Process-global, like :func:`jht.set_azimuth_fft_mode`; it is part of the
-    transform cache key, so changing it compiles fresh kernels.
+    Process-global, like :func:`jht.set_azimuth_fft_mode`; it is part of the transform
+    cache key, so changing it compiles fresh kernels.
     """
     if isinstance(k, bool) or not (k == "auto" or (isinstance(k, int) and k >= 1)):
         raise ValueError(f"ell block must be 'auto' or an int >= 1, got {k!r}")
@@ -696,6 +693,7 @@ def _unfold_cells(fold: _Fold, b_folded, lmax: int):
 
 
 def _parity_cells(fold: _Fold):
+    """``(-1)^l`` per folded cell, ``(S, R)``."""
     return jnp.asarray(np.where(fold.ell % 2 == 0, 1.0, -1.0))
 
 
@@ -705,6 +703,9 @@ def _sel(phb, b, a):
 
 
 def _one_state_step(x, ss_a, ss_b, sl_a, sl_b):
+    """Scan body of the folded sweep: one :func:`_rec_step`, each row's seed taken from
+    order m_A or m_B per its phase."""
+
     def step(carry, xs):
         p, q, s = carry
         A_c, B_c, C_c, seed_c, act_c, phb_c = xs
@@ -717,6 +718,7 @@ def _one_state_step(x, ss_a, ss_b, sl_a, sl_b):
 
 
 def _two_state_step(x, seeds_p, seeds_m):
+    """As :func:`_one_state_step`, advancing the +s and -s recursions together."""
     ssp_a, ssp_b, slp_a, slp_b = seeds_p
     ssm_a, ssm_b, slm_a, slm_b = seeds_m
 
@@ -744,9 +746,8 @@ def synth_contract(plan: RecursionPlan, x, alm_dense, ell_block: int | str = "au
     """``F_m(theta) = sum_l alm_dense[m,l] * lambda^s_{l,m}(theta)`` for all m.
 
     ``alm_dense`` is the dense ``(M, lmax+1)`` coefficient grid (``a_{l,m}``, zero
-    where ``l < lmin(m)``).  Returns ``F`` of shape ``(M, n_theta)`` complex --
-    the per-m ring coefficients before the phi-FFT.  ``ell_block``: see
-    :func:`set_ell_block`.
+    where ``l < lmin(m)``). Returns ``F``, ``(M, n_theta)`` complex: the per-m ring
+    coefficients before the phi-FFT. ``ell_block``: see :func:`set_ell_block`.
     """
     fold = _fold_np(plan.lmax, abs(plan.spin))
     A, B, C, pref, ss_a, ss_b, sl_a, sl_b = _fold_tables(plan, fold)
@@ -799,30 +800,28 @@ def adjoint_contract(plan: RecursionPlan, x, V, ell_block: int | str = "auto") -
 
 
 # --------------------------------------------------------------------------- #
-# North/South (equatorial) symmetry.
+# North/south symmetry.
 #
-# HEALPix rings come in reflected pairs (z, -z) with equal length and phi0.  The
-# recursion -- ~98% of the transform cost -- need only run over the north half +
-# equator (~2.nside colatitudes) because of the reflection parity
+# HEALPix rings come in reflected pairs (z, -z) of equal length and phi0, and
 #
-#     lambda^s_{l,m}(pi - theta) = (-1)^{l+m} lambda^{-s}_{l,m}(theta).
+#     lambda^s_{l,m}(pi - theta) = (-1)^{l+m} lambda^{-s}_{l,m}(theta),
 #
-# spin-0 (s = -s): one half-grid scan gives both hemispheres from a "total" and a
-# "signed" accumulator (F_north = sum_l c, F_south = (-1)^m sum_l (-1)^l c).  The
-# +-s coupling means spin s != 0 needs the d^{+s} and d^{-s} recursions advanced
-# *together* over the half grid (still one half-grid pass each -> the 2x win), but
-# with the south hemisphere of each channel built from the *other* spin's column.
-# The on-grid transforms use this for spin 0 / 2, the off-grid harmonic stage (on its
-# Clenshaw-Curtis grid, also reflection-symmetric) for spin 0 .. 3.
+# so the recursion runs only over the north half and equator (2 nside colatitudes).
+# Spin 0 (s = -s): one half-grid sweep feeds a "total" and a "signed" accumulator,
+# F_north = sum_l c and F_south = (-1)^m sum_l (-1)^l c. Spin s != 0: the d^{+s} and
+# d^{-s} recursions advance together over the half grid, and each channel's south
+# hemisphere is built from the other spin's column. The on-grid transforms use this for
+# spin 0 / 2, the off-grid harmonic stage (on its reflection-symmetric Clenshaw-Curtis
+# grid) for spin 0 .. 3.
 # --------------------------------------------------------------------------- #
 def synth_contract_eo(
     plan: RecursionPlan, x, alm_dense, ell_block: int | str = "auto", lam=None
 ):
     """Half-grid synthesis (spin-0): returns ``(F_total, F_signed)`` of shape ``(M, T)``.
 
-    ``F_total = sum_l alm pref lambda``  and  ``F_signed = sum_l (-1)^l alm pref lambda``
-    over the (north-half) colatitudes ``x``.  The caller forms
-    ``F_north = F_total`` and ``F_south = (-1)^m F_signed``.  ``lam``: optional stored
+    ``F_total = sum_l alm pref lambda`` and ``F_signed = sum_l (-1)^l alm pref lambda``
+    over the north-half colatitudes ``x``. The caller forms ``F_north = F_total`` and
+    ``F_south = (-1)^m F_signed``. ``lam``: optional stored
     ``(nb, K, R, T)`` table from :func:`lambda_blocks_one`, read in place of the
     recursion (its ``K`` overrides ``ell_block``).
     """
@@ -907,7 +906,7 @@ def _two_state_arrays(plan_p: RecursionPlan, plan_m: RecursionPlan, fold: _Fold)
     """Folded tables to drive the d^{+s} and d^{-s} recursions together over the half grid.
 
     ``plan_p`` / ``plan_m`` share ``pref`` and the active / seed masks (same |spin|) and
-    differ only in the recurrence coeffs and the seeds.
+    differ only in the recurrence coefficients and the seeds.
     """
     Ap, Bp, Cp, pref, *seeds_p = _fold_tables(plan_p, fold)
     Am, Bm, Cm, _pf, *seeds_m = _fold_tables(plan_m, fold)
@@ -1046,11 +1045,11 @@ def adjoint_contract_ns(
 # Stored lambda tables.
 #
 # The half-grid contractions above can read lambda from a stored (nb, K, R, T) table
-# instead of running the recursion.  The builders below run the same folded sweep
-# (_fold_tables + _one_state_step / _two_state_step, same blocking) and keep every
-# block's lambda stack, so a stored table holds the values the recursion path computes
-# per call; the contraction then repeats the same GEMMs in the same order.  Size is
-# 8 * nb * K * R * T bytes per table (R = ceil((lmax+1)/2), T = 2*nside).
+# instead of running the recursion. The builders below run the same folded sweep
+# (_fold_tables + _one_state_step / _two_state_step, same blocking) and keep every block's
+# lambda stack, so a stored table holds the values the recursion computes per call and
+# the contraction repeats the same GEMMs in the same order. Size: 8 * nb * K * R * T bytes
+# per table (R = ceil((lmax+1)/2), T = 2*nside).
 # --------------------------------------------------------------------------- #
 def _check_lam(lam, fold: _Fold, T: int) -> int:
     """Validate a stored ``(nb, K, R, T)`` table against the fold; return its ``K``."""
@@ -1081,7 +1080,7 @@ def lambda_blocks_one(plan: RecursionPlan, x, K: int) -> jax.Array:
 
 
 def lambda_blocks_two(plan_p: RecursionPlan, plan_m: RecursionPlan, x, K: int):
-    """Stored ``(lam_p, lam_m)`` tables, each ``(nb, K, R, T)``, of the two-state sweep (spin 2)."""
+    """Stored ``(lam_p, lam_m)`` tables, each ``(nb, K, R, T)``, of the two-state sweep (spin s)."""
     fold = _fold_np(plan_p.lmax, abs(plan_p.spin))
     Ap, Bp, Cp, Am, Bm, Cm, _pref, seeds_p, seeds_m = _two_state_arrays(plan_p, plan_m, fold)
     x = jnp.asarray(x)

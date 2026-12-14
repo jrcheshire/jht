@@ -1,14 +1,13 @@
-"""Looped azimuth mode: O(1) compiled FFT-kernel count, SHT-heavy-graph compilation,
-and high-l / large-L correctness.  SLOW (manual full suite, not the per-push gate).
+"""Looped azimuth FFT mode: O(1) FFT-kernel count, SHT-heavy graph compilation, and
+high-l correctness against healpy and ducc0. All ``slow`` (full suite only).
 
-* The default path emits one FFT kernel per distinct ring length (``= nside``); the
-  looped path emits the belt's native FFT plus one common chirp-z length -- O(1),
-  independent of nside, which keeps SHT-heavy graphs under XLA's executable-size limit.
-* A self-contained SHT-heavy graph (the ``S^T diag(w) S`` normal operator applied
-  repeatedly -- the shape that multiplies the per-SHT kernel count) must compile as
-  one executable under the looped mode and match the default numerically.
-* High-l parity (large Bluestein length L) vs healpy AND ducc0, to confirm the chirp
-  ``k^2 mod 2N`` precision holds well past the fast-suite sizes.
+* The unrolled mode emits one FFT kernel per distinct ring length (``= nside``); the
+  looped mode emits the belt's native FFT plus one common chirp-z length, independent
+  of nside, which keeps SHT-heavy graphs under XLA's executable-size limit.
+* An SHT-heavy graph (the ``S^T diag(w) S`` normal operator applied repeatedly) compiles
+  as one executable in looped mode and matches the unrolled mode.
+* High-l synthesis (large Bluestein length L) in looped mode matches healpy and ducc0,
+  so the chirp's ``k^2 mod 2N`` argument reduction holds well past the fast-suite sizes.
 """
 
 from __future__ import annotations
@@ -63,7 +62,7 @@ def _ducc_synthesis(alm2d, nside, lmax, spin):
 
 
 # --------------------------------------------------------------------------- #
-# (d) O(1) compiled-kernel count (structural proxy: distinct FFT lengths)
+# O(1) compiled-kernel count (structural proxy: distinct FFT lengths)
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("nside", [16, 32, 64, 128])
 def test_looped_kernel_count_is_O1(nside):
@@ -78,9 +77,9 @@ def test_looped_kernel_count_is_O1(nside):
 
 
 def test_sht_heavy_graph_compiles_as_one_executable():
-    """The masked normal operator (S^T diag(w) S) applied repeatedly, jitted as ONE
-    graph.  Under the default path this stacks ~nside*3 FFT kernels; under looped it is
-    O(1).  Assert the looped graph compiles as a single executable and matches default."""
+    """The masked normal operator ``S^T diag(w) S`` applied three times, jitted as one
+    graph (unrolled: ~3 nside FFT kernels; looped: O(1)), compiles in looped mode and
+    matches the unrolled result."""
     nside, lmax = 32, 48
     rng = np.random.default_rng(0)
     a = jnp.asarray(_rand_alm(lmax, rng))
@@ -97,13 +96,13 @@ def test_sht_heavy_graph_compiles_as_one_executable():
     looped = np.asarray(jax.jit(graph)(a))  # one XLA executable spanning 3 S / 3 S^T
     set_azimuth_fft_mode("unrolled")
     ref = np.asarray(graph(a))
-    # relative: 3x S^T W S amplifies |alm| to ~1e8, so normalize (the looped chirp-z
-    # leaves a ~1e-16-relative imaginary part on the m=0 modes that unrolled keeps at 0).
+    # Relative: three applications amplify |alm| to ~1e8. The looped chirp-z leaves a
+    # ~1e-16-relative imaginary part on the m=0 modes, which the unrolled mode keeps at 0.
     assert np.max(np.abs(looped - ref)) / np.max(np.abs(ref)) <= 1e-12
 
 
 # --------------------------------------------------------------------------- #
-# (b-slow) high-l parity with the looped mode ON (large Bluestein length L)
+# high-l parity in looped mode (large Bluestein length L)
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("nside,lmax", [(512, 768), (1024, 1500)])
 @pytest.mark.parametrize("spin", [0, 2])

@@ -14,10 +14,10 @@ add_library(jht_native SHARED src/offgrid.cc src/legendre.cc src/ring.cc src/sph
 set_target_properties(jht_native PROPERTIES PREFIX "lib" SUFFIX ".so"
                       CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(jht_native PRIVATE "${XLA_FFI_INCLUDE}" third_party/pocketfft)
-# -ffp-contract=off: the stencil base must round as in jht (fusable multiply-adds are
-# std::fma); legendre.cc, ring.cc and sphere_grid.cc need not, and contract freely. x86-64: the kernels for x86-64-v3
-# (hardware FMA; std::fma is a library call without it); cpu_check.cc stays at the
-# baseline so jht can test the CPU first.
+# -ffp-contract=off: the stencil base (offgrid.cc) must round as in jht (fusable multiply-adds
+# are std::fma); legendre.cc, ring.cc and sphere_grid.cc contract freely. On x86-64 the kernels
+# target x86-64-v3 (hardware FMA; std::fma is a library call without it); cpu_check.cc stays at
+# the baseline so jht can test the CPU before loading them.
 target_compile_options(jht_native PRIVATE -O3 -ffp-contract=off)
 set(JHT_KERNEL_ARCH "")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")

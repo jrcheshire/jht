@@ -1,15 +1,14 @@
 name: native-wheels
 
-# Build, test and publish jaxht-native (native/: the native CPU kernels) and
-# jaxht-native-cuda12 / -cuda13 (native/cuda/: the CUDA kernels) on a version tag, alongside
-# release.yml's jaxht, which waits for this workflow and publishes only after it has. A manual
-# run (workflow_dispatch) builds and tests the wheels without publishing, on any ref. CPU:
-# three wheel jobs (Linux x86-64, Linux aarch64 on an ARM runner, macOS arm64) and an sdist.
-# CUDA: wheels only (CUDA 12 and 13 x Linux x86-64 and aarch64), built with NVIDIA's nvcc on
-# the manylinux image; the runners have no GPU, so each wheel's library is loaded and checked
-# without one (native/cuda/check_library.py: versions, exported symbols); the GPU gates run on
-# GPU hosts against the wheels of a manual run before a tag (docs/gpu.md). Nothing runs on
-# ordinary pushes.
+# On a version tag: build, test and publish jaxht-native (native/: the CPU kernels) and
+# jaxht-native-cuda12 / -cuda13 (native/cuda/: the CUDA kernels). release.yml waits for this
+# run and publishes jaxht only after it succeeds. A manual run (workflow_dispatch) builds and
+# tests on any ref without publishing. Nothing runs on ordinary pushes.
+# CPU: wheels for Linux x86-64, Linux aarch64 (ARM runner) and macOS arm64, and an sdist.
+# CUDA: wheels only (CUDA 12 and 13 x Linux x86-64 and aarch64), built with NVIDIA's nvcc on the
+# manylinux image. The runners have no GPU, so each library is only loaded and checked
+# (native/cuda/check_library.py); the GPU gates run on a GPU host against a manual run's wheels
+# before a tag (docs/gpu.md).
 #
 # ONE-TIME PyPI SETUP before the first tag: on https://pypi.org -> your account ->
 # Publishing, add a pending trusted publisher with:

@@ -1,12 +1,12 @@
-// Native CUDA Legendre contraction for jht (the GPU counterpart of native/src/legendre.cc),
-// through the XLA FFI. Same targets, operands and layouts as the CPU library:
-//   jht_cuda_legendre_lambda  -> registered as "jht_legendre_lambda" (recursion alone, tests)
-//   jht_cuda_legendre_synth   -> registered as "jht_legendre_synth"
-//   jht_cuda_legendre_adjoint -> registered as "jht_legendre_adjoint" (its exact transpose)
-// spin 0 .. 3; the layouts of legendre.cc's half-grid contraction (see there). The recursion is
-// common.cuh's; one thread follows one ring through every l, its state and sums in registers,
-// so nothing per l goes through memory but the coefficients, which a block stages in shared
-// memory 32 l at a time. Spin s runs the +s and -s recursions in the same thread.
+// Native CUDA Legendre contraction for jht, spin 0 .. 3, through the XLA FFI: the GPU
+// counterpart of native/src/legendre.cc, with the same operands and half-grid layouts (see
+// there). The handlers are registered under the CPU targets' names for platform CUDA:
+//   jht_cuda_legendre_lambda  -> "jht_legendre_lambda" (the recursion alone, for tests)
+//   jht_cuda_legendre_synth   -> "jht_legendre_synth"
+//   jht_cuda_legendre_adjoint -> "jht_legendre_adjoint" (its exact transpose)
+// The recursion is common.cuh's; one thread follows one ring through every l, its state and
+// sums in registers, so nothing per l goes through memory but the coefficients, which a block
+// stages in shared memory 32 l at a time. Spin s runs the +s and -s recursions in one thread.
 //
 // Synthesis: a block is (128 rings, one m, a tile of BT = 1, 2 or 4 batch members sharing the
 // recursion); each output element is one thread's sum in a fixed order, the same for any batch:
@@ -562,15 +562,14 @@ void launch_adjoint(cudaStream_t stream, const AdjArgs& a) {
       static_cast<int>(G), static_cast<int>(a.B), a.out);
 }
 
-// The adjoint variant (batch tile BT, rings per thread R): $JHT_CUDA_ADJOINT = "BT,R" (tuning,
-// tests), else the default: R = 4 and the widest tile the batch fills. The variable is read
-// when the handler runs, but the handlers are declared command-buffer compatible (XLA may
-// record a compiled program's launches and replay them), so a compiled program keeps the
+// The adjoint variant (batch tile BT, rings per thread R): $JHT_CUDA_ADJOINT = "BT,R" if set
+// (tuning, tests), else R = 4 and the widest tile the batch fills, the fastest where measured
+// (scripts/tune_cuda_adjoint.py; more rings per thread amortize the cross-lane sums). The
+// variable is read when the handler runs, but the handlers are command-buffer compatible (XLA
+// may record a compiled program's launches and replay them), so a compiled program keeps the
 // variant it first ran with: set the variable before a jitted function's first call. Compiled
 // variants: spin 0 BT in {1, 2, 4} x R in {1, 2, 4}; spin s BT in {1, 2} x R in {1, 2, 4} (wider
-// ones spill registers). Measured on a GH200 (nside 256 .. 2048, scripts/tune_cuda_adjoint.py):
-// R = 4 fastest in every case, 1.2-1.6x R = 1 for one map (the cross-lane sums are the cost), and
-// the full tile 2.0-2.7x BT = 1 at 8 maps.
+// ones spill registers).
 void adjoint_variant(int spin, int64_t B, int* bt, int* r) {
   const int64_t widest = spin == 0 ? 4 : 2;
   *bt = static_cast<int>(B >= widest ? widest : (B >= 2 ? 2 : 1));
@@ -648,10 +647,10 @@ auto lambda_binding() {
       .Arg<SeedArg>()                   // ls
       .Arg<SeedArg>()                   // lc
       .Arg<ffi::Buffer<ffi::S64, 1>>()  // ms
-      .Arg<SeedArg>()
-      .Arg<SeedArg>()
-      .Arg<PowArg>()
-      .Arg<PowArg>()
+      .Arg<SeedArg>()                   // sign
+      .Arg<SeedArg>()                   // log_const
+      .Arg<PowArg>()                    // pow_cos
+      .Arg<PowArg>()                    // pow_sin
       .Ret<ffi::Buffer<ffi::F64, 3>>()
       .Attr<int64_t>("spin")
       .Attr<int64_t>("lmax");
@@ -661,15 +660,15 @@ template <int RankIn, int RankOut>
 auto contract_binding() {
   return ffi::Ffi::Bind()
       .Ctx<ffi::PlatformStream<cudaStream_t>>()
-      .template Arg<ffi::Buffer<ffi::C128, RankIn>>()
+      .template Arg<ffi::Buffer<ffi::C128, RankIn>>()  // coefficients (synth) or data (adjoint)
       .template Arg<ffi::Buffer<ffi::F64, 1>>()  // x
       .template Arg<SeedArg>()                   // ls
       .template Arg<SeedArg>()                   // lc
-      .template Arg<SeedArg>()
+      .template Arg<SeedArg>()                   // sign, log_const, pow_cos, pow_sin: spin +s
       .template Arg<SeedArg>()
       .template Arg<PowArg>()
       .template Arg<PowArg>()
-      .template Arg<SeedArg>()
+      .template Arg<SeedArg>()                   // the same for spin -s (unused for spin 0)
       .template Arg<SeedArg>()
       .template Arg<PowArg>()
       .template Arg<PowArg>()

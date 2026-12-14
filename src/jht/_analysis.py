@@ -1,22 +1,19 @@
-"""HEALPix analysis: map -> a_lm (the approximate inverse).
+"""HEALPix analysis, map -> a_lm: the approximate inverse of synthesis.
 
-The bare estimator weights each pixel by its quadrature weight and applies the
-adjoint, ``A0 = S^T W``.  With ring weights (the default, :mod:`jht.weights`)
-``W`` makes the m=0 colatitude quadrature exact across the band, dropping the
-floor from ~1e-3 (uniform ``4pi/Npix``) toward ~1e-4; ``use_weights=False``
-recovers the bare uniform estimator.  Neither is exact on HEALPix (no sampling
-theorem), so :func:`analysis` adds a Jacobi / stationary-Richardson iteration on
-the residual,
+The bare estimator is ``A0 = S^T W``, the exact adjoint applied to the map times
+per-pixel quadrature weights ``W``: ring weights (:mod:`jht.weights`) by default, which
+make the m=0 colatitude quadrature exact across the band, or the uniform ``4pi/Npix``
+with ``use_weights=False``. HEALPix has no sampling theorem, so neither is exact;
+:func:`analysis` refines it by Jacobi (stationary Richardson) iteration on the residual,
 
     a_{k+1} = a_k + A0 (map - S a_k),
 
-which refines a band-limited map toward the true a_lm (Richardson iteration on
-the normal equations ``S^T W S a = S^T W map``; it converges because the HEALPix
-points are quasi-uniform, and ring weights condition it so it reaches machine
-precision in a few steps -- see ``docs/accuracy.md``).
+i.e. on the normal equations ``S^T W S a = S^T W map``. It converges for a band-limited
+map because the HEALPix points are quasi-uniform; ring weights improve its conditioning
+(accuracy per ``niter``: ``docs/accuracy.md``).
 
-Distinct from :func:`jht.healpix.adjoint_synthesis`, which is the *exact*
-(unweighted) transpose ``S^T``, not an inverse.
+:func:`jht.healpix.adjoint_synthesis` is the exact (unweighted) transpose ``S^T``, not
+an inverse.
 """
 
 from __future__ import annotations
@@ -33,14 +30,11 @@ from .weights import pixel_weights
 
 @lru_cache(maxsize=None)
 def _wvec(nside: int, spin: int, use_weights: bool) -> np.ndarray:
-    """Per-pixel quadrature weights (broadcastable), cached as NumPy.
+    """Per-pixel quadrature weights, broadcastable against a spin-``spin`` map.
 
-    NumPy (not jnp): an ``lru_cache`` that returns a *device* array caches a tracer
-    if first called inside a ``jit`` / ``grad`` / ``lax.scan`` trace, which then
-    leaks (``UnexpectedTracerError``) on a later access from a different trace.
-    NumPy weights multiply jnp maps unchanged (``np * jnp -> jnp``), so
-    :func:`bare_analysis` is unaffected.  Same cold-cache-under-trace hazard guarded
-    in :func:`_recursion._wigner_seed_np` and :func:`masked._dof_layout`.
+    Cached as NumPy, not jnp: a cached device array first created inside a ``jit`` /
+    ``grad`` / ``lax.scan`` trace is a tracer, which leaks (``UnexpectedTracerError``)
+    when read from a later trace.
     """
     wv = pixel_weights(nside, use_weights)
     return wv if spin == 0 else wv[None, :]  # (Npix,) for spin 0, (1, Npix) for spin 2
@@ -49,9 +43,14 @@ def _wvec(nside: int, spin: int, use_weights: bool) -> np.ndarray:
 def bare_analysis(
     maps, nside: int, lmax: int, spin: int = 0, use_weights: bool = True, *, tables=None
 ) -> jax.Array:
-    """``A0 = S^T W`` -- the bare (non-iterated) estimator with quadrature weights.
+    """Bare (non-iterated) estimator ``A0 = S^T W``: quadrature-weighted adjoint synthesis.
 
+    ``maps``: real, ``(12 nside**2,)`` for ``spin=0`` or ``(2, 12 nside**2)`` (Q, U) for
+    ``spin=2``, RING order. ``use_weights``: ring weights
+    (:func:`jht.weights.pixel_weights`) if True, uniform ``4pi/Npix`` if False.
     ``tables``: optional :func:`jht.legendre_tables` for ``(nside, lmax, spin)``.
+    Returns healpy-packed complex a_lm, ``(alm_size(lmax),)`` or ``(2, alm_size(lmax))``
+    (E, B).
     """
     wmaps = _wvec(nside, spin, use_weights) * jnp.asarray(maps)
     return adjoint_synthesis(wmaps, nside, lmax, spin, tables=tables)
@@ -67,10 +66,13 @@ def analysis(
     *,
     tables=None,
 ) -> jax.Array:
-    """Approximate inverse with ``niter`` Jacobi refinement steps (``niter=0`` = bare).
+    """Approximate inverse of :func:`jht.synthesis`: :func:`bare_analysis` refined by
+    ``niter`` Jacobi steps (``niter=0`` is the bare estimator).
 
-    ``tables``: optional :func:`jht.legendre_tables` for ``(nside, lmax, spin)``, used by
-    every transform in the iteration.
+    Arguments and return as in :func:`bare_analysis`; ``tables`` is used by every
+    transform in the iteration. Costs ``niter + 1`` adjoint and ``niter`` forward
+    transforms. Between ``lmax = nside`` and the ``1.5 nside`` ceiling more steps are
+    needed for the same accuracy (``docs/accuracy.md``).
     """
     a = bare_analysis(maps, nside, lmax, spin, use_weights, tables=tables)
     for _ in range(niter):
@@ -79,5 +81,5 @@ def analysis(
     return a
 
 
-# healpy-idiom alias (back-compat; ``analysis`` is the canonical name).
+# healpy-style alias; ``analysis`` is the canonical name.
 map2alm = analysis

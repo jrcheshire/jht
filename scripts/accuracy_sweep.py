@@ -1,18 +1,14 @@
-"""Accuracy sweep for the jht HEALPix inverse (map2alm).
+"""Accuracy sweep of the HEALPix inverse (``jht.analysis``), CPU, float64.
 
-Reports, per ``(nside, lmax, spin)``, the max-abs error of a broadband
-band-limited round-trip ``a -> synthesis -> map2alm -> a`` against the known
-input a_lm, for four estimators -- unweighted/weighted x bare(niter=0)/iterated
-(niter=3) -- plus, for spin-0, ``healpy.map2alm(use_weights=True, iter=3)`` as a
-cross-check.  Run::
+Per ``(nside, lmax, spin)``, round-trips broadband band-limited a_lm through
+``synthesis`` and ``analysis`` and prints the max-abs a_lm error against the input for
+four estimators: unweighted / ring-weighted (``jht.weights``), each bare (``niter=0``)
+and iterated (``niter=3``); for spin 0 also ``healpy.map2alm(use_weights=True, iter=3)``.
+Source of the inverse tables in ``docs/accuracy.md``. Run::
 
-    pixi run python scripts/accuracy_sweep.py            # default ladder
-    pixi run python scripts/accuracy_sweep.py --max 512  # cap nside
-
-This is the accuracy analogue of ``bench_transforms.py``; the committed numbers
-land in ``docs/accuracy.md``.  Ring weights (jht's own, pure-numpy; see
-``jht.weights``) drop the bare floor ~10x and let the Jacobi iteration reach
-machine precision.  The a-priori contract is weighted + niter=3 <= 1e-4.
+    pixi run python scripts/accuracy_sweep.py                          # ladder to nside 256
+    pixi run python scripts/accuracy_sweep.py --max 512                # cap nside
+    pixi run python scripts/accuracy_sweep.py --ladder 1024:1024,2048:2048
 """
 
 from __future__ import annotations

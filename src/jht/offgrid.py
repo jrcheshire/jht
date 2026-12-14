@@ -1,25 +1,25 @@
-"""Off-grid spherical harmonic synthesis -- ``synthesis_general`` / its adjoint.
+"""Off-grid spherical harmonic synthesis and its adjoint, spin 0-3.
 
-Evaluate a band-limited field at *arbitrary* points (detector pointings) on the
-sphere: a JAX-native, differentiable counterpart of ducc0's
-``synthesis_general`` / ``adjoint_synthesis_general``.
+``synthesis_general`` evaluates a band-limited field at arbitrary points ``(theta, phi)``;
+``adjoint_synthesis_general`` is its exact transpose (the counterparts of ducc0's
+functions of the same names). The two-stage interface splits them at the NUFFT's
+oversampled grid: ``sky_to_grid`` / ``grid_to_sky`` (point-independent) and
+``grid_to_points`` / ``points_to_grid`` on a point set fixed once by ``prepare_points``.
 
-Algorithm (ducc's ``sphere_interpol``): ``alm`` --(Legendre step at a Clenshaw-Curtis
-theta grid; the on-grid half-grid contraction, run over the grid's north half and
-reflected)--> per-m field coefficients on the CC rings --(theta pass: per m, the
-double-Fourier-sphere extension, FFT, kernel deconvolution, zero padding to the
-oversampled period, inverse FFT, keeping the rows over ``[0, pi]`` plus a ghost margin)-->
---(phi pass: per row, deconvolution and an inverse FFT; real for spin 0)--> the
-oversampled grid --(ES-kernel stencil, :mod:`jht._nufft`)--> field at the points.  The
-adjoint is the exact transpose.
+Algorithm (ducc0's ``sphere_interpol``): the Legendre step evaluates the per-m
+coefficients on a Clenshaw-Curtis (CC) theta grid (the on-grid half-grid contraction over
+the north half, reflected to the south); the theta pass extends each m row to the
+double-Fourier sphere, FFTs, deconvolves by the kernel, zero-pads to the oversampled period
+and inverse-FFTs, keeping the rows over ``[0, pi]`` plus a margin; the phi pass deconvolves
+and inverse-FFTs each row (c2r for spin 0); the ES-kernel stencil (:mod:`jht._nufft`)
+reads the grid at the points. The adjoint runs the transposed steps in reverse.
 
-Conventions are inherited from the on-grid core (healpy m-major triangular alm,
-orthonormal Y, the ``(2 - delta_m0)`` metric and the E,B<->Q,U sign -- see
-:mod:`jht.healpix`).  Accuracy is a deliberately new tier set by the NUFFT
-``epsilon`` (default 1e-10, matching ducc) -- *not* the on-grid 1e-13.  Both the
-alm gradient (native AD == ``G*conj(adjoint)``) and the **pointing gradient**
-(``d field / d loc``, the capability ducc's FFI cannot provide) are exact under
-JAX's native autodiff.  spin 0, 1, 2, 3 (the -spin channel carries (-1)^s).
+Conventions are the on-grid ones (healpy m-major triangular a_lm, orthonormal Y, the
+``(2 - delta_m0)`` metric, the E,B <-> Q,U sign; :mod:`jht.healpix`); the -spin channel
+carries ``(-1)^s``. Accuracy is set by the NUFFT ``epsilon`` (default 1e-10), not the
+on-grid tolerance. Both the a_lm gradient (native AD == ``G * conj(adjoint)``) and the
+gradient with respect to the pointing (``d field / d loc``) are exact under JAX's native
+autodiff.
 """
 
 from __future__ import annotations
@@ -42,6 +42,8 @@ TWO_PI = 2.0 * np.pi
 
 
 class _OffgridPrep(NamedTuple):
+    """Static (host-side) tables of the off-grid transform at ``(lmax, spin, epsilon)``."""
+
     lmax: int
     spin: int
     epsilon: float
@@ -117,10 +119,10 @@ def _dense_to_tri(p: _OffgridPrep, dense):
 
 
 def _channels(p: _OffgridPrep, alm):
-    """alm -> (alpha, beta) dense inputs for the +spin / -spin Legendre channels.
+    """alm -> dense inputs ``(alpha, beta)`` of the +spin / -spin Legendre channels.
 
-    spin-0: a single real field, both channels are the same a_lm.
-    spin-2: the +-2 fields, ``+2a = -(aE + i aB)``, ``-2a = -(aE - i aB)``.
+    Spin 0: one real field; both channels are the a_lm. Spin s > 0: ``alpha = -(aE + i aB)``,
+    ``beta = -(-1)^s (aE - i aB)``.
     """
     if p.spin == 0:
         d = _tri_to_dense(p, alm)
@@ -134,8 +136,8 @@ def _channels_adjoint(p: _OffgridPrep, p_cot, n_cot):
     """Transpose of :func:`_channels`: (alpha_cot, beta_cot) dense -> alm cotangent."""
     if p.spin == 0:
         return _dense_to_tri(p, p_cot + n_cot)
-    # (aE,aB) -> (-(aE+i aB), -(-1)^s (aE-i aB)) has Hermitian adjoint
-    #   aE_cot = -(p_cot + s n_cot),  aB_cot = i (p_cot - s n_cot),  s = (-1)^spin.
+    # (aE, aB) -> (-(aE + i aB), -s (aE - i aB)), s = (-1)^spin, has Hermitian adjoint
+    #   aE_cot = -(p_cot + s n_cot),  aB_cot = i (p_cot - s n_cot).
     s_sign = (-1.0) ** p.spin
     aE = _dense_to_tri(p, -(p_cot + s_sign * n_cot))
     aB = _dense_to_tri(p, 1j * (p_cot - s_sign * n_cot))
@@ -209,7 +211,7 @@ def _cc_rows(p: _OffgridPrep, Cpos, Cneg):
 
 
 def _cc_rows_adjoint(p: _OffgridPrep, rows):
-    """Transpose of :func:`_cc_rows`: ``(Cpos_cot, Cneg_cot)`` (``Cneg_cot`` None for spin 0)."""
+    """Transpose of :func:`_cc_rows` -> ``(Cpos_cot, Cneg_cot)`` (``Cneg_cot`` None for spin 0)."""
     if p.spin == 0:
         return rows, None
     lmax = p.lmax
@@ -315,6 +317,7 @@ def _grid_to_legs(p: _OffgridPrep, g):
 
 
 def _sky_to_grid(p: _OffgridPrep, alm):
+    """alm -> the windowed oversampled grid ``(nr, nm)``."""
     return _legs_to_grid(p, _alm_to_legs(p, alm))
 
 
@@ -324,6 +327,7 @@ def _grid_to_sky(p: _OffgridPrep, g):
 
 
 def _check_alm(alm, lmax: int, spin: int):
+    """``alm`` as an array; raises ``ValueError`` unless its shape matches ``(lmax, spin)``."""
     alm = jnp.asarray(alm)
     expect = (alm_size(lmax),) if spin == 0 else (2, alm_size(lmax))
     if alm.shape != expect:
@@ -344,7 +348,7 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
     ----------
     alm : complex array
         healpy-packed coefficients: ``(alm_size(lmax),)`` for ``spin=0``;
-        ``(2, alm_size(lmax))`` (E, B) for ``spin=2``.
+        ``(2, alm_size(lmax))`` (E, B) for ``spin > 0``.  Another shape raises ``ValueError``.
     loc : real array ``(npts, 2)``
         ``loc[:,0] = theta``, the colatitude in ``[0, pi]`` (the grid's margin is accepted
         beyond each pole: theta in ``(-2 dk, pi + dk]``, ``dk = 2 pi / nk`` the oversampled
@@ -352,14 +356,15 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
         of 0).  A theta outside, or a non-finite phi, raises ``ValueError`` when ``loc`` is
         concrete and makes the whole output NaN under a trace.
     spin : int
-        ``0`` (temperature) or ``2`` (polarization Q/U).
+        0, 1, 2 or 3 (others raise ``NotImplementedError``); 0 for a scalar field, 2 for
+        polarization Q, U.
     lmax : int
     epsilon : float
-        NUFFT accuracy (default 1e-10, matching ducc's production setting).
+        NUFFT accuracy (default 1e-10); selects the kernel width.
 
     Returns
     -------
-    field : real array ``(npts,)`` for ``spin=0``, or ``(2, npts)`` (Q, U) for ``spin=2``.
+    field : real array ``(npts,)`` for ``spin=0``, or ``(2, npts)`` (Q, U) for ``spin > 0``.
     """
     p = _prepare(lmax, spin, epsilon)
     loc = jnp.asarray(loc)
@@ -377,10 +382,12 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
 def adjoint_synthesis_general(field, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e-10):
     """Exact transpose of :func:`synthesis_general` (``field -> a_lm``).
 
-    Satisfies ``<S_g a, v>_pts == <a, S_g^T v>_G`` with the ``(2 - delta_m0)``
-    metric ``G`` -- the same strict-adjoint / VJP-bridge convention as the on-grid
-    :func:`jht.healpix.adjoint_synthesis`.  ``field`` is ``(npts,)`` for ``spin=0``
-    or ``(2, npts)`` (Q, U) for ``spin=2``; ``loc`` as in :func:`synthesis_general`.
+    Satisfies ``<S_g a, v>_pts == <a, S_g^T v>_G`` with the ``(2 - delta_m0)`` metric
+    ``G``, the convention of the on-grid :func:`jht.healpix.adjoint_synthesis`.  ``field``
+    is real, ``(npts,)`` for ``spin=0`` or ``(2, npts)`` (Q, U) for ``spin > 0`` (a complex
+    field raises ``TypeError``, another shape ``ValueError``); ``loc``, ``spin``, ``lmax``
+    and ``epsilon`` as in :func:`synthesis_general`.  Returns the a_lm, shaped as
+    :func:`synthesis_general` takes them.
     """
     p = _prepare(lmax, spin, epsilon)
     loc = jnp.asarray(loc)
@@ -401,8 +408,8 @@ def adjoint_synthesis_general(field, loc, *, spin: int = 0, lmax: int, epsilon: 
     # transpose of the (Re) / (Re, Im) field reduction; spin-0 spreads a real grid
     fc = field if p.spin == 0 else (field[0] + 1j * field[1])
     g = _nufft._spread_points(p.nplan, fc, theta, phi)
-    # _grid_to_sky is the raw Hermitian transpose (== conj(vjp)); the strict adjoint in
-    # jht's (2 - delta_m0) metric divides by G (m<0 modes are implicit).
+    # _grid_to_sky is the raw Hermitian transpose; the adjoint in the (2 - delta_m0) metric
+    # divides by G (the m < 0 modes are implicit).
     return _poison(_grid_to_sky(p, g) / jnp.asarray(p.gmetric), ok)
 
 
@@ -422,9 +429,9 @@ def offgrid_grid_shape(lmax: int, epsilon: float = 1e-10) -> tuple[int, int]:
 
 
 def _loc_ok(plan: NufftPlan, theta, phi):
-    """None when every point is known to be usable: theta in the grid window, phi finite and
-    within the stencil's range (``_nufft.coord_ok``). A traced scalar (False if one is not)
-    under a trace; a concrete point that is not raises."""
+    """Point check: None when every point is usable (theta in the grid window, phi finite and
+    within the stencil's range, ``_nufft.coord_ok``); under a trace, a traced scalar, False
+    if any point is not. A concrete unusable point raises ``ValueError``."""
     inside = _nufft.in_window(plan, theta)
     usable = _nufft.coord_ok(phi, plan.nm)
     ok = jnp.all(inside & usable)
@@ -448,10 +455,10 @@ def prepare_points(
 ) -> PreparedPoints:
     """Prepare a point set for :func:`grid_to_points` / :func:`points_to_grid`.
 
-    Host-side (NumPy), once per point set; call it outside ``jax.jit``.  Fixes each
-    point's NUFFT stencil cell and groups the points by cell, so the transposed step
-    writes one ``(W, W)`` block per group instead of one per point.  Valid for every spin
-    at this ``(lmax, epsilon)``.
+    Runs on the host (NumPy), once per point set, outside ``jax.jit`` (a traced ``loc``
+    raises ``TypeError``).  Fixes each point's NUFFT stencil cell and groups the points by
+    cell, so the spread writes one ``(W, W)`` block per group instead of one per point.
+    Valid for every spin at this ``(lmax, epsilon)``.
 
     Parameters
     ----------
@@ -482,6 +489,7 @@ def prepare_points(
 
 
 def _check_points(points) -> NufftPlan:
+    """The NUFFT plan of ``points``; raises ``TypeError`` unless they are PreparedPoints."""
     if not isinstance(points, PreparedPoints):
         raise TypeError(f"points must come from prepare_points; got {type(points).__name__}")
     return points.plan
@@ -524,6 +532,7 @@ def _point_weights(points: PreparedPoints, plan: NufftPlan, loc):
 
 
 def _prepared_weights(points: PreparedPoints, plan: NufftPlan, x, y):
+    """Kernel weights ``(wk, wm)`` at coordinates ``x, y`` on the prepared stencil bases."""
     bk, bm = points.base[:, 0], points.base[:, 1]
     wk = _nufft._weights_from_base(x, bk, plan.nk, plan.W, plan.beta_k)
     wm = _nufft._weights_from_base(y, bm, plan.nm, plan.W, plan.beta_m)
@@ -546,10 +555,12 @@ def _native_prepared(what: str, points: PreparedPoints, plan: NufftPlan, data, l
 
 
 def _poison(out, ok):
+    """``out``, or all NaN if the traced scalar ``ok`` is False (``ok`` None: no check)."""
     return out if ok is None else jnp.where(ok, out, jnp.nan)
 
 
 def _check_grid(grid, plan: NufftPlan, spin: int):
+    """``grid`` as an array; raises unless it has the plan's shape (and is real for spin 0)."""
     grid = jnp.asarray(grid)
     if grid.shape != (plan.nr, plan.nm):
         raise ValueError(f"grid must have shape ({plan.nr}, {plan.nm}); got {grid.shape}")
@@ -590,12 +601,12 @@ def grid_to_points(grid, points: PreparedPoints, loc=None, *, spin: int = 0):
     The points must be prepared with the grid's ``lmax`` and ``epsilon``: the grid shape
     is checked, and it depends on ``lmax`` and the kernel width, so an ``epsilon`` that
     selects another kernel is detected.  ``loc`` must be the positions the points were
-    prepared from (or points still in the same NUFFT grid cells); the result is
-    differentiable in it.  ``loc=None`` uses
-    stored weights (``prepare_points(..., store_weights=True)``).  A point outside its
-    prepared cell raises when ``loc`` is concrete and turns the whole output into NaN
-    under a trace.  Returns ``(npts,)`` for ``spin=0`` or ``(2, npts)`` otherwise, as
-    :func:`synthesis_general`.
+    prepared from (or positions still in the same NUFFT grid cells); the result is
+    differentiable in it.  ``loc=None`` uses stored weights
+    (``prepare_points(..., store_weights=True)``) and raises ``ValueError`` without them.
+    A point outside its prepared cell raises ``ValueError`` when ``loc`` is concrete and
+    turns the whole output into NaN under a trace.  Returns ``(npts,)`` for ``spin=0`` or
+    ``(2, npts)`` (Q, U) otherwise, as :func:`synthesis_general`.
     """
     plan = _check_points(points)
     grid = _check_grid(grid, plan, spin)
@@ -620,9 +631,9 @@ def grid_to_points(grid, points: PreparedPoints, loc=None, *, spin: int = 0):
 def points_to_grid(field, points: PreparedPoints, loc=None, *, spin: int = 0):
     """Exact transpose of :func:`grid_to_points`: spread point values onto the grid.
 
-    ``field`` is ``(npts,)`` real for ``spin=0`` or ``(2, npts)`` otherwise.  Returns
-    the grid (real for ``spin=0``); grids from several point sets add before one
-    :func:`grid_to_sky`.  ``loc`` as in :func:`grid_to_points`.
+    ``field`` is real, ``(npts,)`` for ``spin=0`` or ``(2, npts)`` otherwise (a complex
+    field raises ``TypeError``).  Returns the grid (real for ``spin=0``); grids from several
+    point sets add before one :func:`grid_to_sky`.  ``loc`` as in :func:`grid_to_points`.
     """
     plan = _check_points(points)
     field = jnp.asarray(field)

@@ -190,8 +190,9 @@ def test_thread_count_bitwise(tmp_path):
 @pytest.mark.parametrize("spin", [0, 2])
 def test_transposes_of_transforms_native_vs_jax(spin):
     """The transposes of synthesis and of adjoint_synthesis (the adjoint's transpose runs the
-    synthesis kernel with minus_m0), through ``jax.vjp``, native vs JAX. (``jax.linear_transpose``
-    of the transforms fails at the recursion's ``lax.scan`` on JAX 0.9.2, on either backend.)"""
+    synthesis kernel with minus_m0), through ``jax.vjp``, native vs JAX. (``jax.vjp``, not
+    ``jax.linear_transpose``, which fails at the recursion's ``lax.scan`` on either
+    backend.)"""
     nside, lmax = 16, 23
     rng = np.random.default_rng(14)
     a_shape = (alm_size(lmax),) if spin == 0 else (2, alm_size(lmax))

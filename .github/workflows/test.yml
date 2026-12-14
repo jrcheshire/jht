@@ -1,9 +1,7 @@
 name: test
 
-# Runs the FAST gated suite (`-m 'not slow'`, ~5 min) on pushes to `main` and on PRs.
-# The slow off-grid oracle sweeps and the full suite stay MANUAL (full-suite.yml) so a
-# rapid-iteration day can't silently drain runner minutes -- a per-push *full* suite
-# (30-40 min) once did. Keep heavy work off this trigger; run the full suite on demand.
+# The fast gated suite (`-m 'not slow'`) on pushes to `main` and on PRs. This trigger runs on
+# every push, so keep heavy work off it: the full suite is manual (full-suite.yml).
 on:
   push:
     branches: [main]
@@ -20,8 +18,8 @@ jobs:
 
       - uses: prefix-dev/setup-pixi@v0.8.10
         with:
-          # `locked: true` runs `pixi install --locked`, so any pyproject.toml
-          # drift from pixi.lock surfaces as a CI failure (the co-commit invariant).
+          # `locked: true` runs `pixi install --locked`: a pixi.lock out of date with
+          # pyproject.toml fails the job.
           locked: true
           cache: true
 
@@ -31,9 +29,8 @@ jobs:
       - name: Typecheck
         run: pixi run typecheck
 
-      # The default pixi env pulls the ducc0/healpy oracles, so this is the gated
-      # parity suite (CPU, float64). The GPU parity gate auto-skips (no device). The
-      # heavy off-grid oracle sweeps are marked `slow` and excluded here; run the full
-      # suite via full-suite.yml (manual) or `pixi run test` locally / pre-release.
+      # The default env includes the ducc0 / healpy oracles: the gated parity suite (CPU,
+      # float64). GPU tests skip (no device). `slow` sweeps are excluded; they run in
+      # full-suite.yml or `pixi run test`.
       - name: Test (fast subset -- `not slow`)
         run: pixi run test-fast

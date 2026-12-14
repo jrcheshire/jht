@@ -1,9 +1,8 @@
 name: full suite (manual)
 
-# MANUAL ONLY. The full gated suite incl. the heavy `slow` off-grid oracle/analytic
-# sweeps -- minutes-expensive. Deliberately NOT on a schedule (a daily cron would
-# silently burn runner minutes). Run it on demand from the Actions tab before a
-# release, or rely on local `pixi run test`.
+# Manual only: the full gated suite, including the `slow` oracle / analytic sweeps. Not on a
+# schedule, so it spends runner minutes only on demand. Run it from the Actions tab before a
+# release, or run `pixi run test` locally.
 on:
   workflow_dispatch:
 
@@ -20,8 +19,8 @@ jobs:
           locked: true
           cache: true
 
-      # `heavy` tests (peak RSS beyond a hosted runner, up to ~13 GB) are excluded here;
-      # run them locally with `pixi run test`.
+      # `heavy` tests (peak memory beyond a hosted runner's) are excluded; run them locally
+      # with `pixi run test`.
       - name: Test (full -- incl. `slow`, excl. `heavy`)
         run: pixi run pytest -n auto -m "not heavy"
         env:

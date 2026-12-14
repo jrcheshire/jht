@@ -1,9 +1,8 @@
 """Benchmark the l-block size K of the Legendre contraction on batched transforms.
 
 Times ``vmap``-batched ``synthesis`` / ``adjoint_synthesis`` (and optionally their
-gradients) on the default device for a grid of batch sizes and block sizes, which
-is the regime the blocked contraction targets: under ``vmap`` the recursion is shared
-across the batch while the contraction scales with it. Run::
+gradients) on the default device over batch sizes and block sizes; under ``vmap`` the
+recursion is shared across the batch while the contraction scales with it. Run::
 
     pixi run python scripts/bench_contract.py --nside 128 --lmax 192 --batch 1 10 \\
         --blocks 1 8 32 --spin 0 2
@@ -15,10 +14,10 @@ across the batch while the contraction scales with it. Run::
 ``--tables on`` passes ``jht.legendre_tables`` (built once per point, outside the timing)
 as an argument; ``--fft-mode`` / ``--cap-chunk`` set the azimuth path.
 
-Per point it prints the steady-state time per call (best of ``--reps`` after one
-warm-up), the compile time, and the compiled program's temp + output bytes from
-``memory_analysis()`` (per program, so points do not contaminate each other the way
-the process-cumulative ``peak_bytes_in_use`` does).
+Per point it prints the steady-state time per call and per map (best of ``--reps`` after
+one warm-up), the compile time, and the compiled program's temp + output bytes from
+``memory_analysis()`` (per program, unlike the process-cumulative ``peak_bytes_in_use``);
+``--out`` appends one JSON line per point.
 """
 
 from __future__ import annotations

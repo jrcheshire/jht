@@ -1,9 +1,9 @@
-"""Equivalence gates: the vectorized/jitted transforms == the eager reference.
+"""The vectorized, jitted transforms against the eager reference.
 
-The fast path (one fused all-m ``lax.scan`` + batched ring FFTs + jit, in
-:mod:`jht._recursion` / :mod:`jht.healpix`) must reproduce the eager reference
-transforms (:mod:`jht._reference`) and the per-m recursion to machine precision.
-This is in addition to the healpy/ducc parity gates in ``test_healpix.py``.
+The fast path (one fused all-m ``lax.scan``, batched ring FFTs, jit; :mod:`jht._recursion`
+/ :mod:`jht.healpix`) must reproduce the per-m recursion and the eager reference transforms
+(:mod:`jht._reference`) to machine precision. The healpy / ducc0 gates are in
+``test_healpix.py``.
 """
 
 from __future__ import annotations

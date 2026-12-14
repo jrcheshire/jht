@@ -1,14 +1,15 @@
-"""Performance benchmark for the jht on-grid transforms (CPU).
+"""Benchmark the on-grid transforms on the CPU, float64.
 
-Reports, per ``(nside, lmax, spin)``: the **first-call** wall time (trace +
-XLA compile + run, cached thereafter), the **steady-state** run time (best of a
-few jitted calls), and the process peak RSS.  Run::
+Prints, per ``(nside, lmax, spin)``: the first-call wall time of ``synthesis`` /
+``adjoint_synthesis`` (trace + XLA compile + run), the steady-state time (best of a few
+calls) of each and of ``analysis`` (``niter=3``; skipped above ``--no-map2alm-above``),
+and the process peak RSS. Run::
 
     pixi run python scripts/bench_transforms.py            # default ladder
     pixi run python scripts/bench_transforms.py --max 512  # cap nside
 
-GPU timing lives in ``scripts/gpu_check.py`` / ``scripts/gpu_diagnostic.py``.  See
-``docs/performance.md`` for the table and the architecture/memory model.
+GPU timing: ``scripts/gpu_check.py`` / ``scripts/gpu_diagnostic.py``. The table is in
+``docs/performance.md``.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import numpy as np  # noqa: E402
 from jht import map2alm  # noqa: E402  (alias of jht.analysis)
 from jht.healpix import adjoint_synthesis, alm_size, synthesis  # noqa: E402
 
-# nside -> lmax: the band-limit caps lmax ~ 1000; below that use ~1.5*nside.
+# (nside, lmax): lmax = 1.5 nside through nside 512, capped at 1000 above.
 LADDER = [
     (32, 48),
     (128, 192),

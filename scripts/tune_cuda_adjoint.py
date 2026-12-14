@@ -4,7 +4,7 @@
 captures the handler's choice). One JSON line per case to ``--out`` (and stdout).
 
     pixi run -e gpu python scripts/tune_cuda_adjoint.py --nside 256 512 1024 2048 \\
-        --spins 0 2 --batch 1 8 --out tune_adjoint_gh200.jsonl
+        --spins 0 2 --batch 1 8 --out tune_adjoint.jsonl
 """
 
 from __future__ import annotations

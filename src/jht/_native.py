@@ -8,17 +8,16 @@ CPU the build does not support, or with a ``jaxht-native`` of another version.
 
 The read and spread are JAX primitives, linear in the grid / the point values, with rules for
 forward and reverse differentiation and for ``vmap``. First derivatives with respect to the
-points use the kernel's derivative weights (``order`` 1 and 2, d/dx and d/dy); a derivative
-of those in the points (second and higher derivatives in the pointing) is taken by the JAX
-stencil, which differentiates to any order (``"native"`` raises there instead).
-The derivative weights are accurate to rounding up to the support edge, where the
-kernel's derivative is singular.
-Under ``vmap`` over grids or values at fixed points, one kernel call handles the
-batch and computes the weights once per point; one grid at several point sets is one call
-over the concatenated points; batched data at batched points loops. On CPU the primitives
-run the kernels; elsewhere, compiled or eager, the JAX implementation (as do the other
-native primitives, through :func:`eager_rule` and per-platform lowerings). Callers choose
-them through :mod:`jht._backend`.
+points use the kernel's derivative weights (``order`` 1 and 2, d/dx and d/dy), accurate to
+rounding up to the support edge, where the kernel's derivative is singular. Second and higher
+derivatives in the pointing are taken by the JAX stencil (under ``"native"`` they raise).
+Under ``vmap`` over grids or values at fixed points, one kernel call handles the batch and
+computes the weights once per point; one grid at several point sets is one call over the
+concatenated points; batched data at batched points loops.
+
+On CPU the primitives run the kernels; elsewhere, compiled or eager, the JAX implementation.
+The other native primitives choose per platform in the same way, through :func:`eager_rule`
+and per-platform lowerings. Callers choose them through :mod:`jht._backend`.
 """
 
 from __future__ import annotations

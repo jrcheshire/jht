@@ -1,16 +1,16 @@
-"""Off-grid NUFFT gates: ``synthesis_general`` + its exact adjoint.
+"""Off-grid transforms: ``synthesis_general`` and its exact adjoint, spin 0-3.
 
-* forward vs the **exact direct sum** ``sum_lm a_lm {}_sY_lm(theta_j, phi_j)`` (the
-  perfect oracle) at the off-grid tier <= 1e-9;
-* forward / adjoint vs ``ducc0.synthesis_general`` (cross-check, conventions);
+* forward vs the exact direct sum ``sum_lm a_lm {}_sY_lm(theta_j, phi_j)`` at the
+  off-grid tier <= 1e-9;
+* forward / adjoint vs ``ducc0`` ``synthesis_general`` (cross-check of conventions);
 * the inner-product adjoint identity ``<S_g a, v> == <a, S_g^T v>_G``;
 * the alm-AD bridge ``jax.vjp(synthesis_general)(v) == G * conj(adjoint(v))``;
-* **loc/pointing differentiability** (the beyond-ducc capability): ``d field / d loc``
-  via native AD == the analytic field derivative, and ``jvp == vjp``.
+* pointing derivatives: ``d field / d loc`` via native AD == the analytic field
+  derivative, and ``jvp == vjp``;
+* the half-grid harmonic stage against the full-grid contraction.
 
-spin-0 and spin-2 (spin-2 must sit at the spin-0 tier, with no m-leakage).  The
-off-grid NUFFT is a separate accuracy tier set by ``epsilon`` (default 1e-10,
-matching ducc), not the on-grid 1e-13.
+Spin != 0 sits at the spin-0 tier. The off-grid accuracy is set by ``epsilon`` (default
+1e-10, as ducc0), not the on-grid 1e-13.
 """
 
 from __future__ import annotations
@@ -27,9 +27,8 @@ from jht._recursion import normalized_legendre, spin_weighted_lambda  # noqa: E4
 from jht.healpix import alm_column_base, alm_metric_weight, alm_size  # noqa: E402
 from jht.offgrid import adjoint_synthesis_general, synthesis_general  # noqa: E402
 
-# The off-grid suite is the heaviest in the project (~60% of total wall time -- direct-sum
-# and ducc oracles + analytic pointing-derivative checks, spin 0-3). Mark the whole module
-# `slow` so it runs in the full suite (`pixi run test`) + nightly, not the fast per-push gate.
+# The direct-sum and ducc0 oracles and the analytic pointing derivatives, spin 0-3, make this
+# a slow module: `slow` as a whole, run in the full suite (`pixi run test`) only.
 pytestmark = pytest.mark.slow
 
 FWD_TOL = 1e-9  # a-priori off-grid tier (epsilon=1e-10 + headroom)
@@ -162,9 +161,9 @@ def test_adjoint_vs_ducc(spin):
     v = rng.standard_normal(loc.shape[0]) if spin == 0 else rng.standard_normal((2, loc.shape[0]))
     b = np.atleast_2d(np.asarray(adjoint_synthesis_general(v, loc, spin=spin, lmax=lmax)))
     db = np.atleast_2d(_ducc_adjoint(v, loc, spin, lmax))
-    # spin-2 m=0 carries the unphysical Im(a_l0) phantom (synthesis keeps Re->Q AND
-    # Im->U at m=0; see docs/design.md / DISCREPANCIES) -- jht's strict adjoint carries
-    # it (identity holds to 1e-16), ducc zeros it.  Compare on the physical m>=1 modes.
+    # At m=0, spin != 0 synthesis maps Re(a_l0) to Q and Im(a_l0) to U (docs/design.md,
+    # DISCREPANCIES.md): jht's strict adjoint keeps the Im(a_l0) component, ducc0 zeros
+    # it. Compare on the m >= 1 modes.
     keep = np.arange(b.shape[1]) >= (lmax + 1) if spin != 0 else np.ones(b.shape[1], bool)
     rel = max(
         np.max(np.abs(b[c][keep] - db[c][keep])) / np.max(np.abs(db[c][keep]))
@@ -187,8 +186,8 @@ def test_vjp_bridge(spin):
 
 
 # --------------------------------------------------------------------------- #
-# loc / pointing differentiability (the beyond-ducc capability) -- native AD
-# through the smooth ES kernel (the window index is stop_gradient-frozen).
+# pointing derivatives: native AD through the smooth ES kernel (the window index is
+# held fixed by stop_gradient)
 # --------------------------------------------------------------------------- #
 def _loc_jac_diag(fn, loc, axis):
     """Diagonal loc-Jacobian d f_j / d loc[j, axis] via a single jvp."""
@@ -245,7 +244,7 @@ def test_grad_finite_and_fd_spin0():
 
 
 def test_joint_alm_loc_grad_finite():
-    """Differentiable through BOTH alm and pointing simultaneously (+ jit-clean)."""
+    """Gradients w.r.t. alm and pointing together, compiled, are finite."""
     lmax = 32
     alm = jnp.asarray(_rand_alm(lmax, 6, 2))
     loc = jnp.asarray(_rand_loc(400, 7))

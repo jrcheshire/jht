@@ -1,19 +1,17 @@
-"""Gate grad (off-grid real-DOF): the arbitrary-pointing differentiable layer.
+"""Off-grid real-DOF transforms and their derivatives.
 
-``synthesis_general_real`` = ``S_g o T^-1`` and ``adjoint_synthesis_general_real``
-= ``T o S_g^T`` are the off-grid (NUFFT) duals of ``synthesis_real``: plain
-real-linear ``R^n -> R^m`` maps over arbitrary pointings, spin 0-3.  This gate
-proves, for each spin:
+``synthesis_general_real`` = ``S_g o T^-1`` and ``adjoint_synthesis_general_real`` =
+``T o S_g^T`` are the off-grid counterparts of ``synthesis_real``: real-linear
+``R^n -> R^m`` maps over arbitrary pointings, spin 0-3. Gated for each spin:
 
-* the wrapper equals the explicit ``synthesis_general(real_to_alm(x))`` composition
-  (forward wiring: alm packing, spin, loc, epsilon);
-* ``jacfwd == jacrev`` -- the real-DOF layer has no complex-conjugate subtlety;
-* the real inner-product adjoint identity ``<S_g_real x, v> == <x, S_g_real^T v>``,
-  so ``adjoint_synthesis_general_real`` is the exact Euclidean transpose (holds
-  including the spin-2 m=0 phantom: T and the (2 - delta_m0) metric both drop
-  Im(a_l0) consistently);
-* native reverse-mode AD == ``adjoint_synthesis_general_real`` *exactly* -- a
-  real-linear map has VJP == transpose, no bridge needed (the point of the layer).
+* the wrapper equals the composition ``synthesis_general(real_to_alm(x))`` bit for bit;
+* ``jacfwd == jacrev``;
+* the Euclidean adjoint identity ``<S_g_real x, v> == <x, S_g_real^T v>``, including the
+  spin-2 m=0 imaginary parts (T and the (2 - delta_m0) metric both drop Im(a_l0));
+* reverse-mode AD equals ``adjoint_synthesis_general_real`` (a real-linear map's VJP is
+  its transpose).
+
+Also: finite pointing gradients at grid-aligned pointings and input validation.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ from jht.diff import adjoint_synthesis_general_real, synthesis_general_real  # n
 from jht.masked import n_dof, real_to_alm  # noqa: E402
 from jht.offgrid import _prepare, adjoint_synthesis_general, synthesis_general  # noqa: E402
 
-ALG_TOL = 1e-12  # algebraic identities (a-priori; achieves ~1e-15)
+ALG_TOL = 1e-12  # algebraic identities (a-priori; measured ~1e-15)
 LMAX = 16
 NPTS = 400
 
@@ -87,7 +85,7 @@ def test_native_vjp_eq_adjoint(spin):
 
 
 # --------------------------------------------------------------------------- #
-# loc-grad at grid-aligned pointings (regression: the ES-kernel boundary inf)
+# pointing gradients where a stencil tap lies on the ES-kernel support boundary
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("spin", [0, 2])
 def test_loc_grad_finite_at_grid_aligned_points(spin):
@@ -95,7 +93,7 @@ def test_loc_grad_finite_at_grid_aligned_points(spin):
 
     theta in {0, pi}, phi = 0, and exact CC-ring/azimuth nodes put a stencil point
     exactly on the ES-kernel support boundary, where a naive kernel derivative is
-    inf; the kernel excludes the boundary (``jht._nufft._es_kernel``).
+    infinite; the kernel excludes the boundary (``jht._nufft._es_kernel``).
     """
     x = jnp.asarray(_rand_x(spin, 40 + spin))
     alm = real_to_alm(x, LMAX, spin)
@@ -133,7 +131,7 @@ def test_loc_grad_fd_at_phi_node():
 
 
 # --------------------------------------------------------------------------- #
-# input validation (regression: silent gather-clamp on wrong-size inputs)
+# input validation: wrong-size inputs raise instead of being clamped by the gather
 # --------------------------------------------------------------------------- #
 def test_offgrid_input_validation():
     x = jnp.asarray(_rand_x(0, 60))

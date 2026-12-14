@@ -27,7 +27,8 @@ import jht  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _jax_backend():
-    """Stored tables are read by the JAX contraction only: pinned to the JAX implementation (the native one has its own tests)."""
+    """Pin the JAX implementation: stored tables are read by the JAX contraction only (the
+    native kernels have their own tests)."""
     old = jht.get_backend()
     jht.set_backend("jax")
     yield

@@ -21,7 +21,7 @@ device "native" is the CPU kernels (``JHT_NATIVE_THREADS`` sets their threads), 
 the CUDA kernels.
 
     pixi run -e gpu python scripts/bench_cuda.py --nside 256 512 1024 2048 --batch 1 8 \\
-        --out bench_cuda_gh200.jsonl
+        --out bench_cuda.jsonl
     JAX_PLATFORMS=cpu pixi run python scripts/bench_cuda.py --kinds synthesis ...  # CPU reference
 """
 

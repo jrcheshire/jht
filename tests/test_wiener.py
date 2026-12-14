@@ -1,23 +1,20 @@
-"""Gates for the Wiener filter / MUSE inner solve (:func:`jht.masked.wiener`,
-:func:`jht.masked.constrained_realization`).
+"""Wiener filter and constrained realizations (:func:`jht.masked.wiener`,
+:func:`jht.masked.constrained_realization`), against dense oracles at small nside.
 
-The Wiener solve is ``(S^T N^-1 S + C^-1) a = S^T N^-1 m`` with per-pixel
-inverse-noise ``N^-1`` and a diagonal signal prior ``C_{lm} = Cl``.  In the
-real-DOF x-space (isometry ``T``) the prior is the *exact* diagonal
-``D = diag(1/Cl)``; the solve runs in prior-whitened coordinates ``x = P y``,
-``P = diag(sqrt(Cl))`` (operator ``P A_x P + I``), so zero-power multipoles are
-pinned to 0 exactly -- gated here, including the zero-Cl case, where a finite
-``1/Cl`` stand-in would break the CG stopping rule through the sampler's RHS noise
-and leave the physical modes unsolved.  The gate philosophy mirrors
-``tests/test_masked.py``: **tight, oracle-backed deterministic gates** for the
-operator, the mean, and the limits; the constrained-realization *covariance* is
-checked by Monte Carlo at an **a-priori budgeted** tolerance (k-sigma on the known
-sampling distribution of a sample covariance), never hand-tuned.
+The Wiener solve is ``(S^T N^-1 S + C^-1) a = S^T N^-1 m`` with per-pixel inverse noise
+``N^-1`` and a diagonal signal prior ``C_{lm} = Cl``. In the real-DOF x-space (isometry
+``T``) the prior is the exact diagonal ``D = diag(1/Cl)``; the solve runs in prior-whitened
+coordinates ``x = P y``, ``P = diag(sqrt(Cl))`` (operator ``P A_x P + I``), so zero-power
+multipoles are pinned to exactly 0. The zero-Cl case is gated: a finite ``1/Cl`` stand-in
+would let the sampler's RHS noise trip the CG stopping rule with the physical modes
+unsolved. Gate labels as in ``docs/masked.md``.
 
-The constrained-realization source ``s1 = T S^T(sqrt(N^-1) w1)`` has covariance
-exactly ``T S^T diag(N^-1) S T^-1`` *because* ``alm_to_real . adjoint_synthesis``
-is the Euclidean transpose of ``synthesis . real_to_alm`` -- gated deterministically
-by ``test_realdof_adjoint_identity`` (no Monte Carlo needed for the factorization).
+Operator, mean and limits are gated deterministically against dense solves; the
+constrained-realization moments by Monte Carlo at an a-priori k-sigma budget on the
+sampling distribution of a sample mean and covariance. The source
+``s1 = T S^T(sqrt(N^-1) w1)`` has covariance exactly ``T S^T diag(N^-1) S T^-1`` because
+``alm_to_real . adjoint_synthesis`` is the Euclidean transpose of
+``synthesis . real_to_alm``, gated deterministically by ``test_realdof_adjoint_identity``.
 """
 
 from __future__ import annotations
@@ -99,7 +96,7 @@ def _signal_cl(lmax: int, spin: int):
 
 
 def _signal_cl_zero(lmax: int, spin: int):
-    """A spectrum with zero-power modes -- the zero-Cl regression case.
+    """A spectrum with zero-power modes.
 
     spin 0: zeroed monopole + dipole (the standard CMB convention).  spin 2: a
     B-free prior ``C_BB = 0`` (every B DOF pinned; zeroing l<2 alone would touch
@@ -376,10 +373,10 @@ def test_constrained_realization_posterior_moments():
     """Sample mean -> a_wiener and sample cov -> (A_x + D)^-1, within a k-sigma MC budget.
 
     For N Gaussian draws in d dims: E||mean - mu||^2 = tr(Sigma)/N and
-    E||Cov_hat - Sigma||_F^2 = ((tr Sigma)^2 + ||Sigma||_F^2)/N.  We gate the
-    measured deviations at ~4 sigma of those (a-priori) distributions -- the
-    *correctness* of the sampler is established deterministically by the operator,
-    adjoint-identity and mean gates above; this is the end-to-end wiring check.
+    E||Cov_hat - Sigma||_F^2 = ((tr Sigma)^2 + ||Sigma||_F^2)/N. The deviations are gated
+    at ~4 sigma of those a-priori distributions. The sampler's correctness rests on the
+    deterministic operator, adjoint-identity and mean gates above; this checks the wiring
+    end to end.
     """
     nside, lmax, spin = 8, 4, 0
     n_draws = 600

@@ -38,9 +38,9 @@ def set_backend(backend: str) -> None:
       JAX implementation.
 
     The two agree to rounding (gated at <= 1e-12 relative, ``docs/accuracy.md``).
-    Process-global, like
-    :func:`jht.set_azimuth_fft_mode`, and read when a transform is traced: set it before
-    compiling.
+    Process-global, like :func:`jht.set_azimuth_fft_mode`, and read when a transform is
+    traced: set it before compiling. Raises ``ValueError`` for an unknown name and
+    ``RuntimeError`` for ``"native"`` when neither the CPU nor the CUDA kernels load.
     """
     if backend not in _LEGAL:
         raise ValueError(f"unknown backend {backend!r}; expected one of {_LEGAL}")
@@ -53,8 +53,7 @@ def set_backend(backend: str) -> None:
 
 
 def _native_module():
-    """``jht._native``, or None when this JAX lacks what it needs (the FFI and primitive
-    APIs; JAX >= 0.9 is tested)."""
+    """``jht._native``, or None when this JAX lacks the FFI and primitive APIs it uses."""
     try:
         from . import _native
     except (ImportError, AttributeError):
@@ -76,6 +75,7 @@ def _why() -> str:
 
 
 def _cuda_available() -> bool:
+    """Whether the native CUDA kernels are loaded and usable."""
     try:
         from . import _native_cuda
     except (ImportError, AttributeError):
@@ -86,12 +86,12 @@ def _cuda_available() -> bool:
 def clear_plan_cache() -> int:
     """Release the FFT plans the native CPU kernels cache; returns how many were held.
 
-    The on-grid ring stage keeps one plan per ring length for the process: at the largest
-    nside used, ~5.5 nside^2 complex values once spin 0 has run and ~10.5 nside^2 once both
-    spins have (0.34 / 0.65 GB at nside 2048, 1.5 / 2.7 GB at nside 4096). The off-grid grid
-    stage keeps a few small ones. The next transform rebuilds the plans it needs (a one-time
-    cost per ring length, as on first use); a transform running in another thread keeps the
-    ones it holds. Returns 0 when the native kernels are not in use.
+    The on-grid ring stage keeps one plan per ring length for the life of the process: at
+    the largest nside used, ~5.5 nside^2 complex values once spin 0 has run and ~10.5
+    nside^2 once both spins have. The off-grid grid stage keeps a few small ones. The next
+    transform rebuilds the plans it needs (a one-time cost per ring length); a transform
+    running in another thread keeps the ones it holds, so this is safe to call at any time.
+    Returns 0 when the native kernels are not in use.
     """
     native = _native_module()
     return 0 if native is None else native.clear_plan_cache()

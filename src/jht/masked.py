@@ -1,60 +1,43 @@
-"""Partial-sky / masked HEALPix analysis: the cut-sky map -> a_lm operators.
+"""Partial-sky (masked) HEALPix analysis: cut-sky map -> a_lm operators and solvers.
 
-Three operators for a per-pixel sky ``mask`` (RING order, binary 0/1 or apodized
-in ``[0,1]``):
+For a per-pixel sky ``mask`` (RING order, binary or apodized in ``[0, 1]``):
 
-1. :func:`pseudo_alm` -- the **masked pseudo-a_lm** (zero-fill): mask the *map*,
-   keep the *full* quadrature weights, run the existing full-residual Jacobi
-   (:func:`jht.analysis`).  This is the standard CMB pseudo-a_lm; with
-   uniform weights (``use_weights=False``) it is exactly
-   ``(4pi/Npix) S^T (M m)`` -- the weight-unambiguous estimator that healpy/ducc
-   compute.  It is *biased* by mode-coupling (the cut mixes ell, m): it does not
-   recover the true a_lm, and is not meant to.
+1. :func:`pseudo_alm`: the masked pseudo-a_lm (zero-fill), :func:`jht.analysis` of the
+   masked map with the full quadrature weights.  With ``use_weights=False, niter=0`` it is
+   ``(4pi/Npix) S^T (M m)``, the estimator healpy and ducc0 compute.  It is biased by mode
+   coupling (the cut mixes l, m) and does not recover the true a_lm.
 
-2. :func:`deconvolve` -- the **cut-sky deconvolution**: solve the masked normal
-   equations ``A a = b`` with conjugate gradient, where
+2. :func:`deconvolve`: the cut-sky deconvolution, CG on the masked normal equations
 
-       A = S^T (M W) S,    b = S^T (M W) m .
+       A a = b,    A = S^T (M W) S,    b = S^T (M W) m .
 
-   ``A`` is the masked least-squares operator; it reduces to ``S^T W S ~ I`` as
-   ``M -> 1`` (so CG -> full-sky :func:`jht.analysis` in ~1 step).  For noiseless
-   band-limited data ``m = S a_true`` it recovers ``a = a_true`` *exactly* and
-   *independently of W* wherever the cut leaves the modes constrained (where ``A``
-   restricted to the active band is well-conditioned).  Near-null modes
-   (supported almost entirely under the cut -- e.g. spin-2 E/B ambiguous modes)
-   are not recoverable from the data; CG from ``x0=0`` returns the minimum-norm
-   solution, and an optional Tikhonov ``reg`` stabilises hard masks.
+   ``A`` reduces to ``S^T W S ~ I`` as ``M -> 1``.  For noiseless band-limited data
+   ``m = S a_true`` it recovers ``a_true`` independently of ``W`` wherever the cut leaves
+   the modes constrained.  Near-null modes (supported almost entirely under the cut, e.g.
+   spin-2 E/B ambiguous modes) are not recoverable; CG from ``x0 = 0`` returns the
+   minimum-norm solution, and an optional Tikhonov ``reg`` stabilizes hard masks.
 
-3. :func:`wiener` (+ :func:`constrained_realization`) -- the **Wiener filter** /
-   MUSE inner solve: the noise-aware posterior for ``m = S a + n`` with per-pixel
-   inverse-noise ``N^-1`` and a signal prior ``a ~ N(0, C)``, ``C_{lm} = Cl``.  It
-   solves ``(S^T N^-1 S + C^-1) a = S^T N^-1 m`` -- the *same* operator family as
-   ``deconvolve``, but the scalar ``reg`` becomes the Cl-informed prior, which in
-   the x-space below is the *exact* diagonal ``D = diag(1/Cl)``.  The prior bounds
-   the near-null / E-B ambiguous modes that the reg=0 deconvolution amplifies (a
-   bias-for-variance trade), and :func:`constrained_realization` draws posterior
-   samples for the full MUSE gradient.  Both run CG in **prior-whitened**
-   coordinates ``y = P^-1 x``, ``P = diag(sqrt(Cl))``: the operator becomes
-   ``P A_x P + I`` (eigenvalues >= 1), and zero-power multipoles (``Cl = 0``,
-   e.g. monopole/dipole) have ``P = 0`` exactly -- they are pinned to 0 rather
-   than carried as a huge finite ``1/Cl``, which would break the CG
-   relative-residual stopping rule.  :func:`wiener_preconditioner` builds an
-   optional preconditioner for this system, and ``return_info=True`` reports the
-   iteration count and final residual (:class:`SolveInfo`).
+3. :func:`wiener` and :func:`constrained_realization`: the Wiener filter and posterior
+   draws for ``m = S a + n`` with per-pixel inverse noise ``N^-1`` and the prior
+   ``a ~ N(0, C)``, ``C_lm = Cl``.  They solve ``(S^T N^-1 S + C^-1) a = S^T N^-1 m``, the
+   operator of :func:`deconvolve` with the scalar ``reg`` replaced by the prior, which is
+   exactly ``diag(1/Cl)`` in the real-DOF coordinates below; it bounds the near-null modes.
+   CG runs in prior-whitened coordinates ``y = P^-1 x``, ``P = diag(sqrt(Cl))``, where the
+   operator is ``P A_x P + I`` (eigenvalues >= 1) and zero-power multipoles (``Cl = 0``)
+   have ``P = 0`` and are pinned to 0, so no ``1/Cl`` enters the relative-residual stopping
+   rule.  :func:`wiener_preconditioner` builds an optional preconditioner, and
+   ``return_info=True`` reports the iterations and final residual (:class:`SolveInfo`).
 
-The inner-product subtlety (the ``2*conj`` convention): ``S``/``S^T`` are
-adjoint in the ``(2 - delta_{m0})``-weighted a_lm inner product, not the
-Euclidean one (see :func:`jht.healpix.adjoint_synthesis`).  So ``A`` is
-Hermitian-PD under ``<.,.>_w``, not Euclidean.  It is handled once by a
-real-DOF **isometry** ``T: a <-> x`` (:func:`alm_to_real` / :func:`real_to_alm`)
-with ``||x||_2 = ||a||_w``: ``a_{l0} -> a_{l0}`` (real), ``a_{lm>0} -> [sqrt2 Re,
-sqrt2 Im]``, dropping the structurally-zero ``l < |spin|`` modes.  In ``x``-space
-``A_x = T A T^-1`` is real-symmetric-PD in plain Euclidean, so plain CG
-(:func:`jax.scipy.sparse.linalg.cg`, or jht's preconditioned CG) is exactly
-correct.
+Inner product: ``S`` and ``S^T`` are adjoint in the ``(2 - delta_m0)``-weighted a_lm inner
+product ``<.,.>_w`` (:func:`jht.healpix.adjoint_synthesis`), so ``A`` is Hermitian
+positive definite there, not in the Euclidean one.  The real-DOF isometry ``T: a <-> x``
+(:func:`alm_to_real` / :func:`real_to_alm`, ``||x||_2 = ||a||_w``) maps ``a_l0 -> a_l0``
+(real) and ``a_lm (m > 0) -> [sqrt2 Re, sqrt2 Im]``, and drops the structurally zero
+``l < |spin|`` modes.  ``A_x = T A T^-1`` is real symmetric positive definite, so plain CG
+applies.
 
-Library code does not enable x64; callers opt in per entry point (x64 is needed
-for the deep accuracy here, as elsewhere in jht).
+Library code does not enable x64; callers opt in per entry point (the solvers' accuracy
+needs float64).
 """
 
 from __future__ import annotations
@@ -80,12 +63,11 @@ _SQRT2 = float(np.sqrt(2.0))
 def _weight_pix(nside: int, spin: int, *, inv_noise=None, mask=None, use_weights: bool = True) -> jax.Array:
     """Per-pixel weight for the masked normal operator, broadcastable to the map.
 
-    ``inv_noise`` (the per-pixel inverse-noise variance ``N^-1``, with the mask
-    folded in -- masked pixels are 0) takes precedence; otherwise the weight is
-    ``mask * W`` (the mask times the ring quadrature weight -- the
-    :func:`deconvolve` default).  ``mask``/``inv_noise`` are one sky array
-    ``(Npix,)`` (same for Q and U); returns ``(Npix,)`` for spin 0, ``(1, Npix)``
-    for spin 2.
+    ``inv_noise`` (the per-pixel inverse-noise variance ``N^-1``, mask folded in: masked
+    pixels are 0) takes precedence; otherwise the weight is ``mask * W``, the mask times the
+    ring quadrature weight.  ``mask`` / ``inv_noise`` are one ``(Npix,)`` sky array, shared
+    by Q and U; returns ``(Npix,)`` for spin 0, ``(1, Npix)`` for spin 2.  Raises
+    ``ValueError`` when neither is given.
     """
     if inv_noise is not None:
         w = jnp.asarray(inv_noise)
@@ -100,13 +82,13 @@ def _weight_pix(nside: int, spin: int, *, inv_noise=None, mask=None, use_weights
 # masked pseudo-a_lm (zero-fill)
 # --------------------------------------------------------------------------- #
 def pseudo_alm(maps, mask, nside: int, lmax: int, spin: int = 0, niter: int = 3, use_weights: bool = True) -> jax.Array:
-    """Masked pseudo-a_lm: ``analysis(M * map)`` (zero-fill, healpy/ducc-style).
+    """Masked pseudo-a_lm: ``analysis(M * map)`` (zero-fill).
 
-    With ``use_weights=False, niter=0`` this is the canonical uniform pseudo-a_lm
-    ``(4pi/Npix) S^T (M m)``; with ring weights / iteration it is jht's own
-    (weight-conditioned) pseudo-a_lm.  Biased by mode-coupling -- a building
-    block (e.g. for pseudo-C_ell), not the true-a_lm recovery (use
-    :func:`deconvolve` for that).
+    ``maps`` is ``(Npix,)`` (spin 0) or ``(2, Npix)`` Q, U (spin 2), ``mask`` ``(Npix,)``;
+    the other arguments as in :func:`jht.analysis`.  With ``use_weights=False, niter=0``
+    this is the uniform pseudo-a_lm ``(4pi/Npix) S^T (M m)`` of healpy / ducc0; with ring
+    weights or iterations, the weighted variant.  Biased by mode coupling: a building block
+    (e.g. for pseudo-C_ell); :func:`deconvolve` recovers the true a_lm.
     """
     maps = jnp.asarray(maps)
     msk = jnp.asarray(mask)
@@ -121,9 +103,9 @@ def pseudo_alm(maps, mask, nside: int, lmax: int, spin: int = 0, niter: int = 3,
 def _dof_layout(lmax: int, spin: int) -> tuple[np.ndarray, np.ndarray, int, int]:
     """Static index arrays for ``T``: ``(k_m0, k_mpos, K, nx_per_channel)``.
 
-    ``k_m0`` are the flat a_lm indices with ``m=0`` and ``l>=|spin|``; ``k_mpos``
-    those with ``m>0`` and ``l>=|spin|``.  The structurally-zero ``l<|spin|``
-    modes are excluded (they are null directions of ``A``).
+    ``k_m0`` are the flat a_lm indices with ``m = 0`` and ``l >= |spin|``; ``k_mpos`` those
+    with ``m > 0`` and ``l >= |spin|``; ``K`` is ``alm_size(lmax)``.  The structurally zero
+    ``l < |spin|`` modes (null directions of ``A``) are excluded.
     """
     ms = np.concatenate([np.full(lmax + 1 - m, m) for m in range(lmax + 1)])
     ls = np.concatenate([np.arange(m, lmax + 1) for m in range(lmax + 1)])
@@ -132,11 +114,8 @@ def _dof_layout(lmax: int, spin: int) -> tuple[np.ndarray, np.ndarray, int, int]
     k_m0 = idx[active & (ms == 0)]
     k_mpos = idx[active & (ms > 0)]
     nx = int(k_m0.size + 2 * k_mpos.size)
-    # NumPy (not jnp): these are static gather indices (lmax/spin only). An
-    # lru_cache that returns a jnp array caches a *tracer* if first called under a
-    # jit/grad/scan trace, which then leaks (UnexpectedTracerError) -- the same
-    # cold-cache-under-trace hazard guarded in _recursion._wigner_seed. NumPy
-    # indices gather into jnp arrays unchanged (jnp[np]), so callers are unaffected.
+    # NumPy, not jnp: a cached jnp array first built under a trace would hold a tracer and
+    # leak it (UnexpectedTracerError).  NumPy indices gather from jnp arrays unchanged.
     return k_m0, k_mpos, alm_size(lmax), nx
 
 
@@ -147,10 +126,12 @@ def n_dof(lmax: int, spin: int = 0) -> int:
 
 
 def _to_real_1(a: jax.Array, k_m0: np.ndarray, k_mpos: np.ndarray) -> jax.Array:
+    """``T`` on one channel: ``[a_l0 (real), sqrt2 Re a_lm, sqrt2 Im a_lm]``."""
     return jnp.concatenate([a[k_m0].real, _SQRT2 * a[k_mpos].real, _SQRT2 * a[k_mpos].imag])
 
 
 def _to_alm_1(x: jax.Array, k_m0: np.ndarray, k_mpos: np.ndarray, k: int) -> jax.Array:
+    """``T^-1`` on one channel: the length-``k`` complex a_lm, zero off the active modes."""
     n0 = k_m0.shape[0]
     npp = k_mpos.shape[0]
     a = jnp.zeros(k, dtype=jnp.complex128)
@@ -161,7 +142,12 @@ def _to_alm_1(x: jax.Array, k_m0: np.ndarray, k_mpos: np.ndarray, k: int) -> jax
 
 
 def alm_to_real(alm, lmax: int, spin: int = 0) -> jax.Array:
-    """``T``: healpy-packed a_lm -> real DOF vector ``x`` with ``||x||_2 = ||a||_w``."""
+    """``T``: healpy-packed a_lm -> real DOF vector ``x`` with ``||x||_2 = ||a||_w``.
+
+    ``alm`` is ``(alm_size(lmax),)`` for spin 0 or ``(2, alm_size(lmax))`` (E, B) for
+    spin 2; returns length :func:`n_dof`, the E block then the B block.  The imaginary
+    part of ``a_l0`` and the ``l < |spin|`` modes are dropped.
+    """
     k_m0, k_mpos, _, _ = _dof_layout(lmax, spin)
     a = jnp.asarray(alm)
     if spin == 0:
@@ -170,7 +156,8 @@ def alm_to_real(alm, lmax: int, spin: int = 0) -> jax.Array:
 
 
 def real_to_alm(x, lmax: int, spin: int = 0) -> jax.Array:
-    """``T^-1``: real DOF vector ``x`` -> healpy-packed a_lm (``l<|spin|`` modes zero)."""
+    """``T^-1``: real DOF vector ``x`` -> healpy-packed complex a_lm (``l < |spin|`` modes
+    zero)."""
     k_m0, k_mpos, k, nx = _dof_layout(lmax, spin)
     xv = jnp.asarray(x)
     if spin == 0:
@@ -185,33 +172,29 @@ def real_to_alm(x, lmax: int, spin: int = 0) -> jax.Array:
 def _prior_ell_index(lmax: int, spin: int) -> np.ndarray:
     """Per-DOF multipole ``l`` for one channel, in the ``_to_real_1`` layout.
 
-    ``T`` sends ``a_{l0} -> x`` and ``a_{lm>0} -> [sqrt2 Re, sqrt2 Im]``, so the
-    real DOF vector for one channel is ``[ (m=0 block), (Re block), (Im block) ]``;
-    this returns the multipole ``l`` of each entry (length ``nx``).  Because ``C``
-    is diagonal in ``(l, m)`` with ``C_{lm} = Cl`` (constant over ``m``), the prior
-    ``C^-1`` is *exactly diagonal* in ``x``-space -- ``D[i] = 1/Cl(l(i))``.
+    One channel of ``x`` is ``[m = 0 block, Re block, Im block]``; this returns the ``l`` of
+    each entry (length ``nx``).  As ``C_lm = Cl`` is constant over ``m``, the prior ``C^-1``
+    is exactly diagonal in ``x``: ``D[i] = 1/Cl(l(i))``.
     """
     ms = np.concatenate([np.full(lmax + 1 - m, m) for m in range(lmax + 1)])
     ls = np.concatenate([np.arange(m, lmax + 1) for m in range(lmax + 1)])
     active = ls >= abs(spin)
     l_m0 = ls[active & (ms == 0)]
     l_mpos = ls[active & (ms > 0)]
-    # NumPy (not jnp): static per-DOF multipole index, lru_cached -- see
-    # _dof_layout on why a cached jnp array would leak a tracer under a trace.
+    # NumPy, not jnp: lru_cached (see _dof_layout)
     return np.concatenate([l_m0, l_mpos, l_mpos])
 
 
 def _prior_sqrt(signal_cl, lmax: int, spin: int) -> jax.Array:
     """x-space prior whitening ``pw = sqrt(Cl)`` per DOF (length :func:`n_dof`).
 
-    ``signal_cl`` is the signal power spectrum: a ``(lmax+1,)`` array for spin 0, or
-    ``(C_EE, C_BB)`` (two ``(lmax+1,)`` arrays, the E and B priors) for spin 2.
-    ``P = diag(pw)`` is the change of variables ``x = P y`` that turns the prior
-    ``C^-1`` into the identity.  Zero-power multipoles get ``pw = 0`` *exactly* --
-    the infinite-prior limit handled by exclusion, not by a large finite ``1/Cl``
-    (which would pollute the CG stopping rule, catastrophically so through the
-    constrained-realization noise source).  The sqrt is guarded so it is grad-safe
-    in ``Cl``.
+    ``signal_cl`` is the signal power spectrum: ``(lmax+1,)`` for spin 0, or
+    ``(C_EE, C_BB)`` (two ``(lmax+1,)`` arrays) for spin 2; another channel shape raises
+    ``ValueError``.  ``P = diag(pw)`` is the change of variables ``x = P y`` that turns the
+    prior ``C^-1`` into the identity.  Zero-power multipoles get ``pw = 0`` exactly (the
+    infinite-prior limit), not a large finite ``1/Cl``, which would corrupt the CG stopping
+    rule (badly so through the constrained-realization noise source).  The sqrt is guarded,
+    so the gradient in ``Cl`` is finite.
     """
     ell = _prior_ell_index(lmax, spin)
 
@@ -237,9 +220,9 @@ def _prior_sqrt(signal_cl, lmax: int, spin: int) -> jax.Array:
 def _normal_op(x, w_pix, d_diag, nside: int, lmax: int, spin: int) -> jax.Array:
     """``(A_x + D) x = T S^T diag(w) S T^-1 x + D x`` -- real-symmetric-PD in ``x``.
 
-    ``w_pix`` is the per-pixel weight (``N^-1`` or ``M W``, broadcastable to the
-    map); ``d_diag`` is the added scalar Tikhonov ``reg`` (the :func:`deconvolve`
-    path; the Cl-prior solves use the whitened :func:`_whitened_op` instead).
+    ``w_pix`` is the per-pixel weight (``N^-1`` or ``M W``, broadcastable to the map);
+    ``d_diag`` is the scalar Tikhonov ``reg`` of :func:`deconvolve` (the Cl-prior solves
+    use :func:`_whitened_op`).
     """
     a = real_to_alm(x, lmax, spin)
     wmp = w_pix * synthesis(a, nside, lmax, spin)
@@ -251,12 +234,10 @@ def _whitened_op(y, w_pix, pw, nside: int, lmax: int, spin: int) -> jax.Array:
     """``(P A_x P + I) y`` with ``P = diag(pw)`` -- the prior-whitened normal operator.
 
     The substitution ``x = P y`` turns ``(A_x + diag(1/Cl)) x = b`` into
-    ``(P A_x P + I) y = P b``: ``P diag(1/Cl) P = I`` on the physical (``Cl > 0``)
-    modes, and on zero-power modes (``pw = 0``) the operator is the identity, so
-    the zeroed RHS pins them to ``y = 0`` (hence ``x = P y = 0``) *exactly*.
-    Eigenvalues are ``>= 1``, so CG is well conditioned and the relative-residual
-    stopping rule is meaningful for every mode -- no ``1/Cl -> inf`` scale ever
-    enters the system.
+    ``(P A_x P + I) y = P b``: ``P diag(1/Cl) P = I`` on the ``Cl > 0`` modes, and on
+    zero-power modes (``pw = 0``) the operator is the identity and the right-hand side is
+    zero, which pins them to ``y = 0`` (so ``x = 0``) exactly.  The eigenvalues are
+    ``>= 1``, so the relative-residual stopping rule is meaningful for every mode.
     """
     a = real_to_alm(pw * y, lmax, spin)
     wmp = w_pix * synthesis(a, nside, lmax, spin)
@@ -265,13 +246,13 @@ def _whitened_op(y, w_pix, pw, nside: int, lmax: int, spin: int) -> jax.Array:
 
 
 def _whiten_x0(x0, pw, lmax: int, spin: int) -> jax.Array:
-    """Warm-start a_lm -> whitened coordinates ``y0 = P^+ T(x0)`` (0 on pinned modes)."""
+    """Warm-start a_lm -> whitened coordinates ``y0 = P^+ T(x0)`` (0 on the pinned modes)."""
     xv = alm_to_real(x0, lmax, spin)
     return jnp.where(pw > 0, xv / jnp.where(pw > 0, pw, 1.0), 0.0)
 
 
 def _rhs_x(maps, w_pix, nside: int, lmax: int, spin: int) -> jax.Array:
-    """``b_x = T S^T (w * m)`` -- the (weighted) adjoint of the data in x-space."""
+    """``b_x = T S^T (w * m)``, the weighted adjoint of the data in x-space."""
     return alm_to_real(adjoint_synthesis(w_pix * jnp.asarray(maps), nside, lmax, spin), lmax, spin)
 
 
@@ -279,7 +260,8 @@ def _rhs_x(maps, w_pix, nside: int, lmax: int, spin: int) -> jax.Array:
 # preconditioned CG with convergence diagnostics, and the Wiener preconditioner
 # --------------------------------------------------------------------------- #
 class SolveInfo(NamedTuple):
-    """CG convergence diagnostics: iterations run and the final ``||r|| / ||b||``.
+    """CG convergence diagnostics: ``n_iter``, the iterations run, and ``rel_residual``, the
+    final ``||r|| / ||b||``.
 
     ``rel_residual > tol`` means the solve stopped at ``max_iter`` unconverged.  Both are
     arrays (per lane under ``vmap``).
@@ -292,9 +274,9 @@ class SolveInfo(NamedTuple):
 class WienerPreconditioner(NamedTuple):
     """``M^-1`` for the whitened Wiener operator ``P A_x P + I``, from :func:`wiener_preconditioner`.
 
-    ``M`` is diagonal, ``1 + Cl * nbar``, except on the DOFs ``low_idx`` (``l <=
-    ell_split``), where it is the exact operator block; ``diag_inv`` and ``low_inv`` hold
-    the inverses.
+    ``M`` is diagonal, ``1 + Cl * nbar``, except on the DOFs ``low_idx``
+    (``l <= ell_split``), where it is the exact operator block; ``diag_inv`` and
+    ``low_inv`` hold the inverses.
     """
 
     diag_inv: jax.Array
@@ -341,8 +323,8 @@ def _solve(a_op, b, minv, x0, tol: float, max_iter: int):
     """:func:`_pcg` under ``lax.custom_linear_solve`` -> ``(x, SolveInfo)``.
 
     Gradients are implicit through ``a_op`` (symmetric), as with jax's ``cg``; the
-    preconditioner is never differentiated.  ``x0`` warm-starts the primal and the
-    transpose solve alike (as jax's ``_isolve`` does).
+    preconditioner is not differentiated.  ``x0`` warm-starts the primal and the transpose
+    solve alike, as in jax's ``_isolve``.
     """
 
     def solve(matvec, rhs):
@@ -353,7 +335,8 @@ def _solve(a_op, b, minv, x0, tol: float, max_iter: int):
 
 
 def _precond_fn(precond: WienerPreconditioner | None, lmax: int, spin: int):
-    """The ``M^-1`` callable for :func:`_solve` (identity when ``precond`` is None)."""
+    """The ``M^-1`` callable for :func:`_solve` (identity when ``precond`` is None); raises
+    ``ValueError`` when ``precond`` was built for another DOF count."""
     if precond is None:
         return lambda r: r
     nx = n_dof(lmax, spin)
@@ -380,17 +363,15 @@ def wiener_preconditioner(
 
     ``M = 1 + Cl * nbar`` per DOF, with ``nbar = mean(N^-1) * Npix / 4pi`` the isotropic
     level of ``S^T N^-1 S`` (the cut enters through the mean), except that the DOFs with
-    ``l <= ell_split`` get the **exact** block of ``P A_x P + I``.  The diagonal alone
-    mis-scales the large-scale modes under a large cut (they see only the prior, not
-    ``nbar``) and converges no faster than plain CG there; the exact low-l block fixes
-    that.  The solution does not depend on the preconditioner, only the iteration count.
+    ``l <= ell_split`` get the exact block of ``P A_x P + I``: under a large cut the
+    diagonal mis-scales the large-scale modes, which see only the prior.  The
+    preconditioner changes the iteration count, not the solution.
 
     Build it eagerly, once, and reuse it for every solve with the same ``inv_noise`` /
     ``mask`` and ``signal_cl``.  The low block costs one application of the Wiener
     operator per DOF: ``(ell_split+1)^2`` for spin 0, ``2((ell_split+1)^2 - 4)`` for spin 2
     (2170 at the default 32), plus a dense inverse of that size.  ``ell_split=None`` gives
-    the diagonal alone.  The default was tuned on Galactic masks at nside 128 / lmax 192
-    (see ``docs/masked.md``).
+    the diagonal alone.  The default is chosen by measurement (``docs/masked.md``).
 
     Parameters mirror :func:`wiener`.  Returns a :class:`WienerPreconditioner`.
     """
@@ -438,16 +419,17 @@ def deconvolve(
 
     Parameters
     ----------
-    maps, mask : the observed map and the per-pixel sky mask (RING order). Pixels
-        with ``mask=0`` are ignored; apodized ``mask in (0,1)`` are down-weighted.
+    maps, mask : the observed map (``(Npix,)`` spin 0, ``(2, Npix)`` spin 2) and the
+        ``(Npix,)`` sky mask, RING order.  Pixels with ``mask=0`` are ignored; apodized
+        ``mask in (0,1)`` are down-weighted.
     max_iter, tol : CG budget and relative residual tolerance.
     reg : optional Tikhonov ``A -> A + reg*I`` (in the real-DOF metric) for
-        ill-conditioned masks; ``reg=0`` gives the minimum-norm CG solution.  (A
-        Cl-informed prior instead of a scalar -- the Wiener filter -- is
-        :func:`wiener`.)
+        ill-conditioned masks; ``reg=0`` gives the minimum-norm CG solution.
+        :func:`wiener` uses a Cl prior instead.
+    use_weights : ``W`` is the ring quadrature weight (True) or the uniform ``4pi/Npix``.
     x0 : optional warm-start a_lm.
     return_info : also return a :class:`SolveInfo` (iterations, final relative
-        residual) -- the only way to see that ``max_iter`` was hit unconverged.
+        residual), the only way to see that ``max_iter`` was hit unconverged.
 
     Returns the recovered a_lm (``(K,)`` spin-0, ``(2,K)`` spin-2), or ``(a_lm,
     SolveInfo)`` with ``return_info``.
@@ -467,7 +449,7 @@ def deconvolve(
 
 
 # --------------------------------------------------------------------------- #
-# Wiener filter (MUSE inner solve): Cl prior + per-pixel inverse-noise N^-1
+# Wiener filter: Cl prior + per-pixel inverse-noise N^-1
 # --------------------------------------------------------------------------- #
 def wiener(
     maps,
@@ -487,34 +469,31 @@ def wiener(
 ):
     """Wiener-filter / MAP a_lm: solve ``(S^T N^-1 S + C^-1) a = S^T N^-1 m``.
 
-    The noise-aware posterior mean for the data model ``m = S a + n`` with
-    per-pixel inverse-noise ``N^-1`` and a diagonal signal prior ``a ~ N(0, C)``,
-    ``C_{lm} = Cl``.  In the real-DOF ``x``-space (isometry ``T``) the prior is the
-    *exact* diagonal ``D = diag(1/Cl)``; the system ``(A_x + D) x = b_x`` is solved
-    by stock CG in **prior-whitened** coordinates ``x = P y``, ``P = diag(sqrt(Cl))``
-    -- i.e. ``(P A_x P + I) y = P b_x`` (:func:`_whitened_op`), which is well
-    conditioned and handles zero-power multipoles (``Cl = 0``) *exactly* (they are
-    pinned to 0, never carried as a huge ``1/Cl``).  Same operator family as
-    :func:`deconvolve` (``reg`` is the special case ``Cl = 1/reg`` constant).  It
-    is the MUSE inner solve; for a posterior *draw* (constrained realization) see
-    :func:`constrained_realization`.
+    The posterior mean for the data model ``m = S a + n`` with per-pixel inverse noise
+    ``N^-1`` and a diagonal signal prior ``a ~ N(0, C)``, ``C_lm = Cl``.  In the real-DOF
+    coordinates ``x`` the prior is ``D = diag(1/Cl)``; ``(A_x + D) x = b_x`` is solved by CG
+    in prior-whitened coordinates ``x = P y``, ``P = diag(sqrt(Cl))``, as
+    ``(P A_x P + I) y = P b_x``, where zero-power multipoles (``Cl = 0``) are pinned to 0.
+    :func:`deconvolve`'s ``reg`` is the case of a constant ``Cl = 1/reg``.  For a posterior
+    draw see :func:`constrained_realization`.
 
     Parameters
     ----------
     maps : the observed map (RING order; ``(Npix,)`` spin 0, ``(2, Npix)`` spin 2).
-    signal_cl : the signal power spectrum -- ``(lmax+1,)`` for spin 0, or
-        ``(C_EE, C_BB)`` (two ``(lmax+1,)`` arrays) for spin 2; same orthonormal
-        convention as :func:`jht.diff.bandpower` / ``healpy.alm2cl``.
-    inv_noise : the per-pixel inverse-noise ``N^-1`` (``(Npix,)``, mask folded in).
-        If omitted, falls back to ``mask * W`` (the :func:`deconvolve` weighting) --
-        then ``mask`` is required.
+    signal_cl : the signal power spectrum, ``(lmax+1,)`` for spin 0, or ``(C_EE, C_BB)``
+        (two ``(lmax+1,)`` arrays) for spin 2; the convention of :func:`jht.diff.bandpower`
+        / ``healpy.alm2cl``.
+    inv_noise : the per-pixel inverse noise ``N^-1`` (``(Npix,)``, mask folded in).  If
+        omitted, the weight is ``mask * W`` (as in :func:`deconvolve`), and ``mask`` is
+        required.
+    mask, use_weights : the fallback weighting, as in :func:`deconvolve`.
     max_iter, tol : CG budget and relative residual tolerance.
     x0 : optional warm-start a_lm.
     precond : a :class:`WienerPreconditioner` from :func:`wiener_preconditioner` built
-        for the same ``inv_noise``/``mask``, ``signal_cl``, ``lmax`` and ``spin``.  It
+        for the same ``inv_noise`` / ``mask``, ``signal_cl``, ``lmax`` and ``spin``.  It
         changes the iteration count, not the solution.
     return_info : also return a :class:`SolveInfo` (iterations, final relative
-        residual) -- the only way to see that ``max_iter`` was hit unconverged.
+        residual), the only way to see that ``max_iter`` was hit unconverged.
 
     With neither ``precond`` nor ``return_info`` the solve is stock
     :func:`jax.scipy.sparse.linalg.cg`; otherwise it is jht's preconditioned CG under the
@@ -556,35 +535,26 @@ def constrained_realization(
 ):
     """One posterior draw ``a ~ N(a_wiener, (S^T N^-1 S + C^-1)^-1)`` (a constrained realization).
 
-    Same system as :func:`wiener` -- solved in the same prior-whitened coordinates
-    ``x = P y``, ``P = diag(sqrt(Cl))`` -- with a stochastic source added to the
-    whitened RHS::
+    The system of :func:`wiener`, in the same prior-whitened coordinates ``x = P y``,
+    ``P = diag(sqrt(Cl))``, with a random source added to the right-hand side::
 
         y_sample = (P A_x P + I)^-1 (P (b_x + s1) + xi_phys),
         s1 = T S^T(sqrt(N^-1) w1),
 
-    with ``w1 ~ N(0, I)`` in pixel space and ``xi ~ N(0, I)`` in x-space (masked to
-    the physical ``Cl > 0`` modes -- on pinned modes RHS and source are 0, so the
-    draw is exactly 0 there, the infinite-prior limit).  ``Cov(P s1 + xi_phys) =
-    P A_x P + I_phys``, so ``x = P y`` has mean ``a_wiener`` and covariance
-    ``(A_x + D)^-1`` on the physical modes -- the posterior.  (The ``s1``
-    factorization is exact because ``T S^T`` is the Euclidean transpose of
-    ``S T^-1`` -- the gated operator symmetry.  In unwhitened coordinates the source
-    would carry ``sqrt(1/Cl)``-scaled noise, which for ``Cl = 0`` multipoles inflates
-    ``||b||`` enough to break the relative-residual stopping rule; whitening avoids
-    that.)  ``key`` is a ``jax.random`` PRNG key; one call returns one draw.
+    with ``w1 ~ N(0, I)`` in pixel space and ``xi ~ N(0, I)`` in x-space, restricted to the
+    ``Cl > 0`` modes (the draw is exactly 0 on the pinned modes).  ``Cov(P s1 + xi_phys) =
+    P A_x P + I`` on those modes, because ``T S^T`` is the Euclidean transpose of
+    ``S T^-1``; so ``x = P y`` has mean ``a_wiener`` and covariance ``(A_x + D)^-1``, the
+    posterior.  ``key`` is a ``jax.random`` PRNG key; one call returns one draw.
 
     Parameters (including ``precond`` / ``return_info``) mirror :func:`wiener`.  Returns
     a posterior a_lm sample, or ``(sample, SolveInfo)`` with ``return_info``.
 
     .. note::
-       This is a genuine posterior draw only when ``inv_noise`` (a real noise
-       model) is given: the source ``s1 = T S^T(sqrt(w_pix) * omega)`` has
-       covariance ``A_x`` only if ``w_pix`` is the inverse-noise weight.  The
-       ``mask``-only fallback (inherited from :func:`wiener`'s shared signature)
-       makes ``sqrt(mask * W)`` stand in for a noise model, so the draw's
-       covariance is **not** the posterior -- pass ``inv_noise`` for a
-       constrained realization.
+       The draw follows the posterior only when ``inv_noise`` is given: the source
+       ``s1 = T S^T(sqrt(w_pix) * omega)`` has covariance ``A_x`` only if ``w_pix`` is the
+       inverse-noise weight.  With ``mask`` alone, ``sqrt(mask * W)`` stands in for a noise
+       model and the draw's covariance is not the posterior.
     """
     w_pix = _weight_pix(nside, spin, inv_noise=inv_noise, mask=mask, use_weights=use_weights)
     pw = _prior_sqrt(signal_cl, lmax, spin)

@@ -15,10 +15,10 @@
 // The recursion runs on mu_l = value_l / f_l, f_lmin = f_lmin+1 = 1, f_l = gamma_l f_{l-2}, which
 // turns the step into two fused multiply-adds, mu_l = (alpha'_l x + beta'_l) mu_{l-1} - mu_{l-2}
 // (alpha', beta' = alpha, beta times f_{l-1} / f_l), as libsharp does; f_l and pref_l are applied
-// outside the recursion (to the coefficients in synthesis, the ring sums in the adjoint). The
-// scaling factors are the same for +s and -s. Against 50-digit values this is as accurate as
-// jht's JAX recursion (tests/test_native_legendre.py). Folding pref_l into the recurrence
-// coefficients instead costs accuracy near the poles (~2x).
+// outside the recursion (to the coefficients in synthesis, the ring sums in the adjoint);
+// folding pref_l into the recurrence coefficients would cost accuracy near the poles. The
+// scaling factors are the same for +s and -s. Accuracy is gated against 50-digit values in
+// tests/test_native_legendre.py.
 //
 // Signs: the kernels hold nu_l = eps_k mu_l, k = l - lmin, eps = +, -, -, + for k mod 4, and
 // store alpha', beta' negated at odd k, so that every step is one multiply-add chain with no
@@ -257,11 +257,9 @@ auto lambda_binding() {
 // Per order m the rings go in blocks; a block runs silent (no value in range), checked (some
 // lanes below range) and ready (all in range) phases. The silent and checked phases write the
 // recursion values into a buffer of 32 l, then contract it. In the ready phase, which carries
-// most of the work, one map (B = 1) can run fused: the rest of the l range with the recursion
-// and the contraction together in registers (the recursion's step latency hides the
-// contraction's multiply-adds), M4 nside 512, one thread: 1.25-1.35x faster at spin 0, ~1.1x
-// at spin 2. Where it runs by default (per ISA and case): kFusedByDefault below. A batch stays
-// buffered there, its members sharing one recursion.
+// most of the work, the rest of the l range can run fused: the recursion and the contraction
+// together in registers, the recursion's step latency hiding the contraction's multiply-adds.
+// When it does: use_fused / kFusedByDefault below.
 // --------------------------------------------------------------------------- //
 struct Shape {
   int64_t B, nch, M, L1, T, spin, lmax;
@@ -279,9 +277,9 @@ inline bool sorted_polar_first(const double* x, int64_t T) {
 
 // Vector widths of the kernels: doubles per vector, 2 on arm64 NEON and 4 with AVX2 for every
 // spin; with AVX-512, 8 (JHT_LEG_VWS) for spin s != 0 and for the fused spin-0 synthesis, 4
-// (JHT_LEG_VW0) for the rest of spin 0 (on Zen 5, one thread: at 8 the fused spin-0 adjoint is
-// 2.2x slower and the buffered forms 1.0-1.17x; the fused synthesis 0.89-0.98x). -DJHT_LEG_VW
-// forces one width for all; -DJHT_LEG_VW0=a -DJHT_LEG_VWS=b sets the two (tuning, tests).
+// (JHT_LEG_VW0) for the rest of spin 0, the faster width per kernel as measured (see
+// docs/performance.md). -DJHT_LEG_VW forces one width for all; -DJHT_LEG_VW0=a
+// -DJHT_LEG_VWS=b sets the two (tuning, tests).
 #if defined(JHT_LEG_VW)
 #define JHT_LEG_VW0 JHT_LEG_VW
 #define JHT_LEG_VWS JHT_LEG_VW
@@ -325,12 +323,9 @@ inline Kernel kernel_choice() {
   return Kernel::kAuto;
 }
 
-// By default fused for one map, where measured faster than buffered (one process, nside 512,
-// 1 and 32 threads): every case on arm64 (M4); with AVX-512 (Zen 5) all but the spin-s
-// adjoint (1.14-1.64x slower fused); with AVX2 (Zen 5) only the spin-0 adjoint (the fused
-// register groups exceed AVX2's 16 vector registers: spin-s synthesis 1.24-1.31x slower). A
-// batch shares one recursion in the buffered form, which is faster from two maps on (M4:
-// 1.1-1.6x at 2-16 maps). Indexed [adjoint][spin != 0].
+// Whether a single map runs fused, per ISA, where measured faster than buffered (see
+// docs/performance.md); AVX2's 16 vector registers are too few for the fused spin-s groups.
+// By default a batch runs buffered: its maps share one recursion. Indexed [adjoint][spin != 0].
 #if defined(__AVX512F__)
 constexpr bool kFusedByDefault[2][2] = {{true, true}, {true, false}};
 #elif defined(__AVX__)

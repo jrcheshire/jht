@@ -3,17 +3,17 @@
 The half-grid contraction of the on-grid transforms and of the off-grid harmonic stage:
 :func:`synth_eo` / :func:`adjoint_eo` (spin 0) and :func:`synth_ns` / :func:`adjoint_ns`
 (a +s / -s pair) take the arguments and return the values of their counterparts in
-:mod:`jht._recursion` (``synth_contract_eo`` etc.). With ``native=True`` they run the
-native kernels on CPU, and on a CUDA GPU where the CUDA kernels (:mod:`jht._native_cuda`)
-cover the call (elsewhere the JAX contraction, chosen when the program is lowered); otherwise
-the JAX contraction. The native path ignores ``ell_block`` and stored
-tables (``lam``).
+:mod:`jht._recursion` (``synth_contract_eo`` etc.). With ``native=True`` each platform
+runs its native kernels where they are loaded and cover the call (CPU; CUDA per
+:func:`jht._native_cuda.covers`), chosen when the program is lowered, and the JAX contraction
+elsewhere; with ``native=False``, the JAX contraction. The native path ignores ``ell_block``
+and stored tables (``lam``).
 
 Two primitives carry the native kernels, ``synth_p`` (coefficients ``(*batch, nch, M,
 L1)`` -> ``(*batch, nch, 2, M, T)``) and ``adj_p`` (its exact transpose); both are linear,
-with JVP, transpose and batching rules (one map may run the kernels' fused path; a batch is one
-kernel call, the recursion shared by all its members). :func:`lambda_table` evaluates the
-recursion alone, for tests. The library is loaded and registered by :mod:`jht._native`.
+with JVP, transpose and batching rules (a batch is one kernel call, the recursion shared by
+all its members). :func:`lambda_table` evaluates the recursion alone, for tests. The library
+is loaded and registered by :mod:`jht._native`.
 """
 
 from __future__ import annotations

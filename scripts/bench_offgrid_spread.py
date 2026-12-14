@@ -9,10 +9,10 @@ Stages timed (all compiled, median of ``--repeat`` calls after one warm-up):
 
 * ``legendre``: the point-independent stage ``alm -> grid`` (Legendre step, theta and phi
   passes) and its transpose.
-* ``gather``: the forward stencil step as in jaxht 0.4.1, values out of the periodic grid
-  at the points.
-* ``scatter-0.4.1``: the transposed stencil step as in jaxht 0.4.1 (per-cell
-  ``.at[].add`` on the periodic grid), kept here as the fixed reference.
+* ``gather``: the reference forward stencil step (the form of jaxht 0.4.1), values read
+  out of the periodic grid at the points.
+* ``scatter-0.4.1``: the reference transposed stencil step (per-cell ``.at[].add`` on the
+  periodic grid, the form of jaxht 0.4.1).
 * ``spread``: the library's transposed stencil step (real values for spin 0).
 * ``grouped`` / ``interp-prepared``: ``points_to_grid`` / ``grid_to_points`` on a set
   prepared with ``--group-size`` (add ``stored`` to the stages for stored weights);
@@ -23,9 +23,10 @@ Stencil steps take positions and values and compute the kernel weights inside th
 call. Point sets: ``patch`` (a dense 27 x 8 degree scan-like patch, ~100+ points per grid
 cell at 2^18) and ``sphere`` (uniform over the sphere, ~1 point per cell at 2^18).
 
-Memory: the 0.4.1 stencil steps hold ``(N, W, W)`` complex arrays, ~3-4 kB per point.
-The script prints its estimate and refuses ``scatter-0.4.1`` above 2^18 points without
-``--force``.
+Prints one line per stage (ms, ns per point, cores used, peak RSS); ``--json`` appends the
+result as one JSON line. Memory: the reference stencil steps hold ``(N, W, W)`` complex
+arrays, ~3-4 kB per point; the script prints its estimate and skips ``scatter-0.4.1`` and
+``adjoint`` above 2^18 points without ``--force``.
 """
 
 from __future__ import annotations
@@ -97,7 +98,7 @@ def peak_gb() -> float:
 def run_one(a) -> dict:
     p = offgrid._prepare(a.lmax, a.spin, a.eps)
     plan = p.nplan  # the windowed grid of the library
-    tplan = _nufft.nufft_plan(p.ntheta_d, 2 * a.lmax + 1, a.eps)  # the periodic one (0.4.1)
+    tplan = _nufft.nufft_plan(p.ntheta_d, 2 * a.lmax + 1, a.eps)  # periodic grid (references)
     W = plan.W
     est = a.n * W * W * 16 * 2 / 1e9
     print(f"# {a.points} n={a.n} lmax={a.lmax} eps={a.eps:g} spin={a.spin} W={W} "

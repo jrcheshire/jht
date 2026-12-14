@@ -35,8 +35,8 @@ pytestmark = pytest.mark.skipif(not _native_cuda.available(),
                                 reason=f"native CUDA kernels unavailable "
                                        f"({_native_cuda.why_unavailable})")
 
-FFT_TOL = 1e-14
-CONTRACT_TOL = 1e-12
+FFT_TOL = 1e-14  # batch / compiled vs one map / eager: cuFFT algorithm choice only
+CONTRACT_TOL = 1e-12  # whole transforms, "auto" vs "jax": the ring stage's RING_TOL tier
 
 
 @pytest.fixture(autouse=True)

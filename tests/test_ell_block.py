@@ -21,7 +21,8 @@ from jht import healpix  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _jax_backend():
-    """The l-block applies to the JAX contraction only: pinned to the JAX implementation (the native one has its own tests)."""
+    """Pin the JAX implementation: the l-block applies to the JAX contraction only (the
+    native kernels have their own tests)."""
     old = jht.get_backend()
     jht.set_backend("jax")
     yield

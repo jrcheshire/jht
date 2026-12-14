@@ -1,19 +1,17 @@
-"""Pure-JAX 2D NUFFT (ES kernel) -- the off-grid engine for ``jht.offgrid``.
+"""2D NUFFT with the ES kernel: the stencil and grid engine of :mod:`jht.offgrid`.
 
-Type-2 (uniform Fourier modes -> nonuniform points) and its exact transpose,
-type-1.  Both are differentiable in the nonuniform point coordinates under JAX's
-native autodiff: the integer window index is frozen with ``stop_gradient`` (it is
-genuinely locally constant), so the gradient flows analytically through the
-smooth ES-kernel weights -- no custom rule, ``jacfwd == jacrev`` preserved.
+Type 2 (uniform Fourier modes -> nonuniform points) and its exact transpose, type 1, plus
+prepared point sets (:class:`PreparedPoints`). Both are differentiable in the point
+coordinates under JAX's native autodiff: the integer stencil base is frozen with
+``stop_gradient`` (it is locally constant), so the gradient flows through the smooth kernel
+weights, with no custom rule. On CPU the read and spread take the native kernels when
+:mod:`jht._backend` selects them.
 
-The kernel is the FINUFFT "exponential of semicircle"
-``psi(t) = exp(beta (sqrt(1 - (2t/W)^2) - 1))`` (Barnett, Magland & af Klinteberg
-2019, arXiv:1808.06736).  Measured accuracy vs the exact direct sum (lmax <= 512):
-W=14/sigma=2 reaches <= 6e-10; W=12 ~5e-9; W=16 sits at the fp64 roundoff floor.
+The kernel is the "exponential of semicircle" ``psi(t) = exp(beta (sqrt(1 - (2t/W)^2) - 1))``
+(Barnett, Magland & af Klinteberg 2019, arXiv:1808.06736).
 
-Convention: modes are *centered*, ``k = -N//2 .. -N//2 + N - 1``; points
-``x, y`` live on the ``[0, 2pi)`` torus.  ``nufft2d2`` evaluates
-``f_j = sum_{k,m} c[k,m] exp(i (k x_j + m y_j))``.
+Convention: modes are centered, ``k = -N//2 .. -N//2 + N - 1``; points ``x, y`` live on the
+``[0, 2pi)`` torus. ``nufft2d2`` evaluates ``f_j = sum_{k,m} c[k,m] exp(i (k x_j + m y_j))``.
 """
 
 from __future__ import annotations
@@ -29,8 +27,8 @@ from . import _backend
 
 TWO_PI = 2.0 * np.pi
 
-# requested epsilon -> (W, sigma).  Keyed by *achievable* accuracy; the cheapest
-# (smallest W) entry meeting the request is selected.  Measured with scripts/offgrid_sweep.py.
+# Achievable accuracy -> (kernel width W, oversampling sigma), from scripts/offgrid_sweep.py.
+# A request takes the cheapest (smallest W) entry that meets it.
 _KERNEL_DB: dict[float, tuple[int, float]] = {
     1e-4: (6, 2.0),
     1e-6: (8, 2.0),
@@ -41,9 +39,8 @@ _KERNEL_DB: dict[float, tuple[int, float]] = {
 
 
 def _eps_to_w_sigma(eps: float) -> tuple[int, float]:
-    # Keys are achievable accuracies; pick the loosest (cheapest -> largest key)
-    # that still meets the request.  If eps is tighter than the DB's best, fall
-    # back to min(key) -- the smallest key is the most-accurate (largest-W) kernel.
+    # The loosest key that meets the request (the cheapest kernel); for a request tighter
+    # than every key, the most accurate kernel.
     ok = [e for e in _KERNEL_DB if e <= eps * 1.0000001]
     return _KERNEL_DB[max(ok)] if ok else _KERNEL_DB[min(_KERNEL_DB)]
 
@@ -64,24 +61,24 @@ def _next_size(n: float) -> int:
 
 
 def _beta(W: int, sigma: float) -> float:
+    """ES kernel shape parameter for width ``W`` at oversampling ``sigma``."""
     return float(np.pi * W * (1.0 - 0.5 / sigma))
 
 
 def _es_kernel(t, beta: float, W: int):
     """ES window ``exp(beta(sqrt(1-(2t/W)^2)-1))``; 0 outside ``|t| < W/2``.
 
-    The support boundary ``|t| = W/2`` is excluded and the sqrt argument is
-    where-guarded: a target exactly on a fine-grid node (theta in {0, pi},
-    phi = 0, ...) puts a stencil point exactly at the boundary, where
-    ``d/dz sqrt(1-z^2)`` is infinite -- with the boundary included, the
-    loc-gradient came back ``inf`` there.  Excluding it changes the value by at
-    most ``psi(W/2) = e^-beta`` (4.6e-15 at W=14; 7.2e-7 at W=6), below every
-    kernel tier in ``_KERNEL_DB``, and keeps native AD finite and exact.
+    The support boundary ``|t| = W/2`` is excluded and the sqrt argument is where-guarded:
+    a point exactly on a grid node (theta in {0, pi}, phi = 0, ...) puts a stencil tap
+    exactly on the boundary, where ``d/dz sqrt(1-z^2)`` is infinite, and excluding it keeps
+    the gradient with respect to the point finite.  The value changes by at most
+    ``psi(W/2) = e^-beta`` (7.2e-7 at W=6, 4.6e-15 at W=14), below the accuracy of every
+    entry of ``_KERNEL_DB``.
 
     ``1 - z^2`` is formed as ``(W/2 - t)(W/2 + t) / (W/2)^2``: near either edge the
-    vanishing factor is an exact subtraction, so the derivative, singular there, keeps
-    its accuracy (``1 - z^2`` from a rounded ``z`` loses its digits within ~1e-8 of the
-    edge); smooth in ``t``, so higher derivatives hold at ``t = 0`` too.
+    vanishing factor is an exact subtraction, so the derivative, singular there, keeps its
+    accuracy (``1 - z^2`` from a rounded ``z`` loses its digits within ~1e-8 of the edge).
+    The form is smooth in ``t``, so higher derivatives hold at ``t = 0`` too.
     """
     h = 0.5 * W
     q = (h - t) * (h + t) / (h * h)
@@ -101,13 +98,13 @@ def _correction(N: int, n: int, W: int, beta: float) -> np.ndarray:
 
 
 class NufftPlan(NamedTuple):
-    """Static (host-side) tables for a 2D NUFFT at a given (Nk, Nm, eps).
+    """Static (host-side) tables of a 2D NUFFT at ``(Nk, Nm, eps)``.
 
-    The grid is periodic on both axes (``window`` False), or holds the rows ``k0 .. k0 + nr -
-    1`` of the ``k`` period without wrapping (``window`` True: the off-grid theta window,
-    :func:`jht.offgrid.offgrid_grid_shape`). A windowed grid's stencils index rows ``base -
-    k0 + a``; points whose stencil leaves the window are clamped to its edge, and the caller
-    rejects them (``in_window``).
+    The grid is periodic on both axes (``window`` False), or holds the rows
+    ``k0 .. k0 + nr - 1`` of the ``k`` period without wrapping (``window`` True: the
+    off-grid theta window, :func:`jht.offgrid.offgrid_grid_shape`). A windowed grid's
+    stencils index rows ``base - k0 + a``; a stencil that leaves the window is clamped to
+    its edge, and the caller rejects such points (``in_window``).
     """
 
     Nk: int
@@ -121,7 +118,7 @@ class NufftPlan(NamedTuple):
     corr_m: np.ndarray  # (Nm,)
     kbins: np.ndarray  # (Nk,)  centered modes mod nk
     mbins: np.ndarray  # (Nm,)  centered modes mod nm
-    # periodic plans only (None on a windowed plan, whose grid _modes_to_grid does not build):
+    # periodic plans only (None on a windowed plan, whose grid _modes_to_grid does not build)
     fill_src: np.ndarray | None  # (nk*nm,) gather index: oversampled cell -> source mode in c.ravel()
     fill_mask: np.ndarray | None  # (nk*nm,) True where a centered mode lands on this cell
     window: bool  # rows k0 .. k0 + nr - 1 of the k period, unwrapped
@@ -131,20 +128,19 @@ class NufftPlan(NamedTuple):
 
 @lru_cache(maxsize=None)
 def nufft_plan(Nk: int, Nm: int, eps: float, window: bool = False) -> NufftPlan:
-    """The plan at ``(Nk, Nm, eps)``. ``window``: store the k rows ``-W/2 - 1 .. nk/2 + W/2``
-    only, the stencils of coordinates ``x`` in ``(-2 dk, pi + dk]`` (``dk = 2 pi / nk``)."""
+    """The plan for ``Nk x Nm`` centered modes at accuracy ``eps`` (cached). ``window``: store
+    only the k rows ``-W/2 - 1 .. nk/2 + W/2``, the stencils of coordinates ``x`` in
+    ``(-2 dk, pi + dk]`` (``dk = 2 pi / nk``)."""
     W, sigma = _eps_to_w_sigma(eps)
     nk, nm = _next_size(sigma * Nk), _next_size(sigma * Nm)
     bk, bm = _beta(W, sigma), _beta(W, sigma)
     kbins = np.arange(-(Nk // 2), -(Nk // 2) + Nk) % nk
     mbins = np.arange(-(Nm // 2), -(Nm // 2) + Nm) % nm
-    # Inverse fill index so nufft2d2 builds the oversampled grid by a GATHER: an
-    # fp64/complex scatter (`C.at[].set`) is ~10^4x slower on GPU and would dominate
-    # the off-grid forward (scripts/profile_offgrid_forward.py).  Centered modes
-    # at sigma>=2 are collision-free in the oversampled grid, so the gather reproduces the
-    # scatter exactly (asserted below).
-    # A windowed plan's grid is built by the off-grid theta / phi passes, never by
-    # _modes_to_grid: it carries no fill tables (9 B per cell of the nk x nm torus).
+    # Inverse fill index, so _modes_to_grid builds the oversampled grid by a gather: an
+    # fp64 / complex scatter is far slower on GPU.  Centered modes at sigma >= 2 do not
+    # collide on the oversampled grid, so the gather reproduces the scatter exactly
+    # (checked below).  A windowed plan's grid is built by the off-grid theta / phi passes,
+    # so it carries no fill tables (9 B per cell of the nk x nm torus).
     fill_src = fill_mask = None
     if not window:
         dest = (kbins[:, None] * nm + mbins[None, :]).ravel()
@@ -165,8 +161,8 @@ def nufft_plan(Nk: int, Nm: int, eps: float, window: bool = False) -> NufftPlan:
 
 def in_window(plan: NufftPlan, x):
     """True where the stencil of k-coordinate ``x`` lies inside a windowed plan's rows: the
-    base ``ceil(x nk / 2pi) - W/2`` (computed as :func:`_stencil` does) in ``[k0, k0 + nr -
-    W]``."""
+    base ``ceil(x nk / 2pi) - W/2`` (computed as :func:`_stencil` does) in
+    ``[k0, k0 + nr - W]``."""
     c = jnp.ceil(x * (plan.nk / TWO_PI))
     lo = plan.k0 + plan.W // 2
     return (c >= lo) & (c <= lo + plan.nr - plan.W)
@@ -191,32 +187,30 @@ def _rows(plan: NufftPlan, ell):
 
 
 def _stencil_base(coord, n: int, W: int, beta: float):
-    """``(ell (Npts, W) un-wrapped grid coordinates, weights (Npts, W))`` of the W-wide ES
-    stencil (``W`` even); see :func:`_stencil`."""
+    """``(ell, weights)``, both ``(Npts, W)``: the un-wrapped grid indices and kernel weights
+    of the W-wide ES stencil (``W`` even; odd raises ``ValueError``); see :func:`_stencil`."""
     if W % 2:
         raise ValueError(f"stencil width must be even; got {W}")
     xi = coord * (n / TWO_PI)
     base = jax.lax.stop_gradient(jnp.ceil(xi)).astype(jnp.int64) - W // 2
     off = jnp.arange(W)
-    ell = base[:, None] + off[None, :]  # (Npts, W) true grid coords (un-wrapped)
+    ell = base[:, None] + off[None, :]  # (Npts, W) un-wrapped grid indices
     return ell, _es_kernel(xi[:, None] - ell, beta, W)
 
 
 def _stencil(coord, n: int, W: int, beta: float):
-    """``(idx (Npts,W) mod n, weights (Npts,W))`` for the W-wide ES stencil (``W`` even).
+    """``(idx mod n, weights)``, both ``(Npts, W)``, of the W-wide ES stencil (``W`` even).
 
-    The window base is ``stop_gradient``-frozen (locally constant); the weights
-    are smooth in ``coord`` -> native AD gives the analytic point-derivative.
+    The base is ``stop_gradient``-frozen (locally constant); the weights are smooth in
+    ``coord``, so native AD gives the analytic derivative with respect to the point.
 
-    The base is ``ceil(xi) - W/2`` with the grid coordinate ``xi`` a single product,
-    not ``ceil(xi - W/2)`` of a product-and-divide.  Both are the same integer in
-    exact arithmetic, but the indices and the weights must use the *same* base, and
-    a compiler is free to evaluate a shared floating-point expression more than
-    once, fusing or reordering its operations differently each time.  For a point
-    exactly on a grid node (``xi`` an integer) two such evaluations of
-    ``coord * n / 2pi - W/2`` fall either side of the integer: under ``jax.jit``
-    the indices moved by one cell while the weights did not.  The ceiling of one
-    correctly-rounded multiply has no second way to be evaluated.
+    The base is ``ceil(xi) - W/2`` with the grid coordinate ``xi`` a single product.  The
+    indices and the weights must use the same base, and a compiler may evaluate a shared
+    floating-point expression more than once, fused or reordered differently each time:
+    for a point on a grid node (``xi`` an integer), two evaluations of a longer expression
+    such as ``coord * n / 2pi - W/2`` can round to either side of the integer and move the
+    indices by one cell but not the weights.  One correctly rounded multiply evaluates only
+    one way.
     """
     ell, w = _stencil_base(coord, n, W, beta)
     return ell % n, w
@@ -233,8 +227,7 @@ def _modes_to_grid(plan: NufftPlan, coeffs):
         raise ValueError("_modes_to_grid builds the periodic grid: the plan is windowed")
     ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
     c = coeffs / ck[:, None] / cm[None, :]
-    # Build the oversampled grid by a GATHER (the inverse fill index lives in the plan),
-    # not an fp64/complex `.at[].set` scatter, which is ~10^4x slower on GPU.
+    # A gather by the plan's inverse fill index (a scatter is far slower on GPU)
     C = jnp.where(
         jnp.asarray(plan.fill_mask), c.ravel()[jnp.asarray(plan.fill_src)], 0.0 + 0.0j
     ).reshape(plan.nk, plan.nm)
@@ -253,11 +246,10 @@ def _stencil_sum(wk, wm, gg):
     """``sum_ab wk_a wm_b gg[a, b]`` per point: real weights ``(N, W)``, gathered grid
     values ``(N, W, W)``.
 
-    The weights take the grid's dtype before the product, so a complex grid is
-    multiplied once, as complex.  A mixed real-complex product splits into real and
-    imaginary parts (``jnp.multiply`` since JAX 0.12.1), which gives the gather two
-    consumers; XLA then materializes the ``(N, W, W, 2)`` gather indices instead of
-    fusing gather, product, and sum (about four times the working memory).
+    The weights take the grid's dtype before the product, so a complex grid is multiplied
+    once, as complex.  A mixed real-complex ``jnp.multiply`` (JAX >= 0.12.1) splits into
+    real and imaginary parts, which gives the gather two consumers; XLA then materializes
+    the ``(N, W, W, 2)`` gather indices instead of fusing gather, product and sum.
     """
     w = (wk[:, :, None] * wm[:, None, :]).astype(gg.dtype)
     return jnp.sum(w * gg, axis=(1, 2))
@@ -280,9 +272,9 @@ def _interp_points(plan: NufftPlan, g, x, y):
 
 
 def _complex_read(read):
-    """Read a real grid through its complex cast: XLA's CPU gather of a real grid does not
-    fuse into the stencil sum and materializes ``(N, W, W)`` (about 5x the fused read's
-    memory and time); a complex gather fuses. The cast costs one grid-sized temporary."""
+    """Decorator: read a real grid through its complex cast.  XLA's CPU gather of a real grid
+    does not fuse into the stencil sum and materializes ``(N, W, W)``; a complex gather
+    fuses.  The cast costs one grid-sized temporary."""
 
     def wrapped(plan, g, *args):
         if jnp.iscomplexobj(g):
@@ -351,8 +343,8 @@ def _spread_blocks(plan: NufftPlan, blocks, starts):
 
 def _scatter_cells(plan: NufftPlan, blocks, lk, lm):
     """Add per-point ``(N, W, W)`` blocks onto the grid cell by cell (``lk``, ``lm``:
-    ``(N, W)`` stored-grid indices).  The spread used off CPU: on GPU its atomic adds beat
-    the window and grouped forms (measured on an RTX 3050; ``docs/performance.md``)."""
+    ``(N, W)`` stored-grid indices).  The spread used off CPU, where its atomic adds are
+    faster than the window and grouped forms (``docs/performance.md``)."""
     g = jnp.zeros((plan.nr, plan.nm), dtype=blocks.dtype)
     return g.at[lk[:, :, None], lm[:, None, :]].add(blocks)
 
@@ -376,9 +368,8 @@ def _spread_points(plan: NufftPlan, vals, x, y):
 
 def _spread_points_jax(plan: NufftPlan, vals, x, y):
     """:func:`_spread_points` in JAX: on CPU one ``(W, W)`` window write per point
-    (:func:`_spread_blocks`); on other platforms the per-cell scatter-add
-    (:func:`_scatter_cells`), the platform chosen when the program is lowered (the two
-    agree to roundoff).
+    (:func:`_spread_blocks`), elsewhere the per-cell scatter-add (:func:`_scatter_cells`);
+    the platform is chosen when the program is lowered, and the two agree to roundoff.
     """
     ek, wk = _stencil_base(x, plan.nk, plan.W, plan.beta_k)
     em, wm = _stencil_base(y, plan.nm, plan.W, plan.beta_m)
@@ -400,7 +391,7 @@ def nufft2d2(plan: NufftPlan, coeffs, x, y):
 
 
 def nufft2d1(plan: NufftPlan, vals, x, y):
-    """Type-1: ``coeffs[k,m] = sum_j vals_j exp(-i(k x_j + m y_j))`` -- transpose of type-2."""
+    """Type-1: ``coeffs[k,m] = sum_j vals_j exp(-i(k x_j + m y_j))``, the transpose of type-2."""
     return _grid_to_modes(plan, _spread_points(plan, vals, x, y))
 
 
@@ -409,7 +400,7 @@ def nufft2d1(plan: NufftPlan, vals, x, y):
 # --------------------------------------------------------------------------- #
 @jax.tree_util.register_pytree_node_class
 class PreparedPoints:
-    """A point set prepared for a given NUFFT grid (see :func:`prepare_points`).
+    """A point set prepared for one NUFFT grid (see :func:`jht.prepare_points`).
 
     Array leaves (passed to compiled code as arguments, never baked in as constants):
 
@@ -487,8 +478,9 @@ def _group_cells(cell: np.ndarray, k_max: int):
 def prepare_points_plan(
     plan_key: tuple, x, y, *, group_size: int, store_weights: bool
 ) -> PreparedPoints:
-    """Prepare points ``x, y`` (NumPy, torus coordinates) for ``nufft_plan(*plan_key)``; host
-    side. On a windowed plan every point's stencil must lie in the window (raises)."""
+    """Prepare points ``x, y`` (torus coordinates) for ``nufft_plan(*plan_key)``, on the
+    host.  Raises ``ValueError`` for ``group_size < 1``, a non-finite coordinate or one
+    beyond 2^30 cells, and on a windowed plan a k stencil outside the window."""
     if group_size < 1:
         raise ValueError(f"group_size must be >= 1; got {group_size}")
     plan = nufft_plan(*plan_key)
@@ -499,7 +491,7 @@ def prepare_points_plan(
         if np.any(bad):
             raise ValueError(f"{int(np.sum(bad))} of {c.size} points have a non-finite {name} "
                              "coordinate or one beyond 2^30 grid cells from 0")
-    # Same correctly-rounded product as _stencil; the in-call weights use this base.
+    # The same correctly rounded product as _stencil: the in-call weights use this base.
     bk = np.ceil(x * (plan.nk / TWO_PI)).astype(np.int64) - W // 2
     bm = np.ceil(y * (plan.nm / TWO_PI)).astype(np.int64) - W // 2
     if plan.window:
@@ -525,7 +517,7 @@ def prepare_points_plan(
 
 
 def _weights_from_base(coord, base, n: int, W: int, beta: float):
-    """``(N, W)`` kernel weights at the given (prepared) un-wrapped bases."""
+    """``(N, W)`` kernel weights at the given (prepared) un-wrapped stencil bases."""
     xi = coord * (n / TWO_PI)
     ell = base[:, None].astype(jnp.int64) + jnp.arange(W)[None, :]
     return _es_kernel(xi[:, None] - ell, beta, W)
@@ -561,7 +553,7 @@ def _spread_grouped(plan: NufftPlan, vals, wk, wm, buckets):
     """Transpose of :func:`_interp_prepared`, one block write per group of points.
 
     Per group, ``block[a, b] = sum_k v_k wk_k[a] wm_k[b]`` (an elementwise product then a
-    reduction, which XLA spreads over the cores), then all blocks go through one
+    reduction, which XLA parallelizes over the cores); all blocks then go through one
     :func:`_spread_blocks`.
     """
     W = plan.W

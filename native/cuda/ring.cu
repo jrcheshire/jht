@@ -115,7 +115,7 @@ __device__ inline int find_bucket(const Plan& pl, int64_t e) {
   return j;
 }
 
-// RING-order pixel p -> 1-based ring i and position j in the ring.
+// floor(sqrt(x)), exact: the double estimate corrected in integers.
 __device__ inline int64_t isqrt64(int64_t x) {
   int64_t s = static_cast<int64_t>(sqrt(static_cast<double>(x)));
   while (s * s > x) --s;
@@ -123,6 +123,7 @@ __device__ inline int64_t isqrt64(int64_t x) {
   return s;
 }
 
+// RING-order pixel p -> 1-based ring i and position j in the ring.
 __device__ inline void pix_ring(const Plan& pl, int64_t p, int64_t* i, int64_t* j) {
   if (p < pl.ncap) {
     *i = (1 + isqrt64(1 + 2 * p)) >> 1;
@@ -149,7 +150,8 @@ __device__ inline int64_t ring_start(const Plan& pl, int64_t i) {
   return pl.ncap + (i - pl.nside) * pl.n4;
 }
 
-// The folded spectrum D_k of the ring (ns, t) of length N (header).
+// The folded spectrum D_k (file header) of the ring of hemisphere ns, north-half index t and
+// length N; shift: phi0 = pi/N.
 __device__ double2 fold(const double2* __restrict__ F, int64_t b, int nch, int spin, int ns,
                         int64_t M, int64_t T, int64_t t, int64_t N, bool shift, int64_t k,
                         bool minus_m0) {

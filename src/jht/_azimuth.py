@@ -1,43 +1,25 @@
-"""Opt-in *looped* azimuth transform: a common-length chirp-z (Bluestein) path
-for the polar-cap ring FFTs.
+"""Azimuth-FFT mode settings and the looped mode's chirp-z transform of the polar caps.
 
-The default on-grid transform (:mod:`jht.healpix`) computes the azimuth FFTs by
-grouping rings by length and emitting one FFT per distinct length.  A HEALPix map
-at resolution ``nside`` has exactly ``nside`` distinct ring lengths
-(``{4, 8, ..., 4*(nside-1)}`` for the polar caps, plus ``4*nside`` for the
-equatorial belt), so that loop unrolls ``~nside`` distinct FFT kernels at trace
-time.  Compile time / executable size therefore grow linearly with ``nside`` and
-with the number of transforms in a graph -- an SHT-heavy differentiable graph
-(e.g. a masked Wiener + bandpower forecast) can exceed XLA's executable-size cap
-well before it exhausts memory.
+The default (``"unrolled"``) JAX ring stage of :mod:`jht.healpix` emits one FFT per
+distinct ring length. A map has ``nside`` of them (``4, 8, ..., 4*(nside-1)`` in the
+polar caps, ``4*nside`` in the belt), so compile time and executable size grow with
+``nside`` and with the number of transforms in a graph.
 
-The **looped** mode collapses the cap FFTs to *O(1)* compiled kernels.  Every
-polar-cap length group holds exactly two rings (a north ring and its south
-mirror), so the caps are shape-uniform and can be swept with a single
-``lax.scan``.  The catch is that a length-``N`` ring needs an exact length-``N``
-DFT and rings of different length cannot share an FFT kernel -- padding to a
-common length changes which harmonics alias (``m -> m mod N``) and is invalid.
-A **chirp-z (Bluestein) transform at one common FFT length** ``L`` sidesteps this:
-it evaluates the pruned/aliased DFT ``s[j] = sum_m G[m] exp(2*pi*i*j*m/N)``
-exactly (reproducing the ``m mod N`` fold automatically, since
-``exp(2*pi*i*j*(m mod N)/N) == exp(2*pi*i*j*m/N)``) via a fixed length-``L``
-convolution, so all cap groups run through one FFT kernel inside the scan.  The
-equatorial belt keeps its native single FFT (already one kernel).
+The looped mode compiles O(1) kernels for the caps. Each cap length group holds two
+rings (a north ring and its south mirror), so the groups are shape-uniform and one
+``lax.scan`` sweeps them. A length-``N`` ring needs an exact length-``N`` DFT (padding to
+a common length would change the ``m -> m mod N`` aliasing), so each step evaluates the
+pruned DFT ``s[j] = sum_m G[m] exp(2*pi*i*j*m/N)`` by a chirp-z (Bluestein) transform at
+one common FFT length ``L``; the ``m mod N`` fold follows from the periodicity of the
+exponential. The belt keeps its single FFT. The cost is extra FLOPs on the cap rings,
+each transformed at length ``L >= N``.
 
-This trades compile size (``O(nside)`` -> ``O(1)`` kernels) for a bounded per-run
-FLOP tax on the cap rings (each computed at the common length ``L >= N``); the
-belt -- the bulk of the runtime -- is untouched.  The default stays the unrolled
-path, which is faster for single transforms.  Select the mode with
-:func:`set_azimuth_fft_mode` / :func:`enable_looped_fft`; it is read by
-:func:`jht.synthesis` / :func:`jht.adjoint_synthesis` and forwarded as part of the
-``_prepare`` cache key, so the whole analysis / masked / Wiener chain inherits it.
-
-All static geometry / chirp-index tables are built as NumPy (never device arrays):
-an ``lru_cache`` that first materializes a device array under a ``jit`` / ``grad`` /
-``lax.scan`` trace would leak it as an ``UnexpectedTracerError`` on later reuse.
-The chirps themselves are rebuilt inside the scan body from a small ``cap_N``
-table (not baked), so the static constants stay ``O(nside)`` rather than the
-``O(nside**2)`` a full stack of length-``L`` chirp tables would cost.
+The mode (:func:`set_azimuth_fft_mode`) is read by :func:`jht.synthesis` /
+:func:`jht.adjoint_synthesis` and is part of their kernel cache key, so analysis and the
+masked solvers inherit it. Static tables are NumPy: a device array first built under a
+trace inside an ``lru_cache`` leaks as a tracer on later reuse. The chirps are built in
+the scan body from the per-group ``N``, so the static constants are O(nside), not the
+O(nside**2) of a stack of length-``L`` chirps.
 """
 
 from __future__ import annotations
@@ -60,21 +42,18 @@ _AZIMUTH_FFT_MODE = "unrolled"
 def set_azimuth_fft_mode(mode: str) -> None:
     """Select the azimuth-FFT strategy for subsequent transforms.
 
-    * ``"unrolled"`` (default) -- one FFT kernel per distinct ring length
-      (``~nside`` kernels); fastest for a single transform, but compile size grows
-      with ``nside * (#SHTs in the graph)``.
-    * ``"looped"`` -- route the polar-cap FFTs through a single common-length
-      chirp-z ``lax.scan`` (*O(1)* compiled kernels), at a bounded per-run FLOP
-      tax on the cap rings.  Use for SHT-heavy / high-``nside`` differentiable
-      graphs where the unrolled path's compile time / executable size is the
-      bottleneck.
+    * ``"unrolled"`` (default): one FFT kernel per distinct ring length (``~nside``
+      kernels); fastest for a single transform, but compile size grows with ``nside``
+      times the number of transforms in the graph.
+    * ``"looped"``: the polar-cap FFTs run as one common-length chirp-z ``lax.scan``
+      (O(1) compiled kernels), at extra FLOPs on the cap rings. For graphs with many
+      transforms or high ``nside``, where compile time or executable size limits.
 
-    The mode is a process-global flip (like :func:`jht.enable_compilation_cache`):
-    set it once before the first transform compiles.  It is part of the transform
-    cache key, so flipping it compiles a fresh kernel and both variants coexist.
+    Process-global: set it before the first transform compiles. It is part of the
+    transform cache key, so changing it compiles fresh kernels and both variants coexist.
 
     It applies to the JAX ring stage: on platforms without native kernels, or under
-    ``jht.set_backend("jax")``.  The native CPU ring stage transforms each ring at its exact
+    ``jht.set_backend("jax")``. The native CPU ring stage transforms each ring at its exact
     length in one compiled kernel, and the native CUDA ring stage has its own FFT layout.
     """
     if mode not in _LEGAL_MODES:
@@ -153,8 +132,8 @@ class CapPlan(NamedTuple):
 def build_cap_plan(geo, cap_groups: list, lmax: int, cap_chunk: int | str = "auto") -> CapPlan:
     """Build the static cap plan from the RingInfo geometry and cap ring groups.
 
-    ``cap_groups`` is ``_ring_groups(...)[:-1]`` -- every group except the belt --
-    each with ``ring_idx`` of size 2 (north ring + south mirror).  ``cap_chunk``: see
+    ``cap_groups`` is ``_ring_groups(...)[:-1]``, every group but the belt, each with
+    ``ring_idx`` of size 2 (north ring, south mirror). ``cap_chunk``: see
     :func:`set_cap_chunk`.
     """
     M = lmax + 1
@@ -211,14 +190,15 @@ def _bluestein_scan(
 ) -> jax.Array:
     """Chirp-z pruned DFT ``X[q] = sum_{p<P} x[p] exp(sign*2j*pi*p*q/N)``, q<Q.
 
-    ``cols`` is ``(n_cap, B, P)``; the modulus ``N = cap_N[g]`` varies per group but
-    the FFT length ``L`` is common, so the scan body compiles one length-``L`` FFT,
-    batched over ``G`` groups per step (``n_cap`` is zero-padded to a multiple of
-    ``G`` with a dummy ``N = 4``; the pad rows are dropped).  Chirps are built in-body
-    from the per-group ``N`` with an exact ``k^2 mod 2N`` argument reduction
-    (mandatory: at ``N=4`` / large ``lmax`` the naive ``exp(i*pi*k^2/N)`` loses ~8
-    digits).  The chirp kernel is placed scatter-free via a static signed-index
-    array.  Returns ``(n_cap, B, Q)``.
+    ``cols`` is ``(n_cap, B, P)``; the modulus ``N = cap_N[g]`` varies per group but the
+    FFT length ``L`` is common, so the scan body compiles one length-``L`` FFT, batched
+    over ``G`` groups per step (``n_cap`` is zero-padded to a multiple of ``G`` with a
+    dummy ``N = 4``; the pad rows are dropped). Chirps are built in-body from the
+    per-group ``N`` with an exact ``k^2 mod 2N`` argument reduction, which is required:
+    the unreduced ``exp(i*pi*k^2/N)`` loses ~8 digits at ``N = 4`` and large ``lmax``.
+    The convolution kernel is evaluated in place at each buffer slot's static signed
+    index ``k`` (no scatter).
+    Returns ``(n_cap, B, Q)``.
     """
     # static index tables (baked into the jit trace as constants)
     p2 = (np.arange(P) ** 2).astype(np.int64)  # (P,)
@@ -264,11 +244,11 @@ def _bluestein_scan(
 # cap synthesis / adjoint (spin 0 and 2 unified via +2 / -2 channels)
 # --------------------------------------------------------------------------- #
 def cap_synth(plan: CapPlan, Fp: jax.Array, Fm: jax.Array) -> jax.Array:
-    """Cap contribution to ``synthesis``.  ``Fp, Fm`` are ``(M, nrings)`` spectra
-    (already multiplied by the azimuth phase); spin-0 passes ``Fp == Fm == G``.
+    """Cap contribution to ``synthesis``. ``Fp, Fm`` are ``(M, nrings)`` spectra, already
+    multiplied by the azimuth phase; spin 0 passes ``Fp == Fm == G``.
 
-    Returns the complex ring samples ``qu`` for the cap pixels, in assembly-buffer
-    order (``(npix_cap,)``): spin-0 takes the real part, spin-2 splits ``Re``/``Im``.
+    Returns the complex ring samples ``qu`` of the cap pixels, ``(npix_cap,)`` in
+    assembly-buffer order: spin 0 takes the real part, spin 2 splits ``Re`` / ``Im``.
     """
     M, n_out = plan.M, plan.n_out
     m_nonzero = np.arange(M) > 0  # channel B (the -m half) excludes m=0
@@ -284,10 +264,10 @@ def cap_adjoint(plan: CapPlan, cols: jax.Array) -> jax.Array:
     """Cap contribution to ``adjoint_synthesis`` for one or two channels.
 
     ``cols`` is ``(n_cap, C*2, n_out)`` padded ring samples (``C`` channels x 2 rings,
-    zero beyond each ring's length).  Returns ``(C*2, M, n_cap*2)`` V-columns already
-    multiplied by ``e^{-i m phi0}`` -- one ``(M, n_cap*2)`` block per (channel, kept
-    for the caller to concatenate with the belt columns).  Column order per channel is
-    ``[g0_north, g0_south, g1_north, ...]`` to match the unrolled ``concat(cols)`` order.
+    zero beyond each ring's length). Returns ``(C, M, n_cap*2)``: per channel the
+    ``(M, n_cap*2)`` V-columns, multiplied by ``e^{-i m phi0}``, for the caller to
+    concatenate with the belt columns. Column order is ``[g0_north, g0_south, g1_north,
+    ...]``, the order of the unrolled path's ``concat(cols)``.
     """
     M = plan.M
     out = _bluestein_scan(cols, plan.cap_N, P=plan.n_out, Q=M, L=plan.L, sign=-1, G=plan.G)  # (n_cap, C*2, M)

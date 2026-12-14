@@ -1,51 +1,33 @@
-"""Single-shot large-scale GPU performance diagnostic for jht.
+"""GPU performance diagnostic for jht from one job: a ladder of measurements sized to the
+device's memory.
 
-Designed to extract the full diagnostic set from **one** moderate-scale GPU slot
-(A100 40/80 GB, or a MIG slice). In a single job it captures:
+Measures, with compile time reported separately from steady state:
 
-  * fp64 GPU-vs-CPU speedup envelope, and the card's **fp64/fp32 throttle factor**
-    -- the same op timed in both dtypes (fp32 is THROUGHPUT-ONLY here, never an
-    accuracy claim: without x64 the transform silently drops to ~1e-3);
-  * fp64 **GPU==CPU parity** (relerr ~1e-12) measured on-device;
-  * the on-device **memory ceiling** per (nside, lmax, spin), incl. nside=2048;
-  * **batched / vmap throughput** vs batch size (the forecast-sweep use case --
-    its per-realization knee is the whole motivation for the GPU tier);
-  * **off-grid NUFFT at production scale** (lmax~1000, N up to 1e6), with measured
-    vs *predicted* footprint -- the ``(Npts, W, W)`` ES-stencil intermediate
-    (``_nufft.py``) dominates, not the oversampled grid;
-  * the off-grid **pointing-gradient** cost (the capability ducc's FFI raises
-    ``NotImplementedError`` on -- its GPU cost is completely unknown);
-  * **compile time**, reported separately from steady-state everywhere.
+  * on-grid synthesis / adjoint / map2alm times per (nside, lmax, spin), in float64 and
+    float32 (float32 only as a throughput probe for the fp64/fp32 ratio; without x64 the
+    transforms are not accurate), with the float64 GPU-vs-CPU speedup and parity;
+  * the device memory peak per point;
+  * ``vmap``-batched synthesis throughput against batch size;
+  * off-grid synthesis / adjoint at up to lmax 1000 and 10^6 points, with a predicted
+    footprint, and the cost of the pointing gradient.
 
-Design -- why subprocess-per-point.  Each measurement runs in a FRESH SUBPROCESS.
-This is deliberate and solves four problems at once: (a) a clean per-point device
-peak (``peak_bytes_in_use`` is a cumulative process counter -- a single laddered
-process only ever reports the monotonic high-water); (b) **OOM survival** -- a
-child that OOMs (likely at nside=2048 or N=1e6 on a MIG slice) is recorded as OOM
-and the ladder continues, so one OOM never wastes the slot; (c) per-point float64
-toggle (``jax_enable_x64`` is process-global and effectively one-way); (d) compile
-isolation (no persisted XLA cache between points -- so ``compile_s`` is honest).
+Each point runs in a fresh subprocess: ``peak_bytes_in_use`` is cumulative per process,
+an OOM in one point must not end the run, ``jax_enable_x64`` is process-global, and no
+compilation cache carries over between points. Each heavy point is admitted only if its
+predicted footprint (times a safety factor) fits the detected or ``--limit-gb`` memory;
+the per-point OOM guard is the real boundary. The parent prints rows as they complete,
+writes every result to a JSONL file (``--out``, first line a provenance record), and ends
+with a summary (median speedup, fp64/fp32 ratio, largest size that fit, vmap
+per-realization floor). On a CPU-only machine it runs a small self-test ladder.
 
-The parent auto-sizes the ladder to the detected device memory, writes a human
-table progressively AND a machine-readable JSONL (so the run can be re-plotted
-without a second job), and prints a derived summary (median speedup, throttle
-ratio, largest size that fit, vmap per-realization floor).
+Usage::
 
-Usage (on the GPU box):
-    pixi run -e gpu python scripts/gpu_diagnostic.py             # auto-size + run
-    pixi run -e gpu python scripts/gpu_diagnostic.py --dry-run   # print the ladder, run nothing
+    pixi run -e gpu python scripts/gpu_diagnostic.py                   # size to the device, run
+    pixi run -e gpu python scripts/gpu_diagnostic.py --dry-run         # print the ladder only
     pixi run -e gpu python scripts/gpu_diagnostic.py --max-wall 1800   # cap total wall time
-    # preview what a given slice would run, from anywhere (even a laptop):
-    python scripts/gpu_diagnostic.py --dry-run --limit-gb 10     # a 10 GB MIG slice
-    python scripts/gpu_diagnostic.py --dry-run --limit-gb 80     # a full A100
+    python scripts/gpu_diagnostic.py --dry-run --limit-gb 10           # preview a 10 GB device
 
-Built for preemptible GPU partitions that hand out *whatever is free* -- often a
-10-20 GB A100 MIG slice, occasionally a whole 80 GB card. The ladder is **memory-driven**:
-each heavy point is gated by a predicted device footprint against the detected (or
-``--limit-gb``) memory, so the run fills whatever it lands on; the per-point OOM
-guard is the real boundary, and ``--max-wall`` ensures a short slot still saves
-every completed point. On a CPU-only box it runs a small self-test ladder
-(device='cpu') exercising every path, so it is never dead code. See ``docs/gpu.md``.
+See ``docs/gpu.md``.
 """
 
 from __future__ import annotations
@@ -254,7 +236,7 @@ def measure_offgrid(spec: dict) -> dict:
         [rng.uniform(0.02, np.pi - 0.02, npts), rng.uniform(0.0, 2.0 * np.pi, npts)], axis=1
     )
 
-    # predicted footprint from the ACTUAL plan (honest, not a formula guess)
+    # predicted footprint from this plan's grid and kernel width
     p = _off_prepare(lmax, spin, eps)
     grid_gb = p.nplan.nr * p.nplan.nm * 16 / GB
     stencil_gb = npts * p.nplan.W * p.nplan.W * 16 / GB
@@ -270,7 +252,7 @@ def measure_offgrid(spec: dict) -> dict:
         _, r_adj = _timed(lambda: adj(field, loc_d), n)
         r_grad = float("nan")
         if spec.get("do_grad"):
-            # cost of d(field)/d(loc): the ducc-NotImplementedError capability.
+            # the pointing gradient d(field)/d(loc)
             def scalar(L):
                 f = jht.synthesis_general(alm_d, L, spin=spin, lmax=lmax, epsilon=eps)
                 return jax.numpy.sum(jax.numpy.real(f) ** 2)
@@ -324,33 +306,31 @@ def run_child(spec: dict) -> None:
 ONGRID = [(256, 384), (512, 768), (1024, 1000), (2048, 1000)]
 VMAP_SIZES = [(512, 768), (1024, 1000)]
 VMAP_BATCHES = [1, 4, 16, 64]
-# off-grid candidates (lmax, npts, eps). lmax=1000 (production) is included on ANY
-# slice that fits it -- off-grid is memory-light (grid + Npts*W^2), unlike large
-# nside on-grid, so even a 10-20 GB MIG can reach the production point.
+# off-grid candidates (lmax, npts, eps); off-grid memory is small (grid + Npts*W^2), so
+# lmax 1000 fits even a 10-20 GB device.
 OFFGRID = [
     (256, 100_000, 1e-10),
     (512, 200_000, 1e-10),
     (1000, 200_000, 1e-10),
     (1000, 500_000, 1e-10),
     (1000, 1_000_000, 1e-10),
-    (1000, 1_000_000, 1e-8),  # cheaper kernel (W=10): the W->memory trade at scale
+    (1000, 1_000_000, 1e-8),  # narrower kernel (W=10): memory against W at scale
 ]
 _W_OF_EPS = {1e-6: 8, 1e-8: 10, 1e-10: 14, 1e-12: 16}
-# device-memory safety factors. Predictions are rough -- the on-grid one is derived
-# from the isolated host-RSS ceilings in docs/performance.md -- so gate generously
-# and let the per-point OOM guard find the true boundary (small points run first,
-# so an over-reach costs only its own compile, never the whole slot).
+# device-memory safety factors on the rough footprint predictions; the per-point OOM
+# guard finds the true boundary (small points run first, so an over-reach costs only
+# its own point).
 SAFETY_ONGRID = 1.5
 SAFETY_OFFGRID = 1.3
-# fallback budget when the device memory limit can't be read (used only for sizing
-# a --dry-run / --tier preview off-device; a real run reads the actual limit).
+# budget when the device memory limit cannot be read (a --dry-run / --tier preview
+# off-device; a real run reads the actual limit).
 _TIER_BUDGET_GB = {"mig": 12.0, "a100-40": 40.0, "a100-80": 80.0, "cpu": float("nan")}
 
 
 def _tier_for(limit_gb: float, gpu: bool) -> str:
     if not gpu or np.isnan(limit_gb):
         return "cpu"
-    if limit_gb < 24:  # a MIG slice (typically 10-20 GB)
+    if limit_gb < 24:  # a MIG slice
         return "mig"
     if limit_gb < 56:
         return "a100-40"
@@ -358,16 +338,16 @@ def _tier_for(limit_gb: float, gpu: bool) -> str:
 
 
 def _ongrid_peak_gb(nside: int, spin: int, batch: int = 1) -> float:
-    """Rough device-peak estimate from the isolated host-RSS ceilings in
-    docs/performance.md (nside=2048: ~10.8 GB spin-0 / ~13.2 GB spin-2)."""
+    """Rough device-peak estimate in GB, linear in pixels and batch; the GB-per-Mpix
+    constants are calibrated on the nside 2048 host-RSS ceilings in docs/performance.md."""
     mpix = 12 * nside * nside / 1e6
     per_mpix = 0.26 if spin == 2 else 0.22  # GB / Mpix
     return per_mpix * mpix * batch
 
 
 def _offgrid_peak_gb(lmax: int, npts: int, eps: float) -> float:
-    """DFS grid (sigma=2 => ~ (4 lmax)^2 complex) + ~2x the (Npts, W, W) stencil
-    (the forward gather plus the adjoint's transpose intermediate); docs/offgrid.md."""
+    """Upper-bound footprint in GB: an oversampled grid of ~(4 lmax)^2 complex values plus
+    two ``(Npts, W, W)`` complex stencil blocks (forward and adjoint) as if materialized."""
     grid = 16.0 * lmax * lmax * 16 / 1e9
     w = _W_OF_EPS.get(eps, 14)
     return grid + 2.0 * npts * w * w * 16 / 1e9
@@ -380,11 +360,9 @@ def _fits(pred_gb: float, budget_gb: float, safety: float) -> bool:
 def build_ladder(
     tier: str, budget_gb: float, kinds: tuple[str, ...] = ("ongrid", "offgrid", "vmap")
 ) -> list[dict]:
-    """The memory-driven list of measurement specs: each heavy point is gated by a
-    predicted device footprint vs ``budget_gb``, so a 10 GB MIG slice and an 80 GB
-    A100 each get exactly as much as fits -- with the per-point OOM guard as the
-    real boundary. ``kinds`` selects the measurement families to include (a focused
-    re-run can do, e.g., just off-grid + vmap). ``--dry-run`` prints this for review."""
+    """List the measurement specs for a device tier: each heavy point is kept only if its
+    predicted footprint times a safety factor fits ``budget_gb`` (GB). ``kinds`` selects
+    the families (``"ongrid"``, ``"offgrid"``, ``"vmap"``). ``--dry-run`` prints the list."""
     cpu = tier == "cpu"
     batches = [1, 4] if cpu else ([1, 4, 16] if tier == "mig" else VMAP_BATCHES)
     dtypes = ["fp64"] if cpu else ["fp64", "fp32"]  # fp32 = throttle probe only
@@ -410,9 +388,7 @@ def build_ladder(
                         best_of=best,
                     )
                 )
-    # off-grid before vmap: on a preemptible slot, order by value -- the off-grid
-    # measurements should land before the more-inferable vmap throughput sweep if the
-    # slot is cut short.
+    # off-grid before vmap, so a run cut short keeps the off-grid points
     for lmax, npts, eps in OFFGRID if "offgrid" in kinds else ():
         if cpu and (lmax > 256 or npts > 100_000 or eps != 1e-10):
             continue

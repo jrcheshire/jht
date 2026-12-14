@@ -11,14 +11,14 @@ name: release
 #     Repository name:   jht
 #     Workflow name:     release.yml
 #     Environment name:  pypi
-# Keep __version__ in src/jht/__init__.py in sync with the tag (the build reads the
-# version from there via hatch); the build checks it.
+# __version__ in src/jht/__init__.py (read by hatch) must equal the tag; the build job checks
+# it, and the native packages' versions, first.
 #
 # jaxht's extras pin jaxht-native and jaxht-native-cuda12 / -cuda13 at its own version, which
-# native-wheels.yml builds and publishes on the same tag. jaxht is published last: the publish
-# job waits for that workflow's run on this commit and goes ahead only if it succeeded, so a
-# jaxht whose extras cannot be installed never reaches PyPI. If native-wheels.yml fails, fix
-# and re-run its failed jobs, then re-run the failed job here.
+# native-wheels.yml publishes on the same tag. jaxht is published last: the publish job waits
+# for that workflow's run on this commit and proceeds only if it succeeded, so a jaxht whose
+# extras cannot be installed never reaches PyPI. If native-wheels.yml fails, fix and re-run its
+# failed jobs, then re-run the failed job here.
 
 on:
   push:

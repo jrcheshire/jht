@@ -1,12 +1,10 @@
-"""fp64 roundoff-growth of the jht recursion at high l, vs the mpmath reference.
+"""Float64 roundoff growth of jht's recursion at high l, against the mpmath reference.
 
-Loads ``_mpmath_ref.npz`` (produced by ``highL_mpmath_ref.py`` in an mpmath env)
-and compares jht's fp64 ``normalized_legendre`` (spin-0) and
-``spin_weighted_lambda(spin=2)`` against it, reporting the worst relative error
-(normalized by the addition-theorem amplitude ``sqrt((2l+1)/4pi)``, root-insensitive)
-over (m, theta) for each band limit l.  The l=500 row is the convention anchor; the
-l>1000 rows are the answer to "is fp64 enough, or does the log-renorm recursion need
-two-part X-number scaling above the design ceiling?".
+Loads ``_mpmath_ref.npz`` (written by ``highL_mpmath_ref.py`` in an mpmath env), evaluates
+``normalized_legendre`` (spin 0) and ``spin_weighted_lambda`` (spin 2) on the same grid,
+and prints, per band limit l, the worst error over (m, theta) relative to the
+addition-theorem amplitude ``sqrt((2l+1)/4pi)``, with the (m, theta) where it occurs. The
+l = 500 row checks the convention; the higher rows measure the roundoff growth.
 
     pixi run python scripts/exploratory/highL_recursion_growth.py
 """

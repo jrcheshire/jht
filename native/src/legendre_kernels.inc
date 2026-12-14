@@ -2,9 +2,8 @@
 // per vector width, inside a namespace that defines `constexpr int kVW` (doubles per vector).
 // No include guard, on purpose.
 
-// Lanes are rings, in explicit vectors (GCC / clang vector extensions): kVW doubles per
-// vector (set by the including namespace), kNV vectors per block of kBlock rings
-// (overridable at build time, -DJHT_LEG_NV, for tuning).
+// Lanes are rings, in explicit vectors (GCC / clang vector extensions): kNV vectors of kVW
+// doubles per block of kBlock rings (-DJHT_LEG_NV overrides kNV, for tuning).
 #ifdef JHT_LEG_NV
 constexpr int kNV = JHT_LEG_NV;
 #else
@@ -57,9 +56,9 @@ inline vd splat(double a) {  // a broadcast (vd{} + a would be an add: -0 + 0 = 
 
 inline double lane(const vd* v, int i) { return v[i / kVW][i % kVW]; }
 
-// Recursion state of a block of kBlock rings for one (m, spin). p is mu at the current l
-// (lambda_l / (pref_l f_l)): synthesis puts pref_l f_l on the coefficients and the adjoint
-// applies it after the ring sum.
+// Recursion state of a block of kBlock rings for one (m, spin). p is the signed scaled value
+// nu at the current l (lambda_l / Coeffs::pref[l], legendre.cc's header), q the one before:
+// synthesis puts pref on the coefficients and the adjoint applies it after the ring sum.
 // cf is 1 for a lane whose scale is 0 (its value counts) and 0 otherwise. Lanes past the
 // block's rings carry zeros. Phases: `silent` (no lane counts: recursion only), checked steps
 // (some lanes still below range: rescale on overflow, values times cf), then `ready` (every
@@ -237,9 +236,8 @@ inline int fill_checked(const Coeffs& c, int64_t l0, int nl, Block& bk, vd (*lam
 
 // Fill lam[j] for l0 + j, j < nl (l0 >= lmin; at lmin the block is started): ready blocks by
 // fill_ready, others by fill_checked, rescaling at each overflow. Returns whether any value
-// counted.
-// With `filled`, it stops once the block is ready (for the fused kernels to take over) and
-// sets *filled to the count of values written.
+// counted. With `filled`, it stops once the block is ready (for the fused kernels to take
+// over) and sets *filled to the count of values written.
 inline bool fill(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, const double* x,
                  const RingLogs& rl, int64_t t0, int n, int64_t l0, int nl, Block& bk, Lam& lam,
                  int* filled = nullptr) {

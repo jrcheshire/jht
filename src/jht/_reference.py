@@ -1,12 +1,10 @@
-"""Reference transforms (eager, per-ring), used as a validation oracle.
+"""Eager reference transforms: a validation oracle for :mod:`jht.healpix`.
 
-Correctness-first implementations: an eager Python loop over m and over rings,
-recursion recomputed every call.  They are **slow** (small nside only) and serve as
-a second oracle for the vectorized transforms in :mod:`jht.healpix`
-(``tests/test_vectorized.py``), alongside the healpy / ducc0 gates.
-
-Do not use these in production; import the public ``synthesis`` /
-``adjoint_synthesis`` from :mod:`jht.healpix` instead.
+Python loops over m and over every ring (full grid, no north/south symmetry), with the
+per-order recursions of :mod:`jht._recursion` recomputed on each call. Slow, so small
+nside only. ``tests/test_vectorized.py`` checks the vectorized transforms against these,
+alongside the healpy / ducc0 gates. For real use call :func:`jht.synthesis` /
+:func:`jht.adjoint_synthesis`.
 """
 
 from __future__ import annotations
