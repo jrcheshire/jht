@@ -8,6 +8,9 @@ padding back. Gates, eager and compiled:
   values, points at the periodic edges, outside ``[0, 2 pi)`` and exactly on grid nodes;
 * the exact transpose of ``_interp_points``: ``Re<interp(g), v> == Re<g, spread(v)>``;
 * ``vmap`` over values with fixed points == a loop.
+
+Under the strict ``"native"`` backend a plan the native kernels do not cover (a stencil wider
+than the grid) is refused; the dispatching calls are then expected to raise.
 """
 
 from __future__ import annotations
@@ -20,13 +23,25 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from jht import _nufft  # noqa: E402
+import jht  # noqa: E402
+from jht import _native, _nufft  # noqa: E402
 
 TWO_PI = 2.0 * np.pi
 ALG_TOL = 1e-12  # algebraically identical sums, reordered (a-priori; measured ~1e-16)
 
 # (Nk, Nm, eps): grids larger than the stencil, and tiny ones where W > n (several wraps).
 PLANS = [(128, 97, 1e-10), (40, 33, 1e-6), (8, 5, 1e-10), (4, 3, 1e-4)]
+
+
+def _refused(plan, *calls) -> bool:
+    """Under the strict ``"native"`` backend, a plan the kernels do not cover: each of
+    ``calls`` (the dispatching read / spread) must raise, and the test ends there."""
+    if jht.get_backend() != "native" or _native.supports(plan):
+        return False
+    for call in calls:
+        with pytest.raises(RuntimeError, match="do not cover stencil width"):
+            call()
+    return True
 
 
 def _spread_reference(plan, vals, x, y):
@@ -65,6 +80,8 @@ def test_spread_matches_per_cell_reference(Nk, Nm, eps, complex_):
     v = _vals(x.shape[0], complex_, 1)
     ref = np.asarray(_spread_reference(plan, v, x, y))
     scale = np.max(np.abs(ref))
+    if _refused(plan, lambda: _nufft._spread_points(plan, v, x, y)):
+        return
     eager = np.asarray(_nufft._spread_points(plan, v, x, y))
     compiled = np.asarray(jax.jit(lambda v, x, y: _nufft._spread_points(plan, v, x, y))(v, x, y))
     assert eager.shape == (plan.nk, plan.nm)
@@ -80,6 +97,9 @@ def test_spread_is_transpose_of_interp(Nk, Nm, eps):
     rng = np.random.default_rng(8)
     g = jnp.asarray(rng.standard_normal((plan.nk, plan.nm)) + 1j * rng.standard_normal((plan.nk, plan.nm)))
     v = _vals(x.shape[0], True, 9)
+    if _refused(plan, lambda: _nufft._interp_points(plan, g, x, y),
+                lambda: _nufft._spread_points(plan, v, x, y)):
+        return
     lhs = float(jnp.real(jnp.vdot(_nufft._interp_points(plan, g, x, y), v)))
     rhs = float(jnp.real(jnp.vdot(g, _nufft._spread_points(plan, v, x, y))))
     assert abs(lhs - rhs) <= ALG_TOL * abs(lhs)
