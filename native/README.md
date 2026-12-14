@@ -12,6 +12,9 @@ uses the kernels on CPU when they are installed (`jht.set_backend`, default `"au
 its JAX implementation otherwise; results agree to ~1e-14. Wheels: Linux x86-64 (AVX2 +
 FMA; on older CPUs jht falls back to JAX), Linux aarch64, macOS arm64.
 
+The CUDA kernels are a separate package built from `cuda/` (`jaxht-native-cuda12` /
+`-cuda13`, `cuda/README.md`).
+
 License: MIT (`LICENSE`). The FFTs (per HEALPix ring, and the off-grid theta and phi
 passes) use pocketfft by Martin Reinecke and Peter Bell (Max-Planck-Society), vendored in
 `third_party/pocketfft/` under the BSD 3-clause license (`third_party/pocketfft/LICENSE.md`).

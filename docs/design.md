@@ -156,13 +156,17 @@ default: `jax.grad` / `vjp` / `jacrev` / `jacfwd` all work.
 - **Pointing differentiability** belongs to the off-grid transforms
   (`docs/offgrid.md`).
 
-## Native CPU kernels
+## Native kernels
 
-On CPU, compiled kernels (C++ through the XLA FFI; `native/`, shipped as the optional
-`jaxht-native` package) can replace three parts of the JAX implementation.
-`jht.set_backend` chooses: `"auto"` (default) uses them on CPU when installed and
-applicable, `"jax"` never, `"native"` raises where they do not apply. Off CPU the JAX
-implementation runs.
+Compiled kernels through the XLA FFI can replace parts of the JAX implementation: on CPU
+(C++, `native/`, the optional `jaxht-native` package) three parts, listed below; on CUDA
+GPUs (`native/cuda/`, `jaxht-native-cuda12` / `-cuda13`) the Legendre contraction and the
+on-grid ring stage (`docs/gpu.md`). `jht.set_backend` chooses: `"auto"` (default) uses the
+kernels of the platform a program runs on where they are installed and applicable, `"jax"`
+never, `"native"` raises on CPU where the CPU kernels do not apply (on a GPU, stages without
+CUDA kernels run the JAX implementation). Which platform runs a program is JAX's device
+placement; each native primitive lowers per platform to that platform's kernels or to the
+JAX implementation.
 
 - **Legendre contraction** (`native/src/legendre.cc`, `jht._native_legendre`): the
   half-grid contraction of the on-grid transforms (spin 0, ±2) and of the off-grid
@@ -193,9 +197,10 @@ transpose(synth)(c) = D ⊙ conj(adj(c)), with D = 2 − δ_{m0} (spin 0) or 1 a
 on the +2 and −2 channels (spin 2), and transpose(adj)(d) = synth(conj d) with the m = 0
 term of the −m half included (× ½ for spin 0).
 
-The contraction picks its branch per platform with `jax.lax.platform_dependent`; the
-ring-stage primitives lower to the native kernels on CPU and to the JAX ring stage on
-other platforms, so a CPU program never traces the ~nside-op JAX ring stage. Programs
+The contraction picks its branch per platform with `jax.lax.platform_dependent` (a branch
+per platform whose kernels are loaded); the ring-stage primitives lower to the CPU kernels
+on CPU, the CUDA kernels on a CUDA GPU when installed, and the JAX ring stage elsewhere, so
+a CPU program never traces the ~nside-op JAX ring stage. Programs
 exported for several platforms lower on each. Each output element is written by one
 task: results are bitwise repeatable and independent of the thread count (XLA's CPU pool,
 capped by `JHT_NATIVE_THREADS`), and the same for a batch as for a loop, except that the
@@ -207,7 +212,7 @@ whose spin-s adjoints agree to rounding (≤1e-13 of the largest output). Accura
 
 - Arbitrary spin; non-HEALPix samplings.
 - A required compiled kernel. The JAX implementation is complete on every platform;
-  the native CPU kernels are an optional package, and there are no CUDA kernels.
+  the native CPU and CUDA kernels are optional packages.
 
 ## Validation harness
 

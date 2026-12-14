@@ -7,8 +7,9 @@ Guidance for Claude Code when working in this repository.
 JAX-native spherical harmonic transforms for **spin-0 and spin-2** fields on the
 **HEALPix RING** grid: GPU-capable, fully differentiable, JAX + NumPy at runtime (no
 third-party SHT library). Optional native CPU kernels (`native/`, XLA FFI) replace the
-Legendre contraction, the on-grid ring stage and the off-grid stencil step on CPU;
-everything works without them. Validated to nside ≤ 4096 /
+Legendre contraction, the on-grid ring stage and the off-grid stencil step on CPU, and
+optional native CUDA kernels (`native/cuda/`) the Legendre contraction and the on-grid ring
+stage on NVIDIA GPUs; everything works without them. Validated to nside ≤ 4096 /
 ℓ_max ≲ 6000. Published on PyPI as `jaxht`; the import name is `jht`.
 
 Out of scope: arbitrary spin, non-HEALPix samplings, and drop-in replacement of a
@@ -27,12 +28,15 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `offgrid.py`, `_nufft.py` | `synthesis_general` / `adjoint_synthesis_general` at arbitrary pointings (spin 0–3); the grid over theta in [0, pi] plus margins, built by theta and phi passes; the two-stage form on prepared point sets (`prepare_points`, `sky_to_grid` / `grid_to_sky`, `grid_to_points` / `points_to_grid`) |
 | `masked.py` | `pseudo_alm`, `deconvolve`, `wiener`, `constrained_realization`, `wiener_preconditioner`, `SolveInfo` |
 | `_cache.py` | opt-in persistent compilation cache |
-| `_backend.py` | `set_backend` / `get_backend`: JAX or native CPU kernels, decided at trace time |
+| `_backend.py` | `set_backend` / `get_backend`: JAX or native kernels (each platform its own: CPU, CUDA), decided at trace time |
 | `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread (periodic or theta-windowed grid): FFI primitives with derivative, transpose and batching rules; kernel polynomial fits; loads and registers every FFI target |
 | `_native_grid.py`, `native/src/sphere_grid.cc` | native off-grid grid stage: Legendre output <-> oversampled grid (north / south assembly, theta and phi passes, pocketfft) and its transpose; real-linear primitives whose non-CPU lowering is `offgrid._legs_to_grid_jax` / `_grid_to_legs_jax` |
 | `_native_legendre.py`, `native/src/legendre.cc`, `legendre_kernels.inc` | native half-grid Legendre / Wigner-d contraction (on-grid spin 0/2, off-grid harmonic stage spin 0–3); dispatch via `platform_dependent`; the `.inc` holds the vector-width-dependent kernels, compiled once per width (AVX-512: 8 doubles for spin s and the fused spin-0 synthesis, 4 for the rest of spin 0); a ready block runs fused (recursion + contraction in registers) for one map where measured faster per ISA (`kFusedByDefault` in legendre.cc), else buffered (`JHT_NATIVE_LEGENDRE_KERNEL=fused\|buffered` forces one) |
 | `_native_ring.py`, `native/src/ring.cc` | native on-grid ring stage (assembly, exact phase, m-fold, per-ring FFTs); real-linear primitives whose non-CPU lowering is `healpix._ring_stage` |
 | `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` and `sphere_grid.cc` |
+| `_native_cuda.py` | loads the CUDA library (`$JHT_NATIVE_CUDA_LIB`, package `jht_native_cuda`, or `native/build/`) when JAX has a CUDA backend and the driver supports its CUDA major; registers its handlers under the CPU targets' names for platform CUDA; `covers(kind, spin)` gates the primitives' CUDA lowerings |
+| `native/cuda/common.cuh`, `legendre.cu` | CUDA Legendre contraction (spin 0–3, synthesis + adjoint): thread per ring, recursion in registers, coefficients staged per 32 l; synthesis batch tiles 1/2/4 (bitwise across batch); adjoint block per m, warp butterfly, 4 rings per thread, atomics when rings split over blocks (`$JHT_CUDA_ADJOINT=BT,R` picks a variant) |
+| `native/cuda/ring.cu` | CUDA on-grid ring stage: pre / post kernels around XLA FFTs (belt batched; polar caps by Bluestein at ~log2 nside lengths); the ring primitives' CUDA lowering is `_native_ring._synth_cuda` / `_adj_cuda` |
 
 Docs: `docs/design.md` (design, conventions, differentiability), `docs/accuracy.md`
 (the accuracy contract and the measured HEALPix floor), `docs/masked.md`,
@@ -84,16 +88,23 @@ operator seam a downstream depends on).
   contract freely.
 - Runtime dependencies are `jax` + `numpy` only; healpy / ducc0 are test oracles in
   the pixi env, never `[project.dependencies]`.
-- GPU env: `pixi run -e gpu ...` on an NVIDIA machine (see `docs/gpu.md`).
+- GPU envs: `pixi run -e gpu ...` (CUDA 12.9) or `-e gpu13` (CUDA 13) on an NVIDIA machine
+  (`docs/gpu.md`); `pixi run -e gpu build-native-cuda` builds the CUDA kernels into
+  `native/build/libjht_native_cuda.so`. The CUDA gates are `tests/test_cuda_legendre.py` and
+  `tests/test_cuda_ring.py` (skipped without a GPU and the library); no CI has a GPU, so
+  they run on a GPU host before a merge. Lock the CUDA envs from macOS with `osx-arm64` in
+  their features' platforms (pixi needs one host-runnable platform per env).
 - Scripts + `ipython %run` for exploration; no notebooks.
 - Before committing: `lint` + `typecheck` + `test-fast`. Commit messages: one terse line.
 - Releases: bump `__version__` in `src/jht/__init__.py` (the single source; hatch reads
-  it), `tests/test_api.py::test_version`, `native/jht_native/__init__.py` and the
-  `native` extra's pin in `pyproject.toml` (`test_native_package_version_matches` checks
-  them), date the CHANGELOG section, tag `vX.Y.Z`; `.github/workflows/release.yml`
-  (jaxht) and `native-wheels.yml` (jaxht-native wheels + sdist) build and publish on the
-  tag. Author metadata lives in `pyproject.toml`, `native/pyproject.toml` and
-  `CITATION.cff`; keep them consistent.
+  it), `tests/test_api.py::test_version`, `native/jht_native/__init__.py`,
+  `native/cuda/jht_native_cuda/__init__.py` and the `native` / `cuda12` / `cuda13` extras'
+  pins in `pyproject.toml` (`test_native_package_version_matches` checks them), date the
+  CHANGELOG section, tag `vX.Y.Z`; `.github/workflows/release.yml` (jaxht) and
+  `native-wheels.yml` (jaxht-native wheels + sdist, jaxht-native-cuda12 / -cuda13 wheels)
+  build and publish on the tag. Author metadata lives in `pyproject.toml`,
+  `native/pyproject.toml`, `native/cuda/pyproject.toml` and `CITATION.cff`; keep them
+  consistent.
 
 ## Writing style for code and docs
 

@@ -53,6 +53,13 @@ macOS arm64); jht uses them when installed and its JAX implementation otherwise
 pip install "jaxht[native]"
 ```
 
+On NVIDIA GPUs, optional native CUDA kernels take the Legendre contraction and the on-grid
+ring stage (Linux x86-64 / aarch64; pick the extra matching your JAX's CUDA; `docs/gpu.md`):
+
+```bash
+pip install "jaxht[cuda12]"   # or "jaxht[cuda13]"
+```
+
 To track the repo directly:
 
 ```bash
@@ -66,6 +73,7 @@ pixi install          # CPU env (osx-arm64 / linux-64)
 pixi run test         # the gated suite (parity vs healpy + ducc0)
 pixi run build-native # native CPU kernels, development build (then used under "auto")
 pixi run -e gpu python scripts/gpu_check.py   # GPU parity check on an NVIDIA box
+pixi run -e gpu build-native-cuda             # native CUDA kernels, development build (-e gpu13: CUDA 13)
 ```
 
 ## Quick start

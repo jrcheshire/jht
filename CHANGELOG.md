@@ -7,6 +7,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Native CUDA kernels** (`native/cuda/`, through the XLA FFI) for the Legendre contraction
+  of the on-grid transforms (spin 0, 2) and the off-grid harmonic stage (spins 0–3),
+  synthesis and adjoint, and for the on-grid ring stage (assembly, exact azimuth phase and
+  m-fold in kernels; the per-ring FFTs by XLA, the polar caps through Bluestein convolutions
+  at ~log₂ nside common lengths). Used on a CUDA GPU under `set_backend("auto")` /
+  `"native"` when installed; the off-grid grid stage and stencil keep the JAX implementation
+  on GPU. Results agree with the JAX implementation to ≤1e-12; the synthesis is bitwise
+  repeatable, the adjoint to rounding. Speed: `docs/gpu.md`.
+- The CUDA kernels ship as `jaxht-native-cuda12` and `jaxht-native-cuda13` (`pip install
+  "jaxht[cuda12]"` / `"jaxht[cuda13]"`, pinned to jaxht's version): Linux x86-64 and aarch64,
+  static CUDA runtime, native code for compute capability 8.6 / 9.0 / 10.0 and PTX beyond;
+  built by `.github/workflows/native-wheels.yml` on a version tag. jht checks that the driver
+  supports the library's CUDA major version before using it.
+- pixi environment `gpu13` (CUDA 13) next to `gpu` (CUDA 12.9), both with the CUDA compiler;
+  `pixi run -e gpu build-native-cuda` builds the CUDA kernels from a checkout.
 - **Native CPU kernels for the off-grid stencil** (`native/`, through the XLA FFI): the
   per-point read and spread of `synthesis_general`, `adjoint_synthesis_general`,
   `grid_to_points`, `points_to_grid` and their real-DOF wrappers. 8x (read) to 25x
@@ -33,8 +48,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (1e5-1e6 points, 16 threads), `synthesis_general` / `adjoint_synthesis_general` take
   1.4-1.6x / 1.5-1.9x ducc0's time at lmax 1000 and 1.5-2.0x / 1.8-2.1x at lmax 2000; at
   lmax 256, 0.65-1.3x.
-- `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; native on CPU when
-  installed and applicable), `"jax"`, `"native"`. Off CPU the JAX implementation runs.
+- `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; the native kernels of
+  the platform a program runs on, CPU or CUDA, when installed and applicable), `"jax"`,
+  `"native"`.
 - The kernels ship as the optional package `jaxht-native` (`pip install "jaxht[native]"`,
   pinned to jaxht's version): wheels for Linux x86-64 (AVX2 + FMA), Linux aarch64 and
   macOS arm64, built and published by `.github/workflows/native-wheels.yml` on a version
