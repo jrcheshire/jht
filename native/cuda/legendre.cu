@@ -563,7 +563,10 @@ void launch_adjoint(cudaStream_t stream, const AdjArgs& a) {
 }
 
 // The adjoint variant (batch tile BT, rings per thread R): $JHT_CUDA_ADJOINT = "BT,R" (tuning,
-// tests; read per call), else the default: R = 4 and the widest tile the batch fills. Compiled
+// tests), else the default: R = 4 and the widest tile the batch fills. The variable is read
+// when the handler runs, but the handlers are declared command-buffer compatible (XLA may
+// record a compiled program's launches and replay them), so a compiled program keeps the
+// variant it first ran with: set the variable before a jitted function's first call. Compiled
 // variants: spin 0 BT in {1, 2, 4} x R in {1, 2, 4}; spin s BT in {1, 2} x R in {1, 2, 4} (wider
 // ones spill registers). Measured on a GH200 (nside 256 .. 2048, scripts/tune_cuda_adjoint.py):
 // R = 4 fastest in every case, 1.2-1.6x R = 1 for one map (the cross-lane sums are the cost), and

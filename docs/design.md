@@ -217,7 +217,7 @@ on CPU, the CUDA kernels on a CUDA GPU when installed, and the JAX ring stage el
 a CPU program never traces the ~nside-op JAX ring stage. Programs
 exported for several platforms lower on each. In the CPU kernels each output element is
 written by one task: results are bitwise repeatable and independent of the thread count
-(XLA's CPU pool, capped by `JHT_NATIVE_THREADS`), and the same for a batch as for a loop
+(XLA's CPU pool, capped by `JHT_NATIVE_THREADS` when it is a positive integer), and the same for a batch as for a loop
 (the CUDA kernels' repeatability: `docs/gpu.md`), except that the
 Legendre contraction may run one map fused and a batch buffered (`docs/performance.md`),
 whose spin-s adjoints agree to rounding (≤1e-13 of the largest output). Accuracy gates:

@@ -16,11 +16,16 @@
 
 namespace jht_native {
 
-// Threads to use: XLA's pool size, capped by $JHT_NATIVE_THREADS if set (read once).
+// Threads to use: XLA's pool size, capped by $JHT_NATIVE_THREADS if it is a positive integer
+// (read once; anything else, e.g. an empty value, sets no cap).
 inline int64_t thread_cap() {
   static const int64_t cap = [] {
     const char* env = std::getenv("JHT_NATIVE_THREADS");
-    return env ? std::max<int64_t>(1, std::atoll(env)) : INT64_MAX;
+    if (!env) return INT64_MAX;
+    char* end = nullptr;
+    const long long n = std::strtoll(env, &end, 10);
+    while (*end == ' ' || *end == '\t') ++end;
+    return end != env && *end == '\0' && n > 0 ? static_cast<int64_t>(n) : INT64_MAX;
   }();
   return cap;
 }
