@@ -191,8 +191,10 @@ JAX implementation.
   the azimuth phase, folding m into each ring's length, the per-ring FFTs and the pixel
   layout. Every HEALPix ring has φ₀ = 0 or π/N, so with m = qN + r the phase is
   (−1)^q e^{iπr/N}, exact in m. FFTs: pocketfft (vendored, BSD-3-Clause), one plan per
-  ring length cached for the process (≈ 2·nside² complex values at the largest nside
-  used). Tasks are blocks of 8 adjacent rings, so spectra are read and written in
+  ring length cached for the process, with the ring's phase table: at the largest nside
+  used, ≈ 5–6·nside² complex values once spin 0 has run and ≈ 10–11·nside² once both spins
+  have (0.34 / 0.65 GB at nside 2048, 1.5 / 2.7 GB at nside 4096; the phase tables are
+  ≈ 2·nside² of it). `jht.clear_plan_cache()` releases them. Tasks are blocks of 8 adjacent rings, so spectra are read and written in
   contiguous runs. `set_azimuth_fft_mode` / `set_cap_chunk` do not apply.
 - **Off-grid stencil and grid stage** (`native/src/offgrid.cc`, `jht._native`;
   `native/src/sphere_grid.cc`, `jht._native_grid`): the stencil read / spread, and the

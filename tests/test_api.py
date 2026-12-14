@@ -36,7 +36,7 @@ EXPECTED = {
     "set_ell_block", "get_ell_block",
     "legendre_tables", "legendre_tables_nbytes", "LegendreTables",
     "set_cap_chunk", "get_cap_chunk",
-    "set_backend", "get_backend",
+    "set_backend", "get_backend", "clear_plan_cache",
 }
 
 

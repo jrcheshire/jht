@@ -281,6 +281,20 @@ def test_native_transform_builds_no_jax_ring_stage():
     assert _ring_stage.cache_info().misses == before + 1
 
 
+def test_clear_plan_cache():
+    """``jht.clear_plan_cache`` drops the kernels' FFT plans; transforms then rebuild them and
+    give the same map."""
+    nside, lmax = 8, 12
+    rng = np.random.default_rng(41)
+    a = jnp.asarray(rng.standard_normal(alm_size(lmax)) + 1j * rng.standard_normal(alm_size(lmax)))
+    with backend("native"):
+        first = np.asarray(jht.synthesis(a, nside, lmax, 0))
+        assert jht.clear_plan_cache() >= nside  # at least the ring lengths 4 .. 4 nside
+        assert jht.clear_plan_cache() == 0
+        np.testing.assert_array_equal(np.asarray(jht.synthesis(a, nside, lmax, 0)), first)
+        assert jht.clear_plan_cache() >= nside
+
+
 def test_lowering_for_other_platforms():
     a = jnp.zeros((2, alm_size(23)), jnp.complex128)
     f = jax.jit(lambda a: jht.synthesis(a, 16, 23, 2))

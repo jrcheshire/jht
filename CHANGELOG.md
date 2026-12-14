@@ -50,6 +50,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (1e5-1e6 points, 16 threads), `synthesis_general` / `adjoint_synthesis_general` take
   1.4-1.6x / 1.5-1.9x ducc0's time at lmax 1000 and 1.5-2.0x / 1.8-2.1x at lmax 2000; at
   lmax 256, 0.65-1.3x.
+- `jht.clear_plan_cache()`: releases the FFT plans the native CPU kernels keep for the
+  process (the ring stage's per-length plans: 0.34–0.65 GB at nside 2048, 1.5–2.7 GB at nside
+  4096); the next transform rebuilds what it needs.
 - `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; the native kernels of
   the platform a program runs on, CPU or CUDA, when installed and applicable), `"jax"`,
   `"native"`.

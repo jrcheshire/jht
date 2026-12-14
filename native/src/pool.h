@@ -88,4 +88,10 @@ inline xla::ffi::Error guarded(F&& f) {
   }
 }
 
+// The FFT plan caches of the ring stage (ring.cc) and of the off-grid grid stage
+// (sphere_grid.cc), emptied: each returns the number of plans dropped. A call that is running
+// keeps the plans it holds; the next one rebuilds what it needs.
+int64_t clear_ring_plans();
+int64_t clear_grid_plans();
+
 }  // namespace jht_native

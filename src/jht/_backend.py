@@ -83,6 +83,20 @@ def _cuda_available() -> bool:
     return _native_cuda.available()
 
 
+def clear_plan_cache() -> int:
+    """Release the FFT plans the native CPU kernels cache; returns how many were held.
+
+    The on-grid ring stage keeps one plan per ring length for the process: at the largest
+    nside used, ~5.5 nside^2 complex values once spin 0 has run and ~10.5 nside^2 once both
+    spins have (0.34 / 0.65 GB at nside 2048, 1.5 / 2.7 GB at nside 4096). The off-grid grid
+    stage keeps a few small ones. The next transform rebuilds the plans it needs (a one-time
+    cost per ring length, as on first use); a transform running in another thread keeps the
+    ones it holds. Returns 0 when the native kernels are not in use.
+    """
+    native = _native_module()
+    return 0 if native is None else native.clear_plan_cache()
+
+
 def get_backend() -> str:
     """Return the current backend setting (see :func:`set_backend`)."""
     return _BACKEND

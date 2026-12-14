@@ -46,7 +46,7 @@ _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128"
             "jht_ring_synth", "jht_ring_adjoint", "jht_ring_geometry",
             "jht_sgrid_synth_f64", "jht_sgrid_synth_c128", "jht_sgrid_adjoint_f64",
             "jht_sgrid_adjoint_c128")
-_ABI = 2  # the kernels' interface version: jht_native_abi() of native/src/cpu_check.cc
+_ABI = 3  # the kernels' interface version: jht_native_abi() of native/src/cpu_check.cc
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
@@ -123,6 +123,16 @@ def available() -> bool:
         _lib = _load()
         _state["ok"] = _lib is not None
     return _state["ok"]
+
+
+def clear_plan_cache() -> int:
+    """The library's cached FFT plans dropped (:func:`jht.clear_plan_cache`); how many were
+    held, 0 when the library is not loaded."""
+    if not _state.get("ok") or _lib is None:
+        return 0
+    fn = _lib.jht_native_clear_plans
+    fn.restype = ctypes.c_int64
+    return int(fn())
 
 
 def _es(t, beta: float, W: int):

@@ -83,18 +83,27 @@ struct LengthPlan {
 };
 
 std::mutex g_plans_mutex;
-std::map<int64_t, std::unique_ptr<LengthPlan>> g_plans;
+std::map<int64_t, std::shared_ptr<LengthPlan>> g_plans;
 
-// Plans for ring lengths 4 i, i = 1 .. nside, indexed by i (entry 0 unused). Built under the
-// lock on first use; the returned plans are immutable and shared by all threads.
-std::vector<const LengthPlan*> plans_for(int64_t nside, bool real) {
-  std::vector<const LengthPlan*> out(nside + 1, nullptr);
+// The plans of one call: ring lengths 4 i, i = 1 .. nside, indexed by i (entry 0 unused). The
+// call shares their ownership with the cache, so they outlive a clear_ring_plans() meanwhile.
+struct Plans {
+  std::vector<std::shared_ptr<LengthPlan>> keep;
+  std::vector<const LengthPlan*> at;
+};
+
+// Built under the lock on first use; the plans are immutable and shared by all threads.
+Plans plans_for(int64_t nside, bool real) {
+  Plans plans;
+  plans.keep.resize(nside + 1);
+  std::vector<const LengthPlan*>& out = plans.at;
+  out.assign(nside + 1, nullptr);
   std::lock_guard<std::mutex> lock(g_plans_mutex);
   for (int64_t i = 1; i <= nside; ++i) {
     const int64_t N = 4 * i;
     auto& p = g_plans[N];
     if (!p) {  // published only once complete: an allocation failure leaves no partial entry
-      auto fresh = std::make_unique<LengthPlan>();
+      auto fresh = std::make_shared<LengthPlan>();
       fresh->tw.resize(N);
       for (int64_t k = 0; k < N; ++k) {
         const double a = kPi * static_cast<double>(k) / static_cast<double>(N);
@@ -105,8 +114,9 @@ std::vector<const LengthPlan*> plans_for(int64_t nside, bool real) {
     if (real && !p->r) p->r = std::make_unique<pocketfft_r<double>>(N);
     if (!real && !p->c) p->c = std::make_unique<pocketfft_c<double>>(N);
     out[i] = p.get();
+    plans.keep[i] = p;
   }
-  return out;
+  return plans;
 }
 
 // e^{i m phi0} for m = q N + r.
@@ -311,12 +321,13 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> F,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != (spin == 0 ? 1 : 2) || od[2] != sh.npix)
     return ffi::Error::InvalidArgument("map must be (B, 1 or 2, 12 nside^2)");
-  std::vector<const LengthPlan*> plans;
+  Plans held;
   try {
-    plans = plans_for(nside, spin == 0);
+    held = plans_for(nside, spin == 0);
   } catch (const std::exception& e) {
     return ffi::Error::Internal(e.what());
   }
+  const std::vector<const LengthPlan*>& plans = held.at;
   const auto* f = reinterpret_cast<const cplx*>(F.typed_data());
   double* o = out->typed_data();
   parallel_for(pool, n_blocks(sh.T), [&](int64_t k) {
@@ -340,12 +351,13 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != sh.nch || od[2] != 2 || od[3] != sh.M || od[4] != sh.T)
     return ffi::Error::InvalidArgument("output must be (B, nch, 2, lmax + 1, 2 nside)");
-  std::vector<const LengthPlan*> plans;
+  Plans held;
   try {
-    plans = plans_for(nside, spin == 0);
+    held = plans_for(nside, spin == 0);
   } catch (const std::exception& e) {
     return ffi::Error::Internal(e.what());
   }
+  const std::vector<const LengthPlan*>& plans = held.at;
   const double* in = map.typed_data();
   auto* v = reinterpret_cast<cplx*>(out->typed_data());
   const int64_t nb = n_blocks(sh.T);
@@ -405,6 +417,20 @@ auto geometry_binding() {
 }
 
 }  // namespace
+
+namespace jht_native {
+int64_t clear_ring_plans() {
+  std::lock_guard<std::mutex> lock(g_plans_mutex);
+  const int64_t n = static_cast<int64_t>(g_plans.size());
+  g_plans.clear();
+  return n;
+}
+}  // namespace jht_native
+
+// Drop every cached FFT plan (jht.clear_plan_cache); returns how many were held.
+extern "C" int64_t jht_native_clear_plans() {
+  return jht_native::clear_ring_plans() + jht_native::clear_grid_plans();
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_ring_synth, SynthImpl, synth_binding());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_ring_adjoint, AdjointImpl, adjoint_binding());

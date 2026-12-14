@@ -32,7 +32,7 @@ project depends on, and ``docs/gpu.md`` for GPU use.
 from __future__ import annotations
 
 from ._analysis import analysis, bare_analysis, map2alm
-from ._backend import get_backend, set_backend
+from ._backend import clear_plan_cache, get_backend, set_backend
 from ._azimuth import (
     enable_looped_fft,
     get_azimuth_fft_mode,
@@ -144,6 +144,7 @@ __all__ = [
     "alm_size",
     "alm_metric_weight",  # the (2 - delta_m0) metric G (the 2*conj VJP bridge)
     # compile-latency: opt in to JAX's persistent on-disk compilation cache
+    "clear_plan_cache",
     "enable_compilation_cache",
     # azimuth-FFT strategy: opt in to the looped/chirp-z cap path (O(1) compiled
     # kernels for SHT-heavy / high-nside differentiable graphs)
