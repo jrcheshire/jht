@@ -552,11 +552,15 @@ void launch_adjoint(cudaStream_t stream, const AdjArgs& a) {
 }
 
 // The adjoint variant (batch tile BT, rings per thread R): $JHT_CUDA_ADJOINT = "BT,R" (tuning,
-// tests; read per call), else the default below. Compiled variants: spin 0 BT in {1, 2, 4} x R in
-// {1, 2, 4}; spin s BT in {1, 2} x R in {1, 2, 4} (wider ones spill registers).
+// tests; read per call), else the default: R = 4 and the widest tile the batch fills. Compiled
+// variants: spin 0 BT in {1, 2, 4} x R in {1, 2, 4}; spin s BT in {1, 2} x R in {1, 2, 4} (wider
+// ones spill registers). Measured on a GH200 (nside 256 .. 2048, scripts/tune_cuda_adjoint.py):
+// R = 4 fastest in every case, 1.2-1.6x R = 1 for one map (the cross-lane sums are the cost), and
+// the full tile 2.0-2.7x BT = 1 at 8 maps.
 void adjoint_variant(int spin, int64_t B, int* bt, int* r) {
-  *bt = 1;
-  *r = 1;
+  const int64_t widest = spin == 0 ? 4 : 2;
+  *bt = static_cast<int>(B >= widest ? widest : (B >= 2 ? 2 : 1));
+  *r = 4;
   if (const char* e = std::getenv("JHT_CUDA_ADJOINT")) {
     int a = 0, c = 0;
     if (std::sscanf(e, "%d,%d", &a, &c) == 2) {
@@ -564,8 +568,6 @@ void adjoint_variant(int spin, int64_t B, int* bt, int* r) {
       *r = c;
     }
   }
-  (void)spin;
-  (void)B;
 }
 
 template <int NCH>
