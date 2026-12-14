@@ -14,9 +14,14 @@ import os
 import subprocess
 import sys
 
-import jax  # noqa: F401  (jaxlib and its libstdc++ in the process first, as when jht loads it)
+# This file sits next to the package's source directory: without this, ``import
+# jht_native_cuda`` would find that directory (no library in it) instead of the installed wheel.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != _HERE]
 
-from jht import __version__, _native_cuda
+import jax  # noqa: E402, F401  (jaxlib and its libstdc++ first, as when jht loads the library)
+
+from jht import __version__, _native_cuda  # noqa: E402
 
 
 def main(cuda_major: int | None, capability: int | None) -> None:
@@ -26,6 +31,7 @@ def main(cuda_major: int | None, capability: int | None) -> None:
 
         assert jht_native_cuda.__version__ == __version__, (jht_native_cuda.__version__, __version__)
         path = str(jht_native_cuda.library_path())
+    assert os.path.exists(path), f"no library at {path}"
     lib = ctypes.CDLL(path)
     for symbol, _ in _native_cuda._TARGETS:
         assert hasattr(lib, symbol), f"missing {symbol}"

@@ -271,7 +271,8 @@ def test_second_point_derivatives_run_the_jax_stencil(complex_):
         fs = lambda x, y: jnp.sum(w * jnp.real(spread(plan, v, x, y)))  # noqa: E731
         return [jax.hessian(f, argnums=(0, 1))(x, y) for f in (fr, fs)]
 
-    got = hessians(_native.read, _native.spread)
+    with backend("auto"):  # the session backend may be "native", which raises here (below)
+        got = hessians(_native.read, _native.spread)
     want = hessians(_nufft._interp_points_jax, _nufft._spread_points_jax)
     for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
         assert float(jnp.max(jnp.abs(b))) > 0.0
