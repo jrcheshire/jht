@@ -314,10 +314,12 @@ mostly the harmonic stage, repeated per piece.
 
 ## GPU performance
 
-Full method and numbers in `docs/gpu.md`. A100 / V100, fp64: synthesis 14–60× an 8-core
-CPU; fp64/fp32 ≈ 2.2×; GPU == CPU to 1e-14–1e-13 through nside=2048; the off-grid
-forward is recursion-bound (~0.5–0.9 s at lmax=1000). The kernels assemble with gathers,
-never fp64/complex scatters, which are ~10⁴× slower on GPU.
+Full method and numbers in `docs/gpu.md`. With the native CUDA kernels on a GH200, float64,
+one map: `synthesis` at nside 512 takes 0.84 ms (spin 0) / 1.2 ms (spin 2), 21–31× jht's JAX
+implementation on the same GPU and 5–11× jht's native CPU kernels on 32 cores; at nside 2048,
+23 / 42 ms. Without them (the JAX implementation), A100 / V100: synthesis 14–60× an 8-core
+CPU; GPU == CPU to 1e-14–1e-13 through nside=2048. The JAX implementation assembles with
+gathers, never fp64/complex scatters, which are ~10⁴× slower on GPU.
 
 ## Compile time (nside ≥ 1024) — and the persistent cache
 
