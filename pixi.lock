@@ -12724,6 +12724,8 @@ packages:
   requires_dist:
   - jax>=0.12.1
   - numpy>=1.24
+  - jaxht-native-cuda12==0.6.0 ; extra == 'cuda12'
+  - jaxht-native-cuda13==0.6.0 ; extra == 'cuda13'
   - mypy ; extra == 'dev'
   - pytest ; extra == 'dev'
   - ruff ; extra == 'dev'
