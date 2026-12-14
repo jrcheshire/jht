@@ -20,7 +20,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   static CUDA runtime, native code for compute capability 8.0 / 8.6 / 9.0 / 10.0 and PTX
   beyond; built by `.github/workflows/native-wheels.yml` on a version tag. jht checks that
   the driver supports the library's CUDA major version and that the GPUs have the compute
-  capability it needs before using it (else a warning, and the JAX implementation).
+  capability it needs before using it (else a warning, and the JAX implementation). The
+  packages are MIT for their own code; the wheels' library carries NVIDIA's CUDA Runtime
+  under the CUDA Toolkit EULA (`MIT AND LicenseRef-NVIDIA-CUDA-EULA`, `native/cuda/NOTICE`).
 - pixi environment `gpu13` (CUDA 13) next to `gpu` (CUDA 12.9), both with the CUDA compiler;
   `pixi run -e gpu build-native-cuda` builds the CUDA kernels from a checkout.
 - **Native CPU kernels for the off-grid stencil** (`native/`, through the XLA FFI): the

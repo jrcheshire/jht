@@ -1,0 +1,18 @@
+jaxht-native-cuda12 / jaxht-native-cuda13
+=========================================
+
+The source code of this package (native/cuda/ of https://github.com/jrcheshire/jht) is
+licensed under the MIT License; see LICENSE.
+
+The compiled library shipped in this package's wheels, libjht_native_cuda.so, also contains
+software that is not covered by the MIT License:
+
+* The NVIDIA CUDA Runtime, statically linked (libcudart_static.a). It is software of NVIDIA
+  Corporation, included in object code form as a redistributable component of the NVIDIA CUDA
+  Toolkit (Attachment A, "CUDA Runtime") under the NVIDIA CUDA Toolkit End User License
+  Agreement, and it remains subject to that agreement:
+
+      https://docs.nvidia.com/cuda/eula/index.html
+
+* The GNU C++ runtime libraries (libstdc++, libgcc), statically linked. They are licensed
+  under the GNU General Public License version 3 with the GCC Runtime Library Exception.

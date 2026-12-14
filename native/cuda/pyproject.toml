@@ -14,8 +14,10 @@ authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 requires-python = ">=3.12"
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
+# MIT: this package's own code. The wheels' library also holds NVIDIA's CUDA Runtime, statically
+# linked and redistributed under the CUDA Toolkit EULA (NOTICE).
+license = "MIT AND LicenseRef-NVIDIA-CUDA-EULA"
+license-files = ["LICENSE", "NOTICE"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
