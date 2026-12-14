@@ -1,14 +1,20 @@
-"""Backend selection: jht's JAX implementation or its native CPU kernels.
+"""Backend selection: jht's JAX implementation or its native kernels.
 
-Some kernels have a compiled CPU implementation (``jht._native``, built from
-``native/``) next to the JAX one: the Legendre contraction and the ring stage (per-ring
-FFTs and assembly) of the on-grid transforms (``synthesis``, ``adjoint_synthesis`` and
-everything built on them), the Legendre contraction and the grid stage (theta and phi
-passes) of the off-grid transforms, and the off-grid stencil read and its transpose (``synthesis_general``,
-``adjoint_synthesis_general``, ``grid_to_points``, ``points_to_grid`` and their real-DOF
-wrappers). :func:`set_backend` chooses between them; on other platforms (GPU) the JAX
-implementation runs, except where native CUDA kernels (``jht._native_cuda``, built from
-``native/cuda/``) cover a Legendre contraction.
+Some kernels have compiled implementations next to the JAX one.
+
+* CPU (``jht._native``, built from ``native/``, package ``jaxht-native``): the Legendre
+  contraction and the ring stage (per-ring FFTs and assembly) of the on-grid transforms
+  (``synthesis``, ``adjoint_synthesis`` and everything built on them), the Legendre
+  contraction and the grid stage (theta and phi passes) of the off-grid transforms, and the
+  off-grid stencil read and its transpose (``synthesis_general``,
+  ``adjoint_synthesis_general``, ``grid_to_points``, ``points_to_grid`` and their real-DOF
+  wrappers).
+* CUDA (``jht._native_cuda``, built from ``native/cuda/``, packages ``jaxht-native-cuda12`` /
+  ``-cuda13``): the Legendre contraction of the on-grid and off-grid transforms and the
+  on-grid ring stage. The off-grid grid stage and stencil run the JAX implementation on GPU.
+
+:func:`set_backend` chooses between the native kernels and the JAX implementation; which
+platform a program runs on is JAX's device placement, and each platform runs its own kernels.
 """
 
 from __future__ import annotations
@@ -20,14 +26,16 @@ _BACKEND = "auto"
 
 
 def set_backend(backend: str) -> None:
-    """Select the implementation of kernels that have a native CPU version.
+    """Select the implementation of kernels that have a native version.
 
-    * ``"auto"`` (default) -- the native kernels on CPU when they are installed and
-      support the call (float64 / complex128 data, first derivatives with respect to the
-      points), the JAX implementation otherwise. The native Legendre contraction
-      recomputes the recursion and ignores stored tables (``tables=``);
+    * ``"auto"`` (default) -- the native kernels of the platform a program runs on (CPU or
+      CUDA) where they are installed and support the call (float64 / complex128 data, first
+      derivatives with respect to the points), the JAX implementation otherwise. The native
+      Legendre contractions recompute the recursion and ignore stored tables (``tables=``);
     * ``"jax"`` -- always the JAX implementation;
-    * ``"native"`` -- the native kernels on CPU, raising where they do not apply.
+    * ``"native"`` -- as ``"auto"``, but raising on CPU where the CPU kernels do not apply.
+      On a GPU, stages without CUDA kernels (the off-grid grid stage and stencil) run the
+      JAX implementation.
 
     The two agree to rounding (~1e-14 relative). Process-global, like
     :func:`jht.set_azimuth_fft_mode`, and read when a transform is traced: set it before
@@ -37,7 +45,7 @@ def set_backend(backend: str) -> None:
         raise ValueError(f"unknown backend {backend!r}; expected one of {_LEGAL}")
     if backend == "native":
         native = _native_module()
-        if native is None or not native.available():
+        if native is None or not (native.available() or _cuda_available()):
             raise RuntimeError(f"the native kernels are unavailable: {_why()}")
     global _BACKEND
     _BACKEND = backend

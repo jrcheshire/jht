@@ -569,17 +569,22 @@ _warned_tables_unused: list[bool] = []
 
 def _native_for(what: str, tables: Any) -> bool:
     """Whether the transform's Legendre contraction runs natively (:mod:`jht._backend`); warns
-    once per process when stored ``tables`` go unused (native on a CPU default device)."""
+    once per process when stored ``tables`` go unused (the default device's native kernels run
+    the contraction: CPU, or CUDA)."""
     native = _backend.use_native_legendre(what)
-    if (native and tables is not None and _backend.default_platform() == "cpu"
-            and not _warned_tables_unused):
-        _warned_tables_unused.append(True)
-        warnings.warn(
-            "jht: the native CPU Legendre contraction recomputes the recursion and does not "
-            "read stored tables (tables=); they are used only by the JAX implementation "
-            '(jht.set_backend("jax"), or off CPU).',
-            stacklevel=3,
-        )
+    if native and tables is not None and not _warned_tables_unused:
+        platform = _backend.default_platform()
+        from . import _native, _native_cuda
+
+        if (platform == "cpu" and _native.available()) or (
+                platform == "gpu" and _native_cuda.covers("legendre_synth", 0)):
+            _warned_tables_unused.append(True)
+            warnings.warn(
+                "jht: the native Legendre contraction recomputes the recursion and does not "
+                "read stored tables (tables=); they are used only by the JAX implementation "
+                '(jht.set_backend("jax")).',
+                stacklevel=3,
+            )
     return native
 
 
