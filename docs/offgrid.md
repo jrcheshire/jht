@@ -20,9 +20,9 @@ alm   = jht.adjoint_synthesis_general(field, loc, *, spin, lmax, epsilon=1e-10)
 - `alm` — healpy m-major triangular packing: `(alm_size(lmax),)` for `spin=0`,
   `(2, alm_size(lmax))` (E, B) for `spin>0`.
 - `loc` — `(npts, 2)`, `loc[:,0]=θ ∈ [0,π]`, `loc[:,1]=φ` (any real; periodic). θ may
-  exceed the interval by up to one oversampled grid cell (`2π/nk`, rounding at the poles);
-  further out, a concrete `loc` raises `ValueError` and a traced one makes the whole output
-  NaN.
+  exceed the interval by the grid's margin, θ in `(−2·2π/nk, π + 2π/nk]` (`2π/nk` the
+  oversampled grid cell; rounding at the poles); further out, a concrete `loc` raises
+  `ValueError` and a traced one makes the whole output NaN.
 - `spin` — `0, 1, 2, 3`. spin-0 returns `(npts,)`; spin>0 returns `(2, npts)`
   (the two real field components, e.g. Q, U for spin-2).
 - `epsilon` — NUFFT accuracy (default `1e-10`, ducc's production setting).
@@ -35,7 +35,8 @@ orientation rotation stays on the caller's side, as in ducc).
 
 The transform splits at the NUFFT's σ-oversampled grid (`jht.offgrid_grid_shape(lmax,
 epsilon)` = `(nr, nm)`: `nm` φ samples by `nr` θ rows covering `[0, π]` plus a margin of
-`W/2 + 1` rows past each pole; the NUFFT's internal grid, not a HEALPix map):
+`W/2 + 1` rows north of θ = 0 and `W/2` rows south of θ = π; the NUFFT's internal grid, not
+a HEALPix map):
 
 ```python
 pts  = jht.prepare_points(loc, lmax=lmax, epsilon=1e-10)  # host side, once per point set
@@ -58,7 +59,8 @@ alm  = jht.grid_to_sky(g, spin=spin, lmax=lmax)           # == adjoint_synthesis
   Groups hold up to `group_size` points (default 16); a cell with fewer uses the next
   power of two, so padding stays under 2× at any density. Nothing is assumed about the
   pointing. Prepare the points with the grid's `lmax` and `epsilon`: the grid shape is
-  checked, an `epsilon` mismatch is not.
+  checked, and it depends on `lmax` and the kernel width `W`, so an `epsilon` that selects
+  another kernel is caught (two that select the same kernel give the same grid).
 - **`loc` and the pointing gradient.** With `loc` passed, the kernel weights are
   recomputed at the prepared cells, and the result is differentiable in `loc` exactly as
   `synthesis_general` is. Every point must still lie in its prepared cell (motion within
@@ -171,9 +173,10 @@ stage's Legendre contraction (`docs/design.md`, "Native kernels").
   with the weights computed once per point. Pointing derivatives are accurate to
   rounding up to the support edge, where the kernel's derivative is singular.
 - Points are ordered by grid tile inside each call (a stable counting sort, ~24 B per
-  point while the call runs). The spread cuts the ordered points into chunks (32–256, set
-  by the point count and the grid), each writing the grid rows it owns directly and the few
-  rows past them into a private buffer added afterwards in chunk order: deterministic
+  point while the call runs). The spread cuts the ordered points into chunks (one per 4096
+  points, at most 32–256 depending on the grid), each writing the grid rows it owns
+  directly and the few rows past them into a private buffer added afterwards in chunk
+  order: deterministic
   (bitwise repeatable) and independent of the thread count. No `(Npts, W, W)` arrays are
   formed.
 - The grid stage (`jht._native_grid`) takes the Legendre kernel's output as it is (north
@@ -226,7 +229,7 @@ Both gradients are exact under JAX's **native autodiff** (no custom rule):
 | forward / adjoint | ducc0 `synthesis_general` | ~1.5e-11 (drop-in) |
 | grid stage (`sky_to_grid`, `grid_to_sky`) | full DFS torus, 2-D FFT (`tests/_offgrid_reference.py`), lmax 3–256 | ≤1e-13 (gate; ≤2.2e-15 measured) |
 | θ / φ passes, window | their transposes | ≤1e-14 (gate) |
-| θ beyond `[0, π]` | the reflected point within a cell of a pole; raise / NaN further out | ≤1e-9 |
+| θ beyond `[0, π]` | the reflected point within the margin past a pole; raise / NaN further out | ≤1e-9 |
 | adjoint identity | `⟨Sa,v⟩=⟨a,Sᵀv⟩_G` | ~1e-16 |
 | alm-VJP bridge | `G·conj(adjoint)` | ~1e-14 |
 | loc/pointing grad | analytic field derivative | ~1e-12 |

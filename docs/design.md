@@ -201,9 +201,10 @@ The contraction picks its branch per platform with `jax.lax.platform_dependent` 
 per platform whose kernels are loaded); the ring-stage primitives lower to the CPU kernels
 on CPU, the CUDA kernels on a CUDA GPU when installed, and the JAX ring stage elsewhere, so
 a CPU program never traces the ~nside-op JAX ring stage. Programs
-exported for several platforms lower on each. Each output element is written by one
-task: results are bitwise repeatable and independent of the thread count (XLA's CPU pool,
-capped by `JHT_NATIVE_THREADS`), and the same for a batch as for a loop, except that the
+exported for several platforms lower on each. In the CPU kernels each output element is
+written by one task: results are bitwise repeatable and independent of the thread count
+(XLA's CPU pool, capped by `JHT_NATIVE_THREADS`), and the same for a batch as for a loop
+(the CUDA kernels' repeatability: `docs/gpu.md`), except that the
 Legendre contraction may run one map fused and a batch buffered (`docs/performance.md`),
 whose spin-s adjoints agree to rounding (≤1e-13 of the largest output). Accuracy gates:
 `docs/accuracy.md`; speed: `docs/performance.md`.

@@ -162,3 +162,15 @@ def test_theta_outside_raises_or_poisons(theta):
     b = jax.jit(lambda u, x: offgrid.adjoint_synthesis_general(u, x, spin=2, lmax=LMAX))(
         jnp.asarray(v), jnp.asarray(loc))
     assert np.all(np.isnan(np.asarray(f))) and np.all(np.isnan(np.asarray(b)))
+
+
+def test_windowed_plan_has_no_torus_tables():
+    """The windowed plan's grid is built by the theta / phi passes: it holds no per-cell fill
+    tables (9 B per cell of the torus), and the periodic grid build refuses it."""
+    from jht import _nufft
+
+    plan = offgrid._prepare(8, 0, 1e-10).nplan
+    assert plan.window and plan.fill_src is None and plan.fill_mask is None
+    with pytest.raises(ValueError, match="windowed"):
+        _nufft._modes_to_grid(plan, jnp.zeros((plan.Nk, plan.Nm), jnp.complex128))
+    assert ref.torus_plan(8, 1e-10).fill_src is not None

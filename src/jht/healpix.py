@@ -223,8 +223,8 @@ def _prepare(
     # variants coexist) rather than silently returning a stale one.  Do NOT read the global inside
     # this cached body -- that is the ``jax_enable_x64`` hazard below (a global read here is
     # invisible to the key).  ``native``: the Legendre contraction and the ring stage run the native
-    # CPU kernels on CPU (``jht._native_legendre``, ``jht._native_ring``; other platforms keep the
-    # JAX implementation).
+    # kernels of the platform, CPU or CUDA, where loaded (``jht._native_legendre``,
+    # ``jht._native_ring``; other platforms keep the JAX implementation).
     if spin not in (0, 2):
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
     # lru_cache => each warning fires once per (nside, lmax, spin), not per call.
@@ -248,8 +248,10 @@ def _prepare(
     # (UnexpectedTracerError) when the returned closures run under a later trace. Same
     # cold-cache-under-trace hazard as in _ring_stage and _recursion._wigner_seed_np.
     gather, valid, pack = _tri_dense_maps(lmax)
-    # ring stage: native on CPU when ``native`` (fft_mode / cap_chunk then apply off CPU only)
-    ring = _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
+    # ring stage: with ``native`` the primitives of ``jht._native_ring``, which build the JAX
+    # ring stage (and its npix-sized index tables) only when lowered for a platform without
+    # kernels; fft_mode / cap_chunk apply to the JAX ring stage only
+    ring = None if native else _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
     rkw = dict(nside=nside, lmax=lmax, spin=spin, native=native, fft_mode=fft_mode,
                cap_chunk=cap_chunk)
     # the recursion runs on the north half + equator: rings 0..2*nside-1

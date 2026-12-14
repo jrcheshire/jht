@@ -13,7 +13,8 @@ points are first order: the derivative rule uses the kernel's derivative weights
 The derivative weights are accurate to rounding up to the support edge, where the
 kernel's derivative is singular.
 Under ``vmap`` over grids or values at fixed points, one kernel call handles the
-batch and computes the weights once per point; batched points loop. On CPU the primitives
+batch and computes the weights once per point; one grid at several point sets is one call
+over the concatenated points; batched data at batched points loops. On CPU the primitives
 run the kernels; elsewhere, compiled or eager, the JAX implementation (as do the other
 native primitives, through :func:`eager_rule` and per-platform lowerings). Callers choose
 them through :mod:`jht._backend`.
@@ -84,10 +85,20 @@ def _load() -> ctypes.CDLL | None:
     if path is None:
         why_unavailable = "not installed (pip install jaxht[native], or native/build.sh)"
         return None
-    lib = ctypes.cdll.LoadLibrary(str(path))
+    try:
+        lib = ctypes.cdll.LoadLibrary(str(path))
+    except OSError as e:
+        why_unavailable = f"failed to load {path}: {e}"
+        warnings.warn(f"jht: native kernels not used: {why_unavailable}", stacklevel=3)
+        return None
     check = getattr(lib, "jht_native_cpu_supported", None)
     if check is not None and not check():
         why_unavailable = "built for x86-64-v3 (AVX2, FMA), which this CPU lacks"
+        warnings.warn(f"jht: native kernels not used: {why_unavailable}", stacklevel=3)
+        return None
+    missing = [name for name in _TARGETS if not hasattr(lib, name)]
+    if missing:  # a library of another jht version (a stale development build)
+        why_unavailable = f"{path} lacks {', '.join(missing)}: rebuild it (native/build.sh)"
         warnings.warn(f"jht: native kernels not used: {why_unavailable}", stacklevel=3)
         return None
     for name in _TARGETS:
@@ -479,7 +490,9 @@ def _points(x, y):
 def read(plan: NufftPlan, g, x, y, order: int = 0):
     """Stencil read of the grid ``g`` ``(*batch, nr, nm)`` (float64 or complex128) at the
     points ``x, y`` ``(N,)``: ``(*batch, N)``. ``order`` 1 / 2: with the kernel's d/dx /
-    d/dy weights. On a windowed plan a point whose stencil leaves the window reads NaN."""
+    d/dy weights. On a windowed plan a point whose stencil leaves the window reads NaN in the
+    CPU kernel; the JAX implementation run on other platforms clamps its rows to the window
+    instead, so callers reject such points themselves (``_nufft.in_window``)."""
     _require()
     g = jnp.asarray(g)
     if g.shape[-2:] != (plan.nr, plan.nm):
@@ -489,7 +502,8 @@ def read(plan: NufftPlan, g, x, y, order: int = 0):
 
 def spread(plan: NufftPlan, vals, x, y, order: int = 0):
     """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nr, nm)`` grids. On a
-    windowed plan a point whose stencil leaves the window adds nothing."""
+    windowed plan a point whose stencil leaves the window adds nothing in the CPU kernel (on
+    other platforms it is clamped to the window, as in :func:`read`)."""
     _require()
     vals = jnp.asarray(vals)
     x, y = _points(x, y)

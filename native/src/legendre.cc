@@ -203,6 +203,8 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
                       int64_t spin, int64_t lmax) {
   const int64_t T = x.dimensions()[0], nm = ms.dimensions()[0], M = lmax + 1;
   if (spin < -3 || spin > 3) return ffi::Error::InvalidArgument("|spin| must be <= 3");
+  // column() writes its first row at l = max(m, |spin|)
+  if (lmax < std::abs(spin)) return ffi::Error::InvalidArgument("lmax must be >= |spin|");
   if (sign.dimensions()[0] != M || log_const.dimensions()[0] != M ||
       pow_cos.dimensions()[0] != M || pow_sin.dimensions()[0] != M)
     return ffi::Error::InvalidArgument("seed vectors must have lmax + 1 entries");

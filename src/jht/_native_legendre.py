@@ -66,6 +66,8 @@ def lambda_table(x, ms, spin: int, lmax: int) -> jax.Array:
         raise ValueError("x and ms must be 1-d")
     if abs(int(spin)) > 3:
         raise ValueError(f"|spin| must be <= 3, got {spin}")
+    if lmax < abs(int(spin)):
+        raise ValueError(f"lmax must be >= |spin|, got lmax={lmax}, spin={spin}")
     out = jax.ShapeDtypeStruct((ms.shape[0], lmax + 1, x.shape[0]), jnp.float64)
     return jax.ffi.ffi_call("jht_legendre_lambda", out)(
         x, ms, *_seed_args(spin, lmax), spin=np.int64(spin), lmax=np.int64(lmax))
@@ -242,7 +244,7 @@ def _on_native(native_fn, jax_fn, *args, kind: str, spin: int):
 
 
 def synth_eo(plan, x, alm_dense, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.synth_contract_eo`, native on CPU when ``native``."""
+    """:func:`jht._recursion.synth_contract_eo`, on the native kernels when ``native``."""
     if not native:
         return synth_contract_eo(plan, x, alm_dense, ell_block, lam)
     kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
@@ -253,7 +255,7 @@ def synth_eo(plan, x, alm_dense, ell_block="auto", lam=None, *, native=False):
 
 
 def adjoint_eo(plan, x, Vn, Vs, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.adjoint_contract_eo`, native on CPU when ``native``."""
+    """:func:`jht._recursion.adjoint_contract_eo`, on the native kernels when ``native``."""
     if not native:
         return adjoint_contract_eo(plan, x, Vn, Vs, ell_block, lam)
     kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
@@ -263,7 +265,7 @@ def adjoint_eo(plan, x, Vn, Vs, ell_block="auto", lam=None, *, native=False):
 
 
 def synth_ns(plan_p, plan_m, x, bp, bm, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.synth_contract_ns`, native on CPU when ``native``."""
+    """:func:`jht._recursion.synth_contract_ns`, on the native kernels when ``native``."""
     if not native:
         return synth_contract_ns(plan_p, plan_m, x, bp, bm, ell_block, lam)
     kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
@@ -283,7 +285,7 @@ def synth_ns(plan_p, plan_m, x, bp, bm, ell_block="auto", lam=None, *, native=Fa
 
 
 def adjoint_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.adjoint_contract_ns`, native on CPU when ``native``."""
+    """:func:`jht._recursion.adjoint_contract_ns`, on the native kernels when ``native``."""
     if not native:
         return adjoint_contract_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block, lam)
     kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))

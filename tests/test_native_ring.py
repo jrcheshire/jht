@@ -32,7 +32,7 @@ import pytest  # noqa: E402
 
 import jht  # noqa: E402
 from jht import _native  # noqa: E402
-from jht.healpix import RingInfo, _ring_stage, alm_size  # noqa: E402
+from jht.healpix import RingInfo, _prepare, _ring_stage, alm_size  # noqa: E402
 
 pytestmark = [pytest.mark.skipif(not _native.available(), reason="native kernels not built"),
               pytest.mark.usefixtures("cpu_device")]  # the kernels, also on a GPU host
@@ -253,6 +253,31 @@ def test_cpu_program_does_not_trace_the_jax_ring_stage():
         text = (str(jax.make_jaxpr(lambda a: jht.synthesis(a, 16, 23, 2))(a))
                 + str(jax.make_jaxpr(lambda m: jht.adjoint_synthesis(m, 16, 23, 2))(m)))
     assert "jht_native_ring" in text and " fft[" not in text  # the FFT op, not fft_mode=...
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_adjoint_takes_any_real_map_dtype(spin):
+    """A float32 or integer map goes through the native ring stage as float64, as under JAX."""
+    nside, lmax = 4, 6
+    rng = np.random.default_rng(31)
+    shape = (12 * nside**2,) if spin == 0 else (2, 12 * nside**2)
+    m = np.round(8 * rng.standard_normal(shape))  # integers: exact in every dtype below
+    with backend("native"):
+        want = np.asarray(jht.adjoint_synthesis(jnp.asarray(m), nside, lmax, spin))
+        for dtype in (np.float32, np.int64):
+            got = np.asarray(jht.adjoint_synthesis(jnp.asarray(m, dtype), nside, lmax, spin))
+            np.testing.assert_array_equal(got, want)
+
+
+def test_native_transform_builds_no_jax_ring_stage():
+    """The JAX ring stage and its npix-sized index tables are built only where it runs: not
+    when a transform is prepared on the native primitives."""
+    nside, lmax = 6, 8  # a size no other test prepares
+    before = _ring_stage.cache_info().misses
+    _prepare.__wrapped__(nside, lmax, 0, native=True)
+    assert _ring_stage.cache_info().misses == before
+    _prepare.__wrapped__(nside, lmax, 0, native=False)
+    assert _ring_stage.cache_info().misses == before + 1
 
 
 def test_lowering_for_other_platforms():

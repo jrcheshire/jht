@@ -62,8 +62,16 @@ def _native_module():
 
 
 def _why() -> str:
+    """Why the native kernels are unavailable: the CPU loader's reason and the CUDA loader's."""
     native = _native_module()
-    return "this JAX is too old for them" if native is None else native.why_unavailable
+    if native is None:
+        return "this JAX is too old for them"
+    try:
+        from . import _native_cuda
+    except (ImportError, AttributeError):
+        return native.why_unavailable
+    _native_cuda.available()
+    return f"CPU: {native.why_unavailable}; CUDA: {_native_cuda.why_unavailable}"
 
 
 def _cuda_available() -> bool:
@@ -82,12 +90,16 @@ def get_backend() -> str:
 def use_native(what: str, plan, data, *coords) -> bool:
     """Whether a kernel for ``plan`` (a NUFFT plan) on ``data`` at points ``coords`` takes
     the native CPU branch: a plan the kernels cover, float64 / complex128 data, float64
-    coordinates. Under ``"native"``, raises where it cannot (``what`` names the call)."""
+    coordinates. Under ``"native"``, raises where it cannot (``what`` names the call),
+    except on a GPU without the CPU kernels: the stencil has no CUDA kernels and runs the JAX
+    implementation there."""
     if _BACKEND == "jax":
         return False
     _native = _native_module()
     reason = None
     if _native is None or not _native.available():
+        if _cuda_available() and default_platform() == "gpu":
+            return False
         reason = f"are unavailable ({_why()})"
     elif not _native.supports(plan):
         reason = f"do not cover stencil width {plan.W} on a {plan.nk} x {plan.nm} grid"

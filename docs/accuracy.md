@@ -50,11 +50,11 @@ weighted result matches/beats healpy's ring-weighted `map2alm`.
 | Adjoint, spin 0 / 2 | `⟨Sa,v⟩ = ⟨a,Sᵀv⟩`; `== (Npix/4π)·map2alm(iter=0)` | 1e-16 / 3–4e-14 | ≤1e-10 |
 | Native contraction | vs the JAX contraction, θ ≥ 0.03 from the poles to ℓ 1000, θ ≥ 0.05 to ℓ 4000 (`tests/test_native_legendre.py`) | within the gate | ≤1e-12 |
 | Native recursion toward the poles | worst error vs 50-digit values, θ 1e-6–0.5, ℓ ≤ 4000, relative to the JAX recursion's | within ~20% (`DISCREPANCIES.md`) | ≤2× |
-| Native ring stage | vs the JAX ring stage, nside 1–512, lmax up to 3·nside (`tests/test_native_ring.py`) | ≤1.5e-14 | ≤1e-12 |
+| Native ring stage | vs the JAX ring stage, lmax up to 3·nside: gated at nside 1–32 (`tests/test_native_ring.py`), measured to nside 512 | ≤1.5e-14 | ≤1e-12 |
 | Native ring-stage transposes | transpose identities in JAX's pairing `Re Σ x·y` | ≤1.2e-16 | ≤1e-14 |
 | Native transforms | every healpy / ducc0 gate above, on both backends (`pixi run test-fast`, `test-fast-jax`) | as above | as above |
 | CUDA contraction | vs the JAX contraction on the same GPU, spin 0–3, synthesis / adjoint, the native gates' geometries plus orders that enter the floating-point range and grow to significance (`tests/test_cuda_legendre.py`) | ≤4.0e-13 / ≤1.8e-13 | ≤1e-12 |
-| CUDA contraction vs CPU kernels | same cases, against the native CPU contraction | ≤2.2e-13 | ≤1e-12 |
+| CUDA contraction vs CPU kernels | against the native CPU contraction: gated on the native gates' eight HEALPix / Clenshaw-Curtis geometries (lmax ≤ 47), measured on every case above (`scripts/cuda_gate_errors.py`) | ≤2.2e-13 | ≤1e-12 |
 | CUDA contraction transpose | `⟨Sc, V⟩ = ⟨c, SᵀV⟩` | ≤9.7e-17 | ≤1e-14 |
 | CUDA recursion toward the poles | as the native row above, the CUDA recursion | within the gate | ≤2× |
 | CUDA ring stage | vs the JAX ring stage, nside 1–256, lmax up to 3·nside (`tests/test_cuda_ring.py`); vs the CPU kernels | ≤8.5e-15; ≤7.7e-16 | ≤1e-12 |

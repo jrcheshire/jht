@@ -1,8 +1,9 @@
 """Native CUDA kernels (``native/cuda/``) through the XLA FFI: loader and coverage.
 
-The library registers its handlers under the CPU library's target names
-(``jht_legendre_synth`` etc.) for the CUDA platform, so the native primitives' implementations
-are shared and the platform being compiled for picks the handler. It is found as
+The library registers its Legendre handlers under the CPU library's target names
+(``jht_legendre_synth`` etc.) for the CUDA platform, so those primitives' implementations are
+shared and the platform being compiled for picks the handler; the ring stage's pre / post
+kernels have targets of their own (``jht_ring_pre_synth`` etc.). It is found as
 ``$JHT_NATIVE_CUDA_LIB``, the installed ``jht_native_cuda`` package (pinned to jht's version),
 or ``native/build/libjht_native_cuda.so`` of a source checkout (``native/cuda/build.sh``), and
 loaded only when JAX has a CUDA backend.
@@ -87,6 +88,11 @@ def _load() -> bool:
         rt = lib.jht_cuda_runtime_version()
         why_unavailable = (f"built for CUDA {rt // 1000}.{rt % 1000 // 10}, newer than this "
                            "NVIDIA driver supports")
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
+    missing = [symbol for symbol, _ in _TARGETS if not hasattr(lib, symbol)]
+    if missing:  # a library of another jht version (a stale development build)
+        why_unavailable = f"{path} lacks {', '.join(missing)}: rebuild it (native/cuda/build.sh)"
         warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
         return False
     for symbol, target in _TARGETS:

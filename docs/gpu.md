@@ -66,11 +66,12 @@ that the driver supports its CUDA major version. `jht.set_backend` applies on GP
 kernels at the native tolerances (`docs/accuracy.md`: contraction ≤1e-12, ring stage
 ≤1e-12, transposes ≤1e-14, recursion toward the poles within 2× the JAX recursion's error
 against 50-digit values), and through every healpy / ducc0 gate of the on-grid and off-grid
-transforms on GPU (`tests/test_cuda_legendre.py`, `tests/test_cuda_ring.py`). The synthesis
-is bitwise repeatable and the same for a batch as for each map alone. The adjoint splits
-the rings of an order m over several thread blocks when there are few orders, adding their
-sums with atomics: repeated calls then agree to rounding (≤1e-13 of the largest output),
-not bitwise.
+transforms on GPU (`tests/test_cuda_legendre.py`, `tests/test_cuda_ring.py`). The
+contraction's synthesis is bitwise repeatable and the same for a batch as for each map
+alone; through the ring stage's FFTs a batch and a single map agree to rounding (gated at
+1e-14). The contraction's adjoint splits the rings of an order m over several thread blocks
+when there are few orders, adding their sums with atomics: repeated calls then agree to
+rounding (≤1e-13 of the largest output), not bitwise.
 
 **Speed** (float64, ms; the CUDA kernels on a GH200 / jht's JAX implementation on the
 same GPU / jht's native CPU kernels on a 32-core AMD Zen 5; lmax = 1.5 nside − 1;

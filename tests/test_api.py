@@ -157,3 +157,36 @@ def test_native_refuses_other_jaxht_native_version(monkeypatch):
     monkeypatch.delenv("JHT_NATIVE_LIB", raising=False)
     with pytest.raises(RuntimeError, match="does not match"):
         _native._library_path()
+
+
+def test_native_unloadable_library_falls_back(monkeypatch):
+    """A native library that cannot be loaded is reported and not used; it does not raise."""
+    import pytest
+
+    from jht import _native
+
+    monkeypatch.setenv("JHT_NATIVE_LIB", "/nonexistent/libjht_native.so")
+    monkeypatch.setattr(_native, "why_unavailable", _native.why_unavailable)  # restored after
+    with pytest.warns(UserWarning, match="failed to load"):
+        assert _native._load() is None
+    assert "failed to load" in _native.why_unavailable
+
+
+def test_native_backend_on_a_cuda_only_install(monkeypatch):
+    """With the CUDA kernels alone, under "native" the off-grid stencil (no CUDA kernels) runs
+    the JAX implementation on a GPU and raises on CPU."""
+    import pytest
+
+    from jht import _backend, _native, offgrid
+
+    monkeypatch.setattr(_native, "available", lambda: False)
+    monkeypatch.setattr(_native, "why_unavailable", "not installed")
+    monkeypatch.setattr(_backend, "_cuda_available", lambda: True)
+    monkeypatch.setattr(_backend, "_BACKEND", "native")
+    plan = offgrid._prepare(8, 0, 1e-10).nplan
+    g, x = jnp.zeros((plan.nr, plan.nm)), jnp.zeros(3)
+    monkeypatch.setattr(_backend, "default_platform", lambda: "gpu")
+    assert _backend.use_native("the off-grid read", plan, g, x, x) is False
+    monkeypatch.setattr(_backend, "default_platform", lambda: "cpu")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _backend.use_native("the off-grid read", plan, g, x, x)

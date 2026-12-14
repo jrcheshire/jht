@@ -121,8 +121,9 @@ class NufftPlan(NamedTuple):
     corr_m: np.ndarray  # (Nm,)
     kbins: np.ndarray  # (Nk,)  centered modes mod nk
     mbins: np.ndarray  # (Nm,)  centered modes mod nm
-    fill_src: np.ndarray  # (nk*nm,) gather index: oversampled cell -> source mode in c.ravel()
-    fill_mask: np.ndarray  # (nk*nm,) True where a centered mode lands on this cell
+    # periodic plans only (None on a windowed plan, whose grid _modes_to_grid does not build):
+    fill_src: np.ndarray | None  # (nk*nm,) gather index: oversampled cell -> source mode in c.ravel()
+    fill_mask: np.ndarray | None  # (nk*nm,) True where a centered mode lands on this cell
     window: bool  # rows k0 .. k0 + nr - 1 of the k period, unwrapped
     k0: int  # first stored row (0 for the periodic grid)
     nr: int  # stored rows (nk for the periodic grid)
@@ -142,18 +143,23 @@ def nufft_plan(Nk: int, Nm: int, eps: float, window: bool = False) -> NufftPlan:
     # the off-grid forward (scripts/profile_offgrid_forward.py).  Centered modes
     # at sigma>=2 are collision-free in the oversampled grid, so the gather reproduces the
     # scatter exactly (asserted below).
-    dest = (kbins[:, None] * nm + mbins[None, :]).ravel()
-    if np.unique(dest).size != Nk * Nm:
-        raise ValueError("NUFFT grid-build indices collide; gather build invalid")
-    flat = np.full(nk * nm, -1, dtype=np.int64)
-    flat[dest] = np.arange(Nk * Nm)
+    # A windowed plan's grid is built by the off-grid theta / phi passes, never by
+    # _modes_to_grid: it carries no fill tables (9 B per cell of the nk x nm torus).
+    fill_src = fill_mask = None
+    if not window:
+        dest = (kbins[:, None] * nm + mbins[None, :]).ravel()
+        if np.unique(dest).size != Nk * Nm:
+            raise ValueError("NUFFT grid-build indices collide; gather build invalid")
+        flat = np.full(nk * nm, -1, dtype=np.int64)
+        flat[dest] = np.arange(Nk * Nm)
+        fill_src, fill_mask = np.where(flat >= 0, flat, 0), flat >= 0
     k0, nr = (-(W // 2) - 1, nk // 2 + W + 2) if window else (0, nk)
     return NufftPlan(
         Nk, Nm, nk, nm, W, bk, bm,
         _correction(Nk, nk, W, bk),
         _correction(Nm, nm, W, bm),
         kbins, mbins,
-        np.where(flat >= 0, flat, 0), flat >= 0, bool(window), k0, nr,
+        fill_src, fill_mask, bool(window), k0, nr,
     )
 
 
@@ -213,6 +219,8 @@ def _modes_to_grid(plan: NufftPlan, coeffs):
     grid and inverse-FFTs (unnormalized): ``g[a, b] = sum_{k,m} c[k,m] e^{2 pi i (ka/nk + mb/nm)}``
     with ``c = coeffs / corr``.  Hermitian adjoint: :func:`_grid_to_modes`.
     """
+    if plan.fill_src is None:
+        raise ValueError("_modes_to_grid builds the periodic grid: the plan is windowed")
     ck, cm = jnp.asarray(plan.corr_k), jnp.asarray(plan.corr_m)
     c = coeffs / ck[:, None] / cm[None, :]
     # Build the oversampled grid by a GATHER (the inverse fill index lives in the plan),

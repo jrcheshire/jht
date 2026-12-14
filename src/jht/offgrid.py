@@ -343,8 +343,9 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
         healpy-packed coefficients: ``(alm_size(lmax),)`` for ``spin=0``;
         ``(2, alm_size(lmax))`` (E, B) for ``spin=2``.
     loc : real array ``(npts, 2)``
-        ``loc[:,0] = theta``, the colatitude in ``[0, pi]`` (a margin of one oversampled
-        grid cell, ``2 pi / nk``, is accepted beyond each pole); ``loc[:,1] = phi``, any
+        ``loc[:,0] = theta``, the colatitude in ``[0, pi]`` (the grid's margin is accepted
+        beyond each pole: theta in ``(-2 dk, pi + dk]``, ``dk = 2 pi / nk`` the oversampled
+        grid cell); ``loc[:,1] = phi``, any
         real (periodic).  A theta outside raises ``ValueError`` when ``loc`` is concrete
         and makes the whole output NaN under a trace.
     spin : int
@@ -429,7 +430,7 @@ def _theta_ok(plan: NufftPlan, theta):
     if not concrete:
         raise ValueError(
             f"{int(np.sum(~np.asarray(inside)))} of {theta.shape[0]} points have theta "
-            "outside [0, pi] (by more than one grid cell)"
+            "outside [0, pi] (beyond the grid's margin)"
         )
     return None
 
@@ -580,9 +581,10 @@ def grid_to_points(grid, points: PreparedPoints, loc=None, *, spin: int = 0):
     """Evaluate a :func:`sky_to_grid` grid at a prepared point set.
 
     The points must be prepared with the grid's ``lmax`` and ``epsilon``: the grid shape
-    is checked, but it depends on ``lmax`` only, so an ``epsilon`` mismatch is not
-    detected.  ``loc`` must be the positions the points were prepared from (or points still in
-    the same NUFFT grid cells); the result is differentiable in it.  ``loc=None`` uses
+    is checked, and it depends on ``lmax`` and the kernel width, so an ``epsilon`` that
+    selects another kernel is detected.  ``loc`` must be the positions the points were
+    prepared from (or points still in the same NUFFT grid cells); the result is
+    differentiable in it.  ``loc=None`` uses
     stored weights (``prepare_points(..., store_weights=True)``).  A point outside its
     prepared cell raises when ``loc`` is concrete and turns the whole output into NaN
     under a trace.  Returns ``(npts,)`` for ``spin=0`` or ``(2, npts)`` otherwise, as

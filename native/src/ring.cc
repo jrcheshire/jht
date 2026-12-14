@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #define POCKETFFT_NO_MULTITHREADING
@@ -92,13 +93,14 @@ std::vector<const LengthPlan*> plans_for(int64_t nside, bool real) {
   for (int64_t i = 1; i <= nside; ++i) {
     const int64_t N = 4 * i;
     auto& p = g_plans[N];
-    if (!p) {
-      p = std::make_unique<LengthPlan>();
-      p->tw.resize(N);
+    if (!p) {  // published only once complete: an allocation failure leaves no partial entry
+      auto fresh = std::make_unique<LengthPlan>();
+      fresh->tw.resize(N);
       for (int64_t k = 0; k < N; ++k) {
         const double a = kPi * static_cast<double>(k) / static_cast<double>(N);
-        p->tw[k] = cplx(std::cos(a), std::sin(a));
+        fresh->tw[k] = cplx(std::cos(a), std::sin(a));
       }
+      p = std::move(fresh);
     }
     if (real && !p->r) p->r = std::make_unique<pocketfft_r<double>>(N);
     if (!real && !p->c) p->c = std::make_unique<pocketfft_c<double>>(N);
