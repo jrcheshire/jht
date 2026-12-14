@@ -1,13 +1,9 @@
-"""Spin-2 floor gate: the spin-2 HEALPix inverse.
+"""Spin-2 inverse floor: ``jht.analysis`` (bare and Jacobi-iterated) on single modes.
 
-Exercises the committed ``jht.analysis`` (bare + Jacobi) on the single
-modes where s2fft's spin-2 inverse fails (l0=8, m<l0 errors of 28-35%). jht must
-instead sit at the HEALPix ~1e-3 floor (no m<l defect) and iterate toward machine
-precision on band-limited input.
-
-Small ``nside`` keeps the eager reference transforms fast; the precise floor across
-l is characterized in ``scripts/exploratory/spin2_floor.py`` and
-``docs/accuracy.md`` (bare ~2-3e-3 at nside=32, both spins).
+At l0 = 8 the modes with m < l0 are where a known spin-2 inverse defect appears (s2fft:
+28-35% error). jht must sit at the HEALPix bare floor there, match the spin-0 floor, and
+iterate toward machine precision on band-limited input. Small ``nside`` keeps the eager
+transforms fast; the full-sky floors are in ``docs/validation.md``.
 """
 
 from __future__ import annotations
@@ -23,9 +19,8 @@ from jht.healpix import alm_column_base, alm_size, synthesis  # noqa: E402
 
 NSIDE, LMAX, L0 = 8, 12, 8  # l0=8 is below the l <= 1.5*nside = 18 ceiling
 
-# s2fft's recorded m<l0 error at l0=8 was 28-35%; jht must instead sit at the
-# HEALPix floor.  (At this coarse nside the floor is ~3e-3 -> ~100x better;
-# finer grids widen the gap further -- see docs/accuracy.md.)
+# s2fft's spin-2 inverse error on the m < l0 modes at l0 = 8 (28-35%); the HEALPix bare
+# floor at this nside is ~3e-3.
 S2FFT_DEFECT_L0_8 = 0.28
 
 
@@ -45,7 +40,7 @@ def _roundtrip(m0, spin, niter, channel=0):
 
 
 def test_spin2_inverse_has_no_s2fft_defect():
-    """Bare round-trip across m at l0=8 stays at the floor -- no m<l blowup."""
+    """The bare round trip at l0 = 8 stays at the floor for m < l0 and m = l0."""
     errs = [_roundtrip(m0, 2, 0) for m0 in (0, 4, 8)]  # m<l0 and the sectoral m=l0
     assert max(errs) < 1e-2  # at the HEALPix floor, not s2fft's 0.28-0.35
     assert max(errs) < 0.1 * S2FFT_DEFECT_L0_8  # cleanly below the s2fft defect band
