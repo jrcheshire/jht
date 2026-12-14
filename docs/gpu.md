@@ -1,43 +1,100 @@
-# GPU (CUDA) — environment, accuracy, harness
+# GPU (CUDA) — environment, kernels, accuracy, harness
 
-jht is pure JAX, so every transform (on-grid, `analysis`, off-grid, masked) runs on a
-CUDA GPU with no code change: the static recursion plan is host-side NumPy, and the
-jitted contraction and ring FFTs run on JAX's default device.
+Every transform (on-grid, `analysis`, off-grid, masked) runs on a CUDA GPU with no code
+change: the static recursion plan is host-side NumPy, and the jitted program runs on JAX's
+default device. With the optional native CUDA kernels installed (below), the Legendre
+contraction and the on-grid ring stage run as compiled kernels; without them, as jht's
+JAX implementation.
 
-## The `gpu` pixi environment
+## The `gpu` and `gpu13` pixi environments
 
-conda-forge `jaxlib` defaults to a CPU build; the CUDA build lives in a dedicated pixi
-environment (`pyproject.toml`):
+conda-forge `jaxlib` defaults to a CPU build; the CUDA builds live in two pixi
+environments (`pyproject.toml`): `gpu` (CUDA 12.9, driver ≥ 525) and `gpu13` (CUDA 13,
+driver ≥ 580). Each has the CUDA `jaxlib`, the compiler for the native CUDA kernels
+(`cuda-nvcc`, the static CUDA runtime) and the validation oracles (healpy, ducc0), on
+linux-64 and linux-aarch64 (x86 NVIDIA nodes, Grace Hopper / Grace Blackwell), with
+Python 3.13 (conda-forge ships the CUDA `jaxlib` for py312 / py313). The environments
+declare a CUDA driver and compute capability ≥ 8.0, which conda-forge's cuDNN requires.
 
-```toml
-[tool.pixi.feature.gpu]
-platforms = ["linux-64", "linux-aarch64"]  # no CUDA on osx-arm64
-[tool.pixi.feature.gpu.system-requirements]
-cuda = "12"
-[tool.pixi.feature.gpu.dependencies]
-python = "3.13.*"                        # conda-forge CUDA jaxlib is py312/py313, not py314
-jaxlib = { build = "cuda*" }
-cuda-version = ">=12.9,<13"
-[tool.pixi.environments]
-gpu = { features = ["gpu"] }
-```
-
-- linux-64 and linux-aarch64 (x86 NVIDIA nodes, Grace Hopper / Grace Blackwell).
-- Python 3.13, because conda-forge ships the CUDA `jaxlib` for py312/py313 only. The
-  default CPU env uses 3.14; numerics are identical.
-- The env includes the CUDA 12.9 runtime and the validation oracles (healpy, ducc0), so
-  the gated suite runs there too. The driver only needs to be forward-compatible with
-  CUDA 12.9.
-
-The lock solves for all platforms from any machine. To install on a cluster from a
-node without a GPU, mock the CUDA driver for the solve; the real driver is detected at
-run time:
+The lock solves for all platforms from any machine. To install on a cluster from a node
+without a GPU, mock the driver and the compute capability for the solve; the real ones are
+detected at run time:
 
 ```bash
-CONDA_OVERRIDE_CUDA=12.9 pixi install -e gpu      # once, on any networked node
+CONDA_OVERRIDE_CUDA=12.9 CONDA_OVERRIDE_CUDA_ARCH=8.6 pixi install -e gpu   # once
+pixi run --frozen -e gpu build-native-cuda      # the native CUDA kernels (optional)
 pixi run --frozen -e gpu python scripts/gpu_check.py
-pixi run --frozen -e gpu test                     # full suite incl. the GPU parity gate
+pixi run --frozen -e gpu test                   # full suite incl. the GPU gates
 ```
+
+`gpu13` the same with `CONDA_OVERRIDE_CUDA=13.0` and `-e gpu13`.
+
+## Native CUDA kernels
+
+Compiled kernels (CUDA C++ through the XLA FFI, `native/cuda/`) for the parts of the
+transforms that dominate GPU time in the JAX implementation:
+
+- **Legendre contraction** (`native/cuda/legendre.cu`): the half-grid contraction of the
+  on-grid transforms (spin 0, ±2) and of the off-grid harmonic stage (spins 0–3), synthesis
+  and adjoint. The recursion is that of the native CPU kernels (`docs/design.md`); one
+  thread follows one ring through every ℓ with its recursion state and sums in registers,
+  so nothing per ℓ goes through device memory but the recurrence coefficients, staged in
+  shared memory 32 ℓ at a time. Spin s runs the +s and −s recursions in one thread. A
+  batch shares the recursion: synthesis in tiles of up to 4 maps, the adjoint up to 4
+  (spin 0) or 2 (spin s), each thread of the adjoint summing 4 rings before the sum across
+  a warp (`$JHT_CUDA_ADJOINT = "BT,R"` selects another variant).
+- **Ring stage** (`native/cuda/ring.cu`): north / south assembly, the exact azimuth phase
+  and the m-fold in one kernel, the per-ring FFTs by XLA, the pixel layout in a second
+  kernel. Belt rings (one length) take one batched FFT; the polar-cap rings go through
+  Bluestein (chirp-z) convolutions at ~log₂ nside common lengths, so the FFTs are
+  O(log nside) batched calls instead of one per ring length. Chirp arguments are reduced
+  exactly (n² mod 2N, in integers).
+
+The off-grid grid stage and the stencil read / spread run the JAX implementation on GPU
+under every backend setting.
+
+Install with `pip install "jaxht[cuda12]"` or `"jaxht[cuda13]"`, matching your JAX's CUDA
+major version; each pins `jaxht-native-cuda12` / `-cuda13` to jaxht's version. The CUDA
+runtime is linked statically (only the driver is needed); native code for compute
+capability 8.6, 9.0 and 10.0, PTX beyond. From a checkout: `pixi run -e gpu
+build-native-cuda` writes `native/build/libjht_native_cuda.so`, which jht finds there or at
+`$JHT_NATIVE_CUDA_LIB`. jht loads the library when JAX has a CUDA backend, after checking
+that the driver supports its CUDA major version. `jht.set_backend` applies on GPU as on CPU:
+`"auto"` and `"native"` use the CUDA kernels, `"jax"` never.
+
+**Accuracy.** Gated against the JAX implementation on the same GPU and against the CPU
+kernels at the native tolerances (`docs/accuracy.md`: contraction ≤1e-12, ring stage
+≤1e-12, transposes ≤1e-14, recursion toward the poles within 2× the JAX recursion's error
+against 50-digit values), and through every healpy / ducc0 gate of the on-grid and off-grid
+transforms on GPU (`tests/test_cuda_legendre.py`, `tests/test_cuda_ring.py`). The synthesis
+is bitwise repeatable and the same for a batch as for each map alone. The adjoint splits
+the rings of an order m over several thread blocks when there are few orders, adding their
+sums with atomics: repeated calls then agree to rounding (≤1e-13 of the largest output),
+not bitwise.
+
+**Speed** (float64, ms; the CUDA kernels on a GH200 / jht's JAX implementation on the
+same GPU / jht's native CPU kernels on a 32-core AMD Zen 5; lmax = 1.5 nside − 1;
+`scripts/bench_cuda.py`):
+
+| one map | nside 256 | 512 | 1024 | 2048 |
+|---|---:|---:|---:|---:|
+| `synthesis`, spin 0 | 0.36 / 7.0 / 1.0 | 0.84 / 17.8 / 4.4 | 3.8 / 97 / 30 | 23 / 790 / 157 |
+| `synthesis`, spin 2 | 0.42 / 11.2 / 2.7 | 1.2 / 37 / 13.7 | 6.3 / 219 / 68 | 42 / 1958 / 391 |
+| `adjoint_synthesis`, spin 0 | 0.38 / 6.4 / 1.1 | 0.99 / 18.8 / 7.6 | 4.8 / 95 / 35 | 31 / 765 / 193 |
+| `adjoint_synthesis`, spin 2 | 0.47 / 10.7 / 2.3 | 1.6 / 38 / 16.7 | 8.9 / 216 / 72 | 62 / 1878 / 410 |
+
+| batch of 8 maps | nside 256 | 512 | 1024 | 2048 |
+|---|---:|---:|---:|---:|
+| `synthesis`, spin 0 | 0.92 / 8.3 / 9.1 | 3.4 / 29 / 37 | 17 / 164 / 172 | 102 / 1944 / 997 |
+| `synthesis`, spin 2 | 1.4 / 12.0 / 20 | 6.3 / 55 / 93 | 37 / 384 / 421 | 247 / 6251 / 2589 |
+| `adjoint_synthesis`, spin 0 | 0.98 / 6.4 / 10.8 | 4.1 / 23.6 / 43 | 23 / 133 / 199 | 154 / 1522 / 1129 |
+| `adjoint_synthesis`, spin 2 | 1.6 / 11.5 / 19.8 | 8.1 / 49 / 95 | 52 / 325 / 550 | 374 / 4873 / 6966 |
+
+Off-grid at 10⁶ random points (CUDA kernels / JAX implementation, same GPU; the grid stage
+and stencil are JAX in both): `synthesis_general` at lmax 767 1.4 / 7.8 ms (spin 0) and
+2.2 / 12.7 ms (spin 2), at lmax 1535 3.2 / 51 and 5.4 / 103 ms; `adjoint_synthesis_general`
+at lmax 767 2.2 / 7.8 and 3.9 / 14.2 ms, at lmax 1535 4.9 / 51 and 9.7 / 106 ms. Peak device
+memory at nside 2048, batch 8: 19–27 GB, mostly the ring stage's padded Bluestein buffers.
 
 ## float64 must be enabled
 
@@ -53,8 +110,9 @@ jax.config.update("jax_enable_x64", True)
 ## Accuracy on CUDA
 
 Same contract as CPU (`docs/accuracy.md`). The GPU parity gate asserts GPU == CPU to
-~1e-12 in float64; it is the same XLA program. fp64 throughput depends on the card's
-fp64:fp32 ratio (throttled on consumer parts); correctness does not.
+~1e-12 in float64 (with the JAX implementation it is the same XLA program; with the native
+kernels, see "Native CUDA kernels" above). fp64 throughput depends on the card's fp64:fp32
+ratio (throttled on consumer parts); correctness does not.
 
 ## Harness
 
@@ -90,10 +148,10 @@ fp64:fp32 ratio (throttled on consumer parts); correctness does not.
   On a preemptible batch partition, set `XLA_PYTHON_CLIENT_PREALLOCATE=false` for
   honest per-point memory and log `nvidia-smi -L` to tie results to the card.
 
-## Measured performance
+## Measured performance of the JAX implementation
 
-A100 (whole card and 10–25 GB MIG slices) and V100-16GB, float64
-(`scripts/gpu_diagnostic.py`, `scripts/profile_adjoint.py`):
+Without the native CUDA kernels. A100 (whole card and 10–25 GB MIG slices) and V100-16GB,
+float64 (`scripts/gpu_diagnostic.py`, `scripts/profile_adjoint.py`):
 
 - **Parity:** GPU == CPU to 1e-14–1e-13 across nside 256–2048, spin 0/2.
 - **Synthesis:** 14–60× an 8-core CPU; fp64/fp32 ≈ 2.2× on these parts.

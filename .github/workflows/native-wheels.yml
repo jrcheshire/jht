@@ -1,9 +1,12 @@
 name: native-wheels
 
-# Build, test and publish jaxht-native (native/: the native CPU kernels) on a version
-# tag, alongside release.yml's jaxht. A manual run (workflow_dispatch) builds and tests
-# the wheels without publishing. Three wheel jobs (Linux x86-64, Linux aarch64 on an ARM
-# runner, macOS arm64) and an sdist; nothing runs on ordinary pushes.
+# Build, test and publish jaxht-native (native/: the native CPU kernels) and
+# jaxht-native-cuda12 / -cuda13 (native/cuda/: the CUDA kernels) on a version tag, alongside
+# release.yml's jaxht. A manual run (workflow_dispatch) builds and tests the wheels without
+# publishing. CPU: three wheel jobs (Linux x86-64, Linux aarch64 on an ARM runner, macOS
+# arm64) and an sdist. CUDA: wheels only (CUDA 12 and 13 x Linux x86-64 and aarch64), built
+# with NVIDIA's nvcc on the manylinux image; the runners have no GPU, so they are checked for
+# import only (the GPU gates run on GPU hosts, docs/gpu.md). Nothing runs on ordinary pushes.
 #
 # ONE-TIME PyPI SETUP before the first tag: on https://pypi.org -> your account ->
 # Publishing, add a pending trusted publisher with:
@@ -12,7 +15,10 @@ name: native-wheels
 #     Repository name:   jht
 #     Workflow name:     native-wheels.yml
 #     Environment name:  pypi
-# native/jht_native/__init__.py's __version__ must equal jaxht's (tests/test_api.py).
+# and for PyPI projects jaxht-native-cuda12 / jaxht-native-cuda13 the same with environment
+# names pypi-cuda12 / pypi-cuda13 (pending publishers must differ per project).
+# native/jht_native/__init__.py's and native/cuda/jht_native_cuda/__init__.py's __version__
+# must equal jaxht's (tests/test_api.py).
 
 on:
   push:
@@ -25,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,6 +42,45 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: native-wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  cuda-wheels:
+    name: CUDA ${{ matrix.cuda }} wheel (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        cuda: ["12", "13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Name the distribution for this CUDA major
+        run: sed -i 's/^name = "jaxht-native-cuda12"/name = "jaxht-native-cuda${{ matrix.cuda }}"/' native/cuda/pyproject.toml
+      - uses: pypa/cibuildwheel@v4.4.0
+        with:
+          package-dir: native/cuda
+          output-dir: wheelhouse
+        env:
+          CIBW_BUILD: cp313-manylinux_*
+          CIBW_ARCHS: native
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          # nvcc and the static CUDA runtime from NVIDIA's RHEL 8 repository (x86_64 / sbsa)
+          CIBW_BEFORE_ALL_LINUX: >
+            arch=$(uname -m); if [ "$arch" = aarch64 ]; then arch=sbsa; fi;
+            dnf install -y dnf-plugins-core &&
+            dnf config-manager --add-repo
+            https://developer.download.nvidia.com/compute/cuda/repos/rhel8/$arch/cuda-rhel8.repo &&
+            dnf install -y cuda-nvcc-${{ matrix.cuda == '12' && '12-9' || '13-0' }}
+            cuda-cudart-devel-${{ matrix.cuda == '12' && '12-9' || '13-0' }} &&
+            ln -sfn /usr/local/cuda-${{ matrix.cuda == '12' && '12.9' || '13.0' }} /usr/local/cuda
+          CIBW_ENVIRONMENT_LINUX: CUDACXX=/usr/local/cuda/bin/nvcc PATH=/usr/local/cuda/bin:$PATH
+          # auditwheel retags the wheel manylinux; the runtime is static, the driver comes from the host
+          CIBW_TEST_COMMAND: >
+            python -c "import jht_native_cuda as m, os; assert os.path.getsize(m.library_path()) > 0; print(m.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-cuda${{ matrix.cuda }}-wheel-${{ matrix.os }}
           path: wheelhouse/*.whl
 
   sdist:
@@ -54,8 +99,10 @@ jobs:
           name: native-sdist
           path: dist/
 
+  # One publish job per PyPI project, each in its own GitHub environment: PyPI's trusted
+  # publishers (and pending publishers, before a project's first upload) must differ per project.
   publish:
-    name: Publish to PyPI (Trusted Publishing)
+    name: Publish jaxht-native to PyPI (Trusted Publishing)
     needs: [wheels, sdist]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -67,7 +114,32 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
+          pattern: native-wheel-*
+          merge-multiple: true
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-sdist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-cuda:
+    name: Publish jaxht-native-cuda${{ matrix.cuda }} to PyPI (Trusted Publishing)
+    needs: [cuda-wheels]
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        cuda: ["12", "13"]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-cuda${{ matrix.cuda }}
+      url: https://pypi.org/project/jaxht-native-cuda${{ matrix.cuda }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-cuda${{ matrix.cuda }}-wheel-*
           merge-multiple: true
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1

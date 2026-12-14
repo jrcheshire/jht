@@ -148,7 +148,7 @@ The stencil read and its transpose, the per-point half of every off-grid transfo
 have a compiled CPU implementation (`native/src/offgrid.cc`, through the XLA FFI), as do
 the grid stage (`native/src/sphere_grid.cc`: from the Legendre output, the north / south
 assembly, the θ and φ passes and their transposes, multi-threaded) and the harmonic
-stage's Legendre contraction (`docs/design.md`, "Native CPU kernels").
+stage's Legendre contraction (`docs/design.md`, "Native kernels").
 `jht.set_backend` chooses between them and the JAX implementation:
 
 - `"auto"` (default): the native kernels on CPU when they are installed and cover the

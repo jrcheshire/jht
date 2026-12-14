@@ -132,8 +132,19 @@ def _horner(coef: np.ndarray, x: np.ndarray) -> np.ndarray:
 
 
 def _chebfit_mono(nodes: np.ndarray, f: np.ndarray, D: int) -> np.ndarray:
-    """Degree-``D`` Chebyshev fit of ``f`` at ``nodes``, as ``D + 1`` monomial coefficients."""
-    mono = np.polynomial.chebyshev.cheb2poly(np.polynomial.chebyshev.chebfit(nodes, f, D))
+    """Degree-``D`` Chebyshev fit of ``f`` at ``nodes``, as ``D + 1`` monomial coefficients.
+
+    ``nodes`` must be the ``n`` first-kind Chebyshev nodes ``cos(pi (k + 1/2) / n)``; the fit
+    is their discrete cosine transform truncated to degree ``D``, which by discrete
+    orthogonality is the least-squares fit at those nodes, computed with elementwise products
+    and sums (no LAPACK) so that it is the same on every platform."""
+    n = nodes.shape[0]
+    k = np.arange(n) + 0.5
+    if not np.allclose(nodes, np.cos(np.pi * k / n), rtol=0.0, atol=1e-15):
+        raise ValueError("_chebfit_mono needs first-kind Chebyshev nodes")
+    c = (2.0 / n) * np.sum(np.cos(np.pi * np.outer(np.arange(D + 1), k) / n) * f[None, :], axis=1)
+    c[0] *= 0.5
+    mono = np.polynomial.chebyshev.cheb2poly(c)
     out = np.zeros(D + 1)
     out[: mono.size] = mono  # cheb2poly drops trailing zeros
     return out
@@ -226,18 +237,39 @@ def _params(plan: NufftPlan) -> dict:
                 beta=float(plan.beta_k))
 
 
-def eager_rule(native_impl, jax_impl):
-    """Eager evaluation rule of a native primitive: ``native_impl`` (the FFI call) when the
-    first operand is on CPU, ``jax_impl`` otherwise, as the per-platform lowerings choose
-    under ``jit`` (the FFI targets are registered for CPU only)."""
+def eager_rule(native_impl, jax_impl, gpu_ok=None, gpu_impl=None):
+    """Eager evaluation rule of a native primitive, choosing as its per-platform lowerings do
+    under ``jit``: ``native_impl`` (the FFI call) when the first operand is on CPU and the CPU
+    kernels are loaded; on a GPU, ``gpu_impl`` (default ``native_impl``) when
+    ``gpu_ok(**params)`` (the CUDA kernels cover the call); ``jax_impl`` otherwise."""
 
     def impl(*args, **params):
         a = args[0]
         platform = (next(iter(a.devices())).platform if isinstance(a, jax.Array)
                     else _backend.default_platform())
-        return (native_impl if platform == "cpu" else jax_impl)(*args, **params)
+        if platform == "cpu" and available():
+            return native_impl(*args, **params)
+        if platform == "gpu" and gpu_ok is not None and gpu_ok(**params):
+            return (gpu_impl or native_impl)(*args, **params)
+        return jax_impl(*args, **params)
 
     return impl
+
+
+def platform_lowering(native_impl, jax_impl, ok):
+    """A lowering rule that lowers ``native_impl`` when ``ok(**params)`` holds at lowering
+    time (the kernels for this platform are loaded and cover the call), else ``jax_impl``."""
+
+    def lower(ctx, *args, **params):
+        fn = native_impl if ok(**params) else jax_impl
+        return mlir.lower_fun(fn, multiple_results=False)(ctx, *args, **params)
+
+    return lower
+
+
+def cpu_ok(**_) -> bool:
+    """``ok`` of :func:`platform_lowering` for the CPU kernels: the library is loaded."""
+    return available()
 
 
 def _ffi(kind: str, data, x, y, out_shape, *, nk, k0, window, W, nm, beta, order, **_):

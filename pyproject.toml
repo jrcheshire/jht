@@ -45,6 +45,8 @@ dependencies = [
 
 [project.optional-dependencies]
 native = ["jaxht-native==0.6.0"]   # native CPU kernels; pinned to this version (tests/test_api.py)
+cuda12 = ["jaxht-native-cuda12==0.6.0"]   # native CUDA kernels (with jax[cuda12]); pinned likewise
+cuda13 = ["jaxht-native-cuda13==0.6.0"]   # native CUDA kernels (with jax[cuda13]); pinned likewise
 validation = ["ducc0", "healpy"]   # oracles for parity tests only
 dev = ["pytest", "ruff", "mypy"]
 
@@ -74,6 +76,9 @@ platforms = [
   # the `gpu` env's platforms (below)
   { name = "linux-64-cuda", platform = "linux-64", cuda = { driver = "12", arch = "8.0" } },
   { name = "linux-aarch64-cuda", platform = "linux-aarch64", cuda = { driver = "12", arch = "8.0" } },
+  # the `gpu13` env's platforms (CUDA 13 driver)
+  { name = "linux-64-cuda13", platform = "linux-64", cuda = { driver = "13", arch = "8.0" } },
+  { name = "linux-aarch64-cuda13", platform = "linux-aarch64", cuda = { driver = "13", arch = "8.0" } },
 ]
 
 [tool.pixi.pypi-dependencies]
@@ -103,6 +108,7 @@ test-fast = { cmd = "pytest -m 'not slow' -n auto", env = { OMP_NUM_THREADS = "1
 # the fast subset on the JAX implementation only (JHT_TEST_BACKEND, tests/conftest.py)
 test-fast-jax = { cmd = "pytest -m 'not slow' -n auto", env = { OMP_NUM_THREADS = "1", JHT_TEST_BACKEND = "jax" } }
 build-native = "bash native/build.sh"  # native CPU kernels, development build
+build-native-cuda = "bash native/cuda/build.sh"  # native CUDA kernels (run in -e gpu / -e gpu13)
 lint = "ruff check"
 format = "ruff format"
 typecheck = "mypy src/jht"
@@ -118,7 +124,7 @@ typecheck = "mypy src/jht"
 [tool.pixi.feature.gpu]
 # CUDA 12 driver, compute capability >= 8.0 (A100; the RTX 3050 is 8.6, GH200 9.0):
 # conda-forge's cuDNN for jaxlib >= 0.12 requires a declared __cuda_arch
-platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
+platforms = ["osx-arm64", "linux-64-cuda", "linux-aarch64-cuda"]
 
 # the default (CPU) env's platforms: without this feature it would also take the CUDA ones
 [tool.pixi.feature.cpu]
@@ -126,12 +132,50 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [tool.pixi.feature.gpu.dependencies]
 python = "3.13.*"
-jaxlib = { build = "cuda*" }
+
+# CUDA jaxlib + the compiler for the native CUDA kernels (native/cuda/build.sh), per Linux
+# target. osx-arm64 is in the CUDA features' platforms (a plain CPU env there) only so that
+# `pixi lock` on macOS can build the editable jaxht's metadata: pixi needs one platform of each
+# env that runs on the locking machine.
+[tool.pixi.feature.gpu.target.linux-64.dependencies]
+jaxlib = { build = "cuda129*" }
 cuda-version = ">=12.9,<13"
+cuda-nvcc = "*"
+cuda-cudart-dev = "*"
+cuda-cudart-static = "*"
+
+[tool.pixi.feature.gpu.target.linux-aarch64.dependencies]
+jaxlib = { build = "cuda129*" }
+cuda-version = ">=12.9,<13"
+cuda-nvcc = "*"
+cuda-cudart-dev = "*"
+cuda-cudart-static = "*"
+
+# the same on CUDA 13 (driver >= 580): the jaxht-native-cuda13 build and its gates
+[tool.pixi.feature.gpu13]
+platforms = ["osx-arm64", "linux-64-cuda13", "linux-aarch64-cuda13"]
+
+[tool.pixi.feature.gpu13.dependencies]
+python = "3.13.*"
+
+[tool.pixi.feature.gpu13.target.linux-64.dependencies]
+jaxlib = { build = "cuda130*" }
+cuda-version = ">=13,<14"
+cuda-nvcc = "*"
+cuda-cudart-dev = "*"
+cuda-cudart-static = "*"
+
+[tool.pixi.feature.gpu13.target.linux-aarch64.dependencies]
+jaxlib = { build = "cuda130*" }
+cuda-version = ">=13,<14"
+cuda-nvcc = "*"
+cuda-cudart-dev = "*"
+cuda-cudart-static = "*"
 
 [tool.pixi.environments]
 default = { features = ["cpu"] }
 gpu = { features = ["gpu"] }
+gpu13 = { features = ["gpu13"] }
 
 [tool.ruff]
 line-length = 100

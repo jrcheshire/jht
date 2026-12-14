@@ -4,10 +4,12 @@ The ring stage sits between the half-grid Legendre contraction and the HEALPix m
 south assembly, the azimuth phase ``e^{i m phi0}``, folding m into each ring's length, the
 per-ring FFT and the pixel layout. :func:`ring_synth` / :func:`ring_adjoint` take the
 arguments and return the values of :func:`jht.healpix._ring_stage`'s ``synth`` / ``adj``;
-with ``native=True`` they bind the primitives below, which lower to the native kernels on CPU
-and to the JAX ring stage (at the given ``fft_mode`` / ``cap_chunk``) on other platforms. The
-JAX ring stage is then traced only when lowering for those platforms, so a CPU program does
-not pay its ~nside-op Python trace.
+with ``native=True`` they bind the primitives below, which lower to the native kernels on CPU,
+to the CUDA ring stage (``native/cuda/ring.cu``: two kernels around XLA FFTs, see
+:func:`_synth_cuda`) on a CUDA GPU where :mod:`jht._native_cuda` is loaded, and to the JAX
+ring stage (at the given ``fft_mode`` / ``cap_chunk``) elsewhere. The JAX ring stage is then
+traced only when lowering for those platforms, so a CPU program does not pay its ~nside-op
+Python trace.
 
 Two primitives carry the kernels. ``synth_p``: spectra ``(*batch, nch, 2, M, T)`` complex ->
 map ``(*batch, npix)`` (spin 0) or ``(*batch, 2, npix)`` (spin 2); ``adj_p``: map -> spectra.
@@ -34,7 +36,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from jax.interpreters import ad, batching, mlir
 
-from . import _native
+from . import _native, _native_cuda
 
 
 def _nch(spin: int) -> int:
@@ -82,6 +84,72 @@ def _adj_impl(m, *, nside, lmax, spin, fft_mode="unrolled", cap_chunk="auto"):
     return out.reshape(batch + out.shape[1:])
 
 
+def _cuda_buckets(nside: int) -> list[tuple[int, int]]:
+    """Polar-cap rings of the CUDA ring stage in Bluestein buckets (``make_plan`` of
+    ``native/cuda/ring.cu``): ``(rings, L)`` per bucket j = 0, 1, ..., holding the north and
+    south rings of every i in ``(2^(j-1), 2^j]`` (j = 0: i = 1), ``i < nside``, at FFT length
+    ``L = 8 * 2^j`` (>= 2N - 1 for their lengths N = 4i)."""
+    out: list[tuple[int, int]] = []
+    j = 0
+    while True:
+        lo = 1 if j == 0 else 2 ** (j - 1) + 1
+        hi = min(2**j, nside - 1)
+        if lo > hi:
+            return out
+        out.append((2 * (hi - lo + 1), 8 * 2**j))
+        j += 1
+
+
+def _cuda_ffts(belt, buckets, filters, inverse: bool):
+    """The FFTs between the CUDA ring kernels: the belt (``ifft`` for the synthesis, ``fft`` for
+    the adjoint) and each bucket's circular convolution ``ifft(fft(a) fft(h))``."""
+    belt = jnp.fft.ifft(belt, axis=-1) if inverse else jnp.fft.fft(belt, axis=-1)
+    conv = [jnp.fft.ifft(jnp.fft.fft(a, axis=-1) * jnp.fft.fft(h, axis=-1), axis=-1)
+            for a, h in zip(buckets, filters)]
+    return belt, conv
+
+
+def _pre_shapes(B: int, nside: int):
+    bks = _cuda_buckets(nside)
+    c128 = jnp.complex128
+    return ([jax.ShapeDtypeStruct((B, 2 * nside + 1, 4 * nside), c128)]
+            + [jax.ShapeDtypeStruct((B, n, L), c128) for n, L in bks]
+            + [jax.ShapeDtypeStruct((n, L), c128) for n, L in bks]), len(bks)
+
+
+def _synth_cuda(F, *, nside, lmax, spin, minus_m0, fft_mode="unrolled", cap_chunk="auto"):
+    """:func:`_synth_impl` by the CUDA ring stage: ``jht_ring_pre_synth`` (fold, phase, Bluestein
+    chirps), XLA FFTs (:func:`_cuda_ffts`), ``jht_ring_post_synth`` (pixels)."""
+    batch = F.shape[:-4]
+    B = math.prod(batch)
+    shapes, nbk = _pre_shapes(B, nside)
+    attrs = dict(nside=np.int64(nside), lmax=np.int64(lmax), spin=np.int64(spin))
+    pre = jax.ffi.ffi_call("jht_ring_pre_synth", shapes)(
+        F.reshape((B,) + F.shape[-4:]), minus_m0=np.int64(int(minus_m0)), **attrs)
+    belt, conv = _cuda_ffts(pre[0], pre[1:1 + nbk], pre[1 + nbk:], inverse=True)
+    out = jax.ffi.ffi_call(
+        "jht_ring_post_synth",
+        jax.ShapeDtypeStruct((B, _nch(spin), 12 * nside * nside), jnp.float64))(belt, *conv, **attrs)
+    return out.reshape(batch + _map_tail(spin, nside))
+
+
+def _adj_cuda(m, *, nside, lmax, spin, fft_mode="unrolled", cap_chunk="auto"):
+    """:func:`_adj_impl` by the CUDA ring stage (pre kernel, XLA FFTs, post kernel)."""
+    tail = _map_tail(spin, nside)
+    batch = m.shape[: m.ndim - len(tail)]
+    B = math.prod(batch)
+    nch = _nch(spin)
+    shapes, nbk = _pre_shapes(B, nside)
+    attrs = dict(nside=np.int64(nside), lmax=np.int64(lmax), spin=np.int64(spin))
+    pre = jax.ffi.ffi_call("jht_ring_pre_adjoint", shapes)(
+        m.reshape((B, nch, 12 * nside * nside)), **attrs)
+    belt, conv = _cuda_ffts(pre[0], pre[1:1 + nbk], pre[1 + nbk:], inverse=False)
+    out = jax.ffi.ffi_call(
+        "jht_ring_post_adjoint",
+        jax.ShapeDtypeStruct((B, nch, 2, lmax + 1, 2 * nside), jnp.complex128))(belt, *conv, **attrs)
+    return out.reshape(batch + out.shape[1:])
+
+
 def _jax_stage(nside, lmax, spin, fft_mode, cap_chunk):
     from .healpix import _ring_stage  # healpix imports this module
 
@@ -122,18 +190,30 @@ def _adj_jax(m, *, nside, lmax, spin, fft_mode="unrolled", cap_chunk="auto"):
 # --------------------------------------------------------------------------- #
 synth_p = Primitive("jht_native_ring_synth")
 adj_p = Primitive("jht_native_ring_adjoint")
-synth_p.def_impl(_native.eager_rule(_synth_impl, _synth_jax))
-adj_p.def_impl(_native.eager_rule(_adj_impl, _adj_jax))
+def _cuda_ok(kind):
+    return lambda *, spin, **_: _native_cuda.covers(kind, spin)
+
+
+synth_p.def_impl(_native.eager_rule(_synth_impl, _synth_jax, _cuda_ok("ring_synth"), _synth_cuda))
+adj_p.def_impl(_native.eager_rule(_adj_impl, _adj_jax, _cuda_ok("ring_adjoint"), _adj_cuda))
 synth_p.def_abstract_eval(lambda F, *, nside, lmax, spin, minus_m0, **_: ShapedArray(
     F.shape[:-4] + _map_tail(spin, nside), jnp.float64))
 adj_p.def_abstract_eval(lambda m, *, nside, lmax, spin, **_: ShapedArray(
     m.shape[: m.ndim - len(_map_tail(spin, nside))] + (_nch(spin), 2, lmax + 1, 2 * nside),
     jnp.complex128))
 
-mlir.register_lowering(synth_p, mlir.lower_fun(_synth_impl, multiple_results=False),
+# the native kernels on CPU when loaded (the primitives are also bound for a CUDA-only install)
+mlir.register_lowering(synth_p, _native.platform_lowering(_synth_impl, _synth_jax, _native.cpu_ok),
                        platform="cpu")
-mlir.register_lowering(adj_p, mlir.lower_fun(_adj_impl, multiple_results=False), platform="cpu")
-for _platform in ("cuda", "rocm", "tpu"):
+mlir.register_lowering(adj_p, _native.platform_lowering(_adj_impl, _adj_jax, _native.cpu_ok),
+                       platform="cpu")
+mlir.register_lowering(synth_p, _native.platform_lowering(_synth_cuda, _synth_jax,
+                                                          _cuda_ok("ring_synth")),
+                       platform="cuda")
+mlir.register_lowering(adj_p, _native.platform_lowering(_adj_cuda, _adj_jax,
+                                                        _cuda_ok("ring_adjoint")),
+                       platform="cuda")
+for _platform in ("rocm", "tpu"):
     mlir.register_lowering(synth_p, mlir.lower_fun(_synth_jax, multiple_results=False),
                            platform=_platform)
     mlir.register_lowering(adj_p, mlir.lower_fun(_adj_jax, multiple_results=False),
