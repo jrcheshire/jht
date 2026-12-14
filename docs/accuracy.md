@@ -47,7 +47,7 @@ weighted result matches/beats healpy's ring-weighted `map2alm`.
 |---|---|---|---|
 | Recursion | `λ_{ℓ,m}` vs scipy, all m, ℓ → 512 | 1e-12 (scipy NaNs at ℓ=1000, m≪ℓ; jht stays finite) | ≤1e-12 |
 | Recursion seeds: constants | per-order constants vs exact integer arithmetic, spins 0–±3, m ≤ 25000 (`tests/test_seeds.py`) | ≤4e-16 | ≤1e-14 |
-| Recursion seeds: at the rings | seeds at the true colatitude of HEALPix rings (nside 1024–8192; the first cap rings, the belt, the equator, the south mirrors; m ≤ 12000) vs 60-digit values: JAX reference and tables, native CPU kernel | ≤0.23 of the bound | ≤2e-15·(1 + \|ln seed\|) |
+| Recursion seeds: at the rings | seeds at the true colatitude of HEALPix rings (nside 1024–8192; the first cap rings, the belt, the equator, the south mirrors; m ≤ 12000) vs 60-digit values: JAX reference and tables, native CPU and CUDA kernels | ≤0.23 of the bound (CPU; the CUDA kernel within the gate on an RTX 3050 and a GH200) | ≤2e-15·(1 + \|ln seed\|) |
 | Recursion seeds: through the transforms | `synthesis` of seed-only coefficients (ℓ = max(m, \|s\|)), spin 0 and 2, on the first and last ring at nside 128 vs exact values, both backends | within the gate | ≤1e-13 |
 | Synthesis, spin 0 / 2 | vs healpy **and** ducc0 | ≤1e-13 | ≤1e-10 |
 | Synthesis at large nside | vs ducc0, native CPU kernels, lmax = 1.5·nside − 1, whole-map max, spin 0 / 2 | nside 2048: 3.2e-11 / 4.5e-11; nside 4096: 9.9e-11 / 1.9e-10 | ≤1e-10, except spin 2 at nside 4096: the first polar rings, where ducc0's spin ≠ 0 seeds are the less accurate (per-ring table in `DISCREPANCIES.md`) |
