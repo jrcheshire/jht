@@ -20,5 +20,8 @@ set_target_properties(jht_native_cuda PROPERTIES
   CUDA_ARCHITECTURES "86-real;90-real;100-real;100-virtual")
 target_include_directories(jht_native_cuda PRIVATE "${XLA_FFI_INCLUDE}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(jht_native_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+# the C++ runtime statically too: the library loads into any Python process, whose libstdc++
+# may be older than the compiler's
+target_link_options(jht_native_cuda PRIVATE -static-libstdc++ -static-libgcc)
 
 install(TARGETS jht_native_cuda LIBRARY DESTINATION jht_native_cuda)

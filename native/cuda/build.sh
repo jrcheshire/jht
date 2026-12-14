@@ -13,6 +13,6 @@ inc="$(python -c 'import jax; print(jax.ffi.include_dir())')"
 arch="${JHT_CUDA_ARCH:--arch=native}"
 mkdir -p "$(dirname "$out")"
 # shellcheck disable=SC2086  # $arch holds several words
-nvcc -O3 -std=c++17 -shared -Xcompiler -fPIC --cudart=static ${CXX:+-ccbin "$CXX"} $arch \
+nvcc -O3 -std=c++17 -shared -Xcompiler -fPIC --cudart=static -Xlinker -static-libstdc++ -Xcompiler -static-libgcc ${CXX:+-ccbin "$CXX"} $arch \
   -I"$inc" -I"$here" "$here/legendre.cu" "$here/ring.cu" -o "$out"
 echo "built $out with $(nvcc --version | tail -1) ($arch)"
