@@ -8,7 +8,7 @@ CUDA major version of your JAX), which pins this package to jht's own version.
 
 from pathlib import Path
 
-__version__ = "0.6.0"  # must equal jht.__version__ (tests/test_api.py)
+__version__ = "0.7.0"  # must equal jht.__version__ (tests/test_api.py)
 
 
 def library_path() -> Path:

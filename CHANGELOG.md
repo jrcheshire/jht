@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
 ### Added
 - **Native CPU kernels** (`pip install "jaxht[native]"`, package `jaxht-native`), through
   the XLA FFI: the Legendre contraction and the ring stage of the on-grid transforms, and
@@ -381,7 +383,8 @@ the name `jht` is unavailable on PyPI). GitHub repo and import package stay `jht
   ring assembly) make the adjoint and off-grid forward fast and let nside=2048 compile.
   Parity + diagnostic harnesses `scripts/gpu_check.py`, `scripts/gpu_diagnostic.py`.
 
-[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/jrcheshire/jht/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jrcheshire/jht/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jrcheshire/jht/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jrcheshire/jht/compare/v0.4.0...v0.4.1

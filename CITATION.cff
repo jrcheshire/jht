@@ -13,8 +13,8 @@ authors:
     family-names: Cheshire
     email: cheshire@caltech.edu
     affiliation: California Institute of Technology
-version: 0.6.0
-date-released: 2026-12-10
+version: 0.7.0
+date-released: 2026-12-14
 license: MIT
 repository-code: "https://github.com/jrcheshire/jht"
 keywords:
