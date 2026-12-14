@@ -1,8 +1,8 @@
 """Benchmark the on-grid transforms on the CPU, float64.
 
-Prints, per ``(nside, lmax, spin)``: the first-call wall time of ``synthesis`` /
+Prints, per ``(nside, lmax, spin)``: ``compile_s``, the first-call wall time of
 ``adjoint_synthesis`` (trace + XLA compile + run), the steady-state time (best of a few
-calls) of each and of ``analysis`` (``niter=3``; skipped above ``--no-map2alm-above``),
+calls) of ``synthesis``, ``adjoint_synthesis`` and of ``analysis`` (``niter=3``; skipped above ``--no-map2alm-above``),
 and the process peak RSS (cumulative over the ladder). ``--backend`` (default ``jax``)
 selects the implementation. Run::
 
@@ -90,7 +90,7 @@ def bench_one(nside, lmax, spin, do_map2alm=True):
         lmax=lmax,
         npix=npix,
         spin=spin,
-        compile_s=max(c_syn, c_adj),
+        compile_s=c_adj,  # synthesis is already warm (it made m0): the adjoint's first call
         synth_ms=r_syn * 1e3,
         adj_ms=r_adj * 1e3,
         m2a_ms=r_m2a * 1e3,
