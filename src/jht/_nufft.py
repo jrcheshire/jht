@@ -172,6 +172,16 @@ def in_window(plan: NufftPlan, x):
     return (c >= lo) & (c <= lo + plan.nr - plan.W)
 
 
+_MAX_CELLS = 2.0**30  # coordinates further from 0 are refused (coord_ok)
+
+
+def coord_ok(coord, n: int):
+    """True where ``coord`` is a position the stencil can use on an axis of ``n`` cells per
+    period: finite, and within 2^30 cells of 0, so that its un-wrapped stencil base is an
+    exact integer that fits the prepared points' int32. False for NaN and inf."""
+    return jnp.abs(coord * (n / TWO_PI)) < _MAX_CELLS
+
+
 def _rows(plan: NufftPlan, ell):
     """Grid rows of the un-wrapped k indices ``ell``: modulo ``nk``, or (windowed) offset by
     ``k0`` and clamped into the window."""
@@ -484,6 +494,11 @@ def prepare_points_plan(
     plan = nufft_plan(*plan_key)
     W = plan.W
     x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    for name, c, n in (("x", x, plan.nk), ("y", y, plan.nm)):
+        bad = ~(np.abs(c * (n / TWO_PI)) < _MAX_CELLS)
+        if np.any(bad):
+            raise ValueError(f"{int(np.sum(bad))} of {c.size} points have a non-finite {name} "
+                             "coordinate or one beyond 2^30 grid cells from 0")
     # Same correctly-rounded product as _stencil; the in-call weights use this base.
     bk = np.ceil(x * (plan.nk / TWO_PI)).astype(np.int64) - W // 2
     bm = np.ceil(y * (plan.nm / TWO_PI)).astype(np.int64) - W // 2

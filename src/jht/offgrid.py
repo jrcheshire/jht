@@ -348,9 +348,9 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
     loc : real array ``(npts, 2)``
         ``loc[:,0] = theta``, the colatitude in ``[0, pi]`` (the grid's margin is accepted
         beyond each pole: theta in ``(-2 dk, pi + dk]``, ``dk = 2 pi / nk`` the oversampled
-        grid cell); ``loc[:,1] = phi``, any
-        real (periodic).  A theta outside raises ``ValueError`` when ``loc`` is concrete
-        and makes the whole output NaN under a trace.
+        grid cell); ``loc[:,1] = phi``, any finite real (periodic; within 2^30 grid cells
+        of 0).  A theta outside, or a non-finite phi, raises ``ValueError`` when ``loc`` is
+        concrete and makes the whole output NaN under a trace.
     spin : int
         ``0`` (temperature) or ``2`` (polarization Q/U).
     lmax : int
@@ -367,7 +367,7 @@ def synthesis_general(alm, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e
         raise ValueError(f"loc must have shape (npts, 2) [theta, phi]; got {loc.shape}")
     alm = _check_alm(alm, lmax, spin)
     theta, phi = loc[:, 0], loc[:, 1]
-    ok = _theta_ok(p.nplan, theta)
+    ok = _loc_ok(p.nplan, theta, phi)
     field = _nufft._interp_points(p.nplan, _sky_to_grid(p, alm), theta, phi)
     if p.spin:
         field = jnp.stack([jnp.real(field), jnp.imag(field)])  # (Q, U)
@@ -397,7 +397,7 @@ def adjoint_synthesis_general(field, loc, *, spin: int = 0, lmax: int, epsilon: 
     if field.shape != expect:
         raise ValueError(f"field shape {field.shape} != expected {expect} for {npts} points")
     theta, phi = loc[:, 0], loc[:, 1]
-    ok = _theta_ok(p.nplan, theta)
+    ok = _loc_ok(p.nplan, theta, phi)
     # transpose of the (Re) / (Re, Im) field reduction; spin-0 spreads a real grid
     fc = field if p.spin == 0 else (field[0] + 1j * field[1])
     g = _nufft._spread_points(p.nplan, fc, theta, phi)
@@ -421,20 +421,24 @@ def offgrid_grid_shape(lmax: int, epsilon: float = 1e-10) -> tuple[int, int]:
     return plan.nr, plan.nm
 
 
-def _theta_ok(plan: NufftPlan, theta):
-    """None when every theta is known to lie in the grid window; a traced scalar (False if
-    one does not) under a trace. Concrete theta outside the window raises."""
+def _loc_ok(plan: NufftPlan, theta, phi):
+    """None when every point is known to be usable: theta in the grid window, phi finite and
+    within the stencil's range (``_nufft.coord_ok``). A traced scalar (False if one is not)
+    under a trace; a concrete point that is not raises."""
     inside = _nufft.in_window(plan, theta)
-    ok = jnp.all(inside)
+    usable = _nufft.coord_ok(phi, plan.nm)
+    ok = jnp.all(inside & usable)
     try:
         concrete = bool(ok)
     except jax.errors.ConcretizationTypeError:
         return ok
     if not concrete:
-        raise ValueError(
-            f"{int(np.sum(~np.asarray(inside)))} of {theta.shape[0]} points have theta "
-            "outside [0, pi] (beyond the grid's margin)"
-        )
+        n_theta = int(np.sum(~np.asarray(inside)))
+        if n_theta:
+            raise ValueError(f"{n_theta} of {theta.shape[0]} points have theta outside "
+                             "[0, pi] (beyond the grid's margin)")
+        raise ValueError(f"{int(np.sum(~np.asarray(usable)))} of {theta.shape[0]} points have "
+                         "a non-finite phi or one beyond 2^30 grid cells from 0")
     return None
 
 
@@ -469,7 +473,7 @@ def prepare_points(
     if loc.ndim != 2 or loc.shape[-1] != 2:
         raise ValueError(f"loc must have shape (npts, 2) [theta, phi]; got {loc.shape}")
     p = _prepare(lmax, 0, epsilon)
-    _theta_ok(p.nplan, loc[:, 0])
+    _loc_ok(p.nplan, loc[:, 0], loc[:, 1])
     return _nufft.prepare_points_plan(
         (p.ntheta_d, 2 * lmax + 1, epsilon, True), loc[:, 0], loc[:, 1],
         group_size=DEFAULT_GROUP_SIZE if group_size is None else int(group_size),

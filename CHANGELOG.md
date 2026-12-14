@@ -26,8 +26,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   per-point read and spread of `synthesis_general`, `adjoint_synthesis_general`,
   `grid_to_points`, `points_to_grid` and their real-DOF wrappers. 8x (read) to 25x
   (spread) the JAX implementation per point on CPU, on a par with ducc0; no
-  `(Npts, W, W)` intermediates. Differentiable (first order in the points), batched under
-  `vmap`, deterministic. Results agree with the JAX implementation to ~1e-14.
+  `(Npts, W, W)` intermediates. Differentiable (first order in the points by the kernels;
+  higher orders in the points are taken by the JAX stencil), batched under `vmap`,
+  deterministic. Results agree with the JAX implementation to ~1e-14.
 - The native Legendre kernels contract a single map fused: once a block of rings is in
   floating-point range, the recursion and the contraction run together in registers. On a
   16-core Apple M4 Max at nside 512 (one thread) the contraction is 1.25-1.35x faster at
@@ -100,6 +101,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The pixi `gpu` environment declares its CUDA platforms with a compute capability
   (`cuda = { driver = "12", arch = "8.0" }`), which conda-forge's cuDNN for jaxlib 0.12
   requires; it covers A100 (8.0) and newer, including the RTX 3050 (8.6) and GH200 (9.0).
+- **A non-finite φ is refused** by the off-grid transforms and `prepare_points`, like a θ
+  outside the grid: a concrete `loc` raises `ValueError`, a traced one makes the whole
+  output NaN (earlier versions returned 0 at such a point and dropped it from the adjoint).
+  The same holds for a φ more than 2^30 grid cells from 0.
 - The native libraries carry a kernel-interface version that jht checks when it loads them:
   a library built for another jht (a stale `native/build/`) is reported and not used.
 - `set_azimuth_fft_mode` / `set_cap_chunk` apply to the JAX ring stage only (off CPU, or

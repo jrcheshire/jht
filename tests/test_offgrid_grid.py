@@ -164,6 +164,27 @@ def test_theta_outside_raises_or_poisons(theta):
     assert np.all(np.isnan(np.asarray(f))) and np.all(np.isnan(np.asarray(b)))
 
 
+@pytest.mark.parametrize("phi", [np.nan, np.inf, -np.inf, 1e30])
+def test_unusable_phi_raises_or_poisons(phi):
+    """A non-finite phi (or one beyond the stencil's range) is refused like a theta outside
+    the grid: a concrete one raises, a traced one makes the whole output NaN."""
+    loc = _edge_loc()
+    loc[3, 1] = phi
+    alm = _rand_alm(LMAX, 3, 2)
+    v = np.random.default_rng(4).standard_normal((2, loc.shape[0]))
+    with pytest.raises(ValueError, match="1 of 9 points have a non-finite phi"):
+        offgrid.synthesis_general(alm, loc, spin=2, lmax=LMAX)
+    with pytest.raises(ValueError, match="non-finite phi"):
+        offgrid.adjoint_synthesis_general(v, loc, spin=2, lmax=LMAX)
+    with pytest.raises(ValueError, match="non-finite phi"):
+        offgrid.prepare_points(loc, lmax=LMAX)
+    f = jax.jit(lambda a, x: offgrid.synthesis_general(a, x, spin=2, lmax=LMAX))(
+        jnp.asarray(alm), jnp.asarray(loc))
+    b = jax.jit(lambda u, x: offgrid.adjoint_synthesis_general(u, x, spin=2, lmax=LMAX))(
+        jnp.asarray(v), jnp.asarray(loc))
+    assert np.all(np.isnan(np.asarray(f))) and np.all(np.isnan(np.asarray(b)))
+
+
 def test_windowed_plan_has_no_torus_tables():
     """The windowed plan's grid is built by the theta / phi passes: it holds no per-cell fill
     tables (9 B per cell of the torus), and the periodic grid build refuses it."""

@@ -247,12 +247,89 @@ def test_forward_and_reverse_jacobians_agree():
         assert _rel(a, b) <= VALUE_TOL
 
 
-def test_second_point_derivatives_raise():
+def _interior_points(plan, n, seed):
+    """Random points away from the grid nodes (where the kernel's derivative is singular)."""
+    rng = np.random.default_rng(seed)
+    cell = lambda size: (rng.integers(0, size, n) + rng.uniform(0.2, 0.8, n)) / size  # noqa: E731
+    return jnp.asarray(TWO_PI * cell(plan.nk)), jnp.asarray(TWO_PI * cell(plan.nm))
+
+
+@pytest.mark.parametrize("complex_", [False, True])
+def test_second_point_derivatives_run_the_jax_stencil(complex_):
+    """A derivative of the derivative weights in the points (a Hessian in the pointing) is
+    taken by the JAX stencil: it matches the JAX implementation's, for the read and for the
+    spread; ``"native"`` raises instead."""
     plan = _plan(1e-10)
-    x, y = _points(plan, 4, 11)
-    g = _data(np.random.default_rng(12), (plan.nk, plan.nm), False)
-    with pytest.raises(NotImplementedError, match="second derivatives"):
+    x, y = _interior_points(plan, 6, 11)
+    rng = np.random.default_rng(12)
+    g = _data(rng, (plan.nk, plan.nm), complex_)
+    v = _data(rng, (x.shape[0],), complex_)
+    w = _data(rng, (plan.nk, plan.nm), False)  # a fixed functional of the spread grid
+
+    def hessians(read, spread):
+        fr = lambda x, y: jnp.sum(jnp.abs(read(plan, g, x, y)) ** 2)  # noqa: E731
+        fs = lambda x, y: jnp.sum(w * jnp.real(spread(plan, v, x, y)))  # noqa: E731
+        return [jax.hessian(f, argnums=(0, 1))(x, y) for f in (fr, fs)]
+
+    got = hessians(_native.read, _native.spread)
+    want = hessians(_nufft._interp_points_jax, _nufft._spread_points_jax)
+    for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        assert float(jnp.max(jnp.abs(b))) > 0.0
+        assert _rel(a, b) <= POINT_DERIV_TOL
+    with backend("native"), pytest.raises(NotImplementedError, match="second derivatives"):
         jax.hessian(lambda x: jnp.sum(_native.read(plan, g, x, y)))(x)
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_pointing_hessian_of_the_transforms(spin):
+    """``jax.hessian`` in the pointing through ``synthesis_general`` and its adjoint under the
+    default backend, against the JAX backend's."""
+    lmax = 12
+    rng = np.random.default_rng(15 + spin)
+    K = jht.alm_size(lmax)
+    shape = (K,) if spin == 0 else (2, K)
+    alm = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
+    loc = jnp.asarray(np.stack([rng.uniform(0.3, 2.8, 5), rng.uniform(0.0, TWO_PI, 5)], 1))
+    v = jnp.asarray(rng.standard_normal((5,) if spin == 0 else (2, 5)))
+    c = jnp.asarray(rng.standard_normal(shape))
+
+    def hessians():
+        fs = lambda loc: jnp.sum(jht.synthesis_general(alm, loc, spin=spin, lmax=lmax) ** 2)  # noqa: E731
+        fa = lambda loc: jnp.sum(c * jnp.real(  # noqa: E731
+            jht.adjoint_synthesis_general(v, loc, spin=spin, lmax=lmax)))
+        return [np.asarray(jax.hessian(f)(loc)) for f in (fs, fa)]
+
+    with backend("auto"):
+        got = hessians()
+    with backend("jax"):
+        want = hessians()
+    for a, b in zip(got, want, strict=True):
+        assert np.max(np.abs(b)) > 0.0
+        assert _rel(a, b) <= POINT_DERIV_TOL
+
+
+@pytest.mark.parametrize("window", [False, True])
+@pytest.mark.parametrize("complex_", [False, True])
+def test_unusable_coordinates_read_nan_and_spread_nothing(complex_, window):
+    """A point with a NaN, infinite or out-of-range coordinate reads NaN and adds nothing to
+    the spread; the other points are as without it (bitwise)."""
+    plan = offgrid._prepare(24, 0, 1e-10).nplan if window else _plan(1e-10)
+    rng = np.random.default_rng(21)
+    n = 12
+    x = np.asarray(rng.uniform(0.4, 2.7, n))
+    y = np.asarray(rng.uniform(0.0, TWO_PI, n))
+    bad = np.array([1, 3, 4, 6, 9, 10])
+    y[bad[:5]] = [np.nan, np.inf, -np.inf, 1e30, -1e300]
+    x[bad[5]] = np.nan
+    good = np.setdiff1d(np.arange(n), bad)
+    g = _data(rng, (plan.nr, plan.nm), complex_)
+    v = _data(rng, (n,), complex_)
+    out = np.asarray(_native.read(plan, g, x, y))
+    assert np.all(np.isnan(out[bad]))
+    np.testing.assert_array_equal(out[good], np.asarray(_native.read(plan, g, x[good], y[good])))
+    grid = np.asarray(_native.spread(plan, v, x, y))
+    assert np.all(np.isfinite(grid))
+    np.testing.assert_array_equal(grid, np.asarray(_native.spread(plan, v[good], x[good], y[good])))
 
 
 @pytest.mark.parametrize("complex_", [False, True])

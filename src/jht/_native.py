@@ -7,9 +7,10 @@ source checkout (``native/build.sh``). ``available()`` says whether it loaded; n
 CPU the build does not support, or with a ``jaxht-native`` of another version.
 
 The read and spread are JAX primitives, linear in the grid / the point values, with rules for
-forward and reverse differentiation and for ``vmap``. Derivatives with respect to the
-points are first order: the derivative rule uses the kernel's derivative weights
-(``order`` 1 and 2, d/dx and d/dy), whose own point derivatives are not implemented.
+forward and reverse differentiation and for ``vmap``. First derivatives with respect to the
+points use the kernel's derivative weights (``order`` 1 and 2, d/dx and d/dy); a derivative
+of those in the points (second and higher derivatives in the pointing) is taken by the JAX
+stencil, which differentiates to any order (``"native"`` raises there instead).
 The derivative weights are accurate to rounding up to the support edge, where the
 kernel's derivative is singular.
 Under ``vmap`` over grids or values at fixed points, one kernel call handles the
@@ -392,17 +393,31 @@ def _zero(t) -> bool:
     return type(t) is ad.Zero
 
 
-def _second_order(order: int, dx, dy) -> None:
-    if order != 0 and not (_zero(dx) and _zero(dy)):
+def _second_order(order: int, dx, dy) -> bool:
+    """Whether a JVP differentiates derivative weights (``order`` 1, 2) in the points: a second
+    derivative in the pointing, which the kernels do not have. The JAX stencil then takes it
+    (:func:`_jax_jvp`); under ``"native"`` it raises."""
+    if order == 0 or (_zero(dx) and _zero(dy)):
+        return False
+    if _backend.get_backend() == "native":
         raise NotImplementedError(
             "native backend: second derivatives with respect to the points are not "
-            'implemented; use jht.set_backend("jax")')
+            'implemented by the native kernels; jht.set_backend("auto") takes them with the '
+            "JAX implementation")
+    return True
+
+
+def _jax_jvp(jax_fn, primals, tangents, p):
+    """The JVP of a primitive through its JAX implementation ``jax_fn``."""
+    tangents = tuple(ad.instantiate_zeros(t) if _zero(t) else t for t in tangents)
+    return jax.jvp(lambda *a: jax_fn(*a, **p), primals, tangents)
 
 
 def _read_jvp(primals, tangents, **p):
     g, x, y = primals
     dg, dx, dy = tangents
-    _second_order(p["order"], dx, dy)
+    if _second_order(p["order"], dx, dy):
+        return _jax_jvp(_read_jax, primals, tangents, p)
     out = read_p.bind(g, x, y, **p)
     terms = []
     if not _zero(dg):
@@ -417,7 +432,8 @@ def _read_jvp(primals, tangents, **p):
 def _spread_jvp(primals, tangents, **p):
     v, x, y = primals
     dv, dx, dy = tangents
-    _second_order(p["order"], dx, dy)
+    if _second_order(p["order"], dx, dy):
+        return _jax_jvp(_spread_jax, primals, tangents, p)
     out = spread_p.bind(v, x, y, **p)
     terms = []
     if not _zero(dv):
@@ -498,8 +514,10 @@ def read(plan: NufftPlan, g, x, y, order: int = 0):
     """Stencil read of the grid ``g`` ``(*batch, nr, nm)`` (float64 or complex128) at the
     points ``x, y`` ``(N,)``: ``(*batch, N)``. ``order`` 1 / 2: with the kernel's d/dx /
     d/dy weights. On a windowed plan a point whose stencil leaves the window reads NaN in the
-    CPU kernel; the JAX implementation run on other platforms clamps its rows to the window
-    instead, so callers reject such points themselves (``_nufft.in_window``)."""
+    CPU kernel, as does a point with a non-finite coordinate; the JAX implementation run on
+    other platforms clamps its rows to the window (and reads 0 at a non-finite coordinate)
+    instead, so callers reject such points themselves (``_nufft.in_window``,
+    ``_nufft.coord_ok``)."""
     _require()
     g = jnp.asarray(g)
     if g.shape[-2:] != (plan.nr, plan.nm):
@@ -510,7 +528,8 @@ def read(plan: NufftPlan, g, x, y, order: int = 0):
 def spread(plan: NufftPlan, vals, x, y, order: int = 0):
     """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nr, nm)`` grids. On a
     windowed plan a point whose stencil leaves the window adds nothing in the CPU kernel (on
-    other platforms it is clamped to the window, as in :func:`read`)."""
+    other platforms it is clamped to the window, as in :func:`read`); a point with a
+    non-finite coordinate adds nothing on any platform."""
     _require()
     vals = jnp.asarray(vals)
     x, y = _points(x, y)

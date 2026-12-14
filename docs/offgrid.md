@@ -19,10 +19,11 @@ alm   = jht.adjoint_synthesis_general(field, loc, *, spin, lmax, epsilon=1e-10)
 
 - `alm` — healpy m-major triangular packing: `(alm_size(lmax),)` for `spin=0`,
   `(2, alm_size(lmax))` (E, B) for `spin>0`.
-- `loc` — `(npts, 2)`, `loc[:,0]=θ ∈ [0,π]`, `loc[:,1]=φ` (any real; periodic). θ may
+- `loc` — `(npts, 2)`, `loc[:,0]=θ ∈ [0,π]`, `loc[:,1]=φ` (any finite real; periodic). θ may
   exceed the interval by the grid's margin, θ in `(−2·2π/nk, π + 2π/nk]` (`2π/nk` the
-  oversampled grid cell; rounding at the poles); further out, a concrete `loc` raises
-  `ValueError` and a traced one makes the whole output NaN.
+  oversampled grid cell; rounding at the poles). Further out, or with a non-finite φ (or
+  one beyond 2^30 grid cells from 0), a concrete `loc` raises `ValueError` and a traced one
+  makes the whole output NaN, on every backend.
 - `spin` — `0, 1, 2, 3`. spin-0 returns `(npts,)`; spin>0 returns `(2, npts)`
   (the two real field components, e.g. Q, U for spin-2).
 - `epsilon` — NUFFT accuracy (default `1e-10`, ducc's production setting).
@@ -169,7 +170,8 @@ stage's Legendre contraction (`docs/design.md`, "Native kernels").
   interior taps' derivative is fitted the same way and the edge taps' is exact. Results agree with the JAX
   implementation to ~1e-14 relative.
 - Differentiable in the grid / point values (linear) and to first order in the points,
-  forward and reverse; `vmap` over grids or values at fixed points is one kernel call,
+  forward and reverse (second and higher derivatives in the points are taken by the JAX
+  stencil under `"auto"`); `vmap` over grids or values at fixed points is one kernel call,
   with the weights computed once per point. Pointing derivatives are accurate to
   rounding up to the support edge, where the kernel's derivative is singular.
 - Points are ordered by grid tile inside each call (a stable counting sort, ~24 B per
