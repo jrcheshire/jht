@@ -45,8 +45,8 @@ def test_version():
 
 
 def test_native_package_version_matches():
-    """jaxht-native is released with jaxht at the same version, and the `native` extra pins
-    it (jht refuses a jaxht-native of another version)."""
+    """jaxht-native and jaxht-native-cuda12/13 are released with jaxht at the same version, and
+    the `native` / `cuda12` / `cuda13` extras pin them (jht refuses another version)."""
     import re
     import tomllib
     from pathlib import Path
@@ -56,6 +56,11 @@ def test_native_package_version_matches():
     assert re.search(r'^__version__ = "([^"]+)"', init, re.M).group(1) == jht.__version__
     extras = tomllib.loads((root / "pyproject.toml").read_text())["project"]["optional-dependencies"]
     assert extras["native"] == [f"jaxht-native=={jht.__version__}"]
+    # the CUDA kernels' package (both CUDA majors build from native/cuda)
+    init = (root / "native" / "cuda" / "jht_native_cuda" / "__init__.py").read_text()
+    assert re.search(r'^__version__ = "([^"]+)"', init, re.M).group(1) == jht.__version__
+    for major in (12, 13):
+        assert extras[f"cuda{major}"] == [f"jaxht-native-cuda{major}=={jht.__version__}"]
 
 
 def test_all_names_present_and_callable():

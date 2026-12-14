@@ -48,8 +48,8 @@ def _library_path() -> Path | None:
         from . import __version__
 
         if jht_native_cuda.__version__ != __version__:
-            raise RuntimeError(f"jht_native_cuda {jht_native_cuda.__version__} does not match "
-                               f"jaxht {__version__}")
+            raise RuntimeError(f"jaxht-native-cuda {jht_native_cuda.__version__} does not match "
+                               f"jaxht {__version__}: install jaxht[cuda12] or jaxht[cuda13]")
         return Path(jht_native_cuda.library_path())
     path = Path(__file__).resolve().parents[2] / "native" / "build" / "libjht_native_cuda.so"
     return path if path.exists() else None
@@ -71,7 +71,7 @@ def _load() -> bool:
         warnings.warn(f"jht: native CUDA kernels not used: {e}", stacklevel=3)
         return False
     if path is None:
-        why_unavailable = "not installed (native/cuda/build.sh)"
+        why_unavailable = "not installed (pip install jaxht[cuda12] or [cuda13], or native/cuda/build.sh)"
         return False
     if not _has_cuda_backend():
         why_unavailable = "JAX has no CUDA backend"
@@ -80,6 +80,13 @@ def _load() -> bool:
         lib = ctypes.cdll.LoadLibrary(str(path))
     except OSError as e:
         why_unavailable = f"failed to load {path}: {e}"
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
+    check = getattr(lib, "jht_cuda_driver_supported", None)
+    if check is not None and not check():
+        rt = lib.jht_cuda_runtime_version()
+        why_unavailable = (f"built for CUDA {rt // 1000}.{rt % 1000 // 10}, newer than this "
+                           "NVIDIA driver supports")
         warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
         return False
     for symbol, target in _TARGETS:

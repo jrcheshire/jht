@@ -45,6 +45,8 @@ dependencies = [
 
 [project.optional-dependencies]
 native = ["jaxht-native==0.6.0"]   # native CPU kernels; pinned to this version (tests/test_api.py)
+cuda12 = ["jaxht-native-cuda12==0.6.0"]   # native CUDA kernels (with jax[cuda12]); pinned likewise
+cuda13 = ["jaxht-native-cuda13==0.6.0"]   # native CUDA kernels (with jax[cuda13]); pinned likewise
 validation = ["ducc0", "healpy"]   # oracles for parity tests only
 dev = ["pytest", "ruff", "mypy"]
 

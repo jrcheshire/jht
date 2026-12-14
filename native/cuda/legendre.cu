@@ -658,6 +658,16 @@ auto contract_binding() {
 
 }  // namespace
 
+// 1 if the driver can run this library: its CUDA major version is at least the one the
+// (statically linked) runtime was built for. jht checks it before registering the handlers.
+extern "C" int jht_cuda_driver_supported() {
+  int driver = 0;
+  if (cudaDriverGetVersion(&driver) != cudaSuccess) return 0;
+  return driver / 1000 >= CUDART_VERSION / 1000 ? 1 : 0;
+}
+
+extern "C" int jht_cuda_runtime_version() { return CUDART_VERSION; }
+
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_legendre_lambda, LambdaImpl, lambda_binding(),
                               {ffi::Traits::kCmdBufferCompatible});
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_legendre_synth, SynthImpl, (contract_binding<4, 5>()),
