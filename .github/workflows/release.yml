@@ -12,7 +12,13 @@ name: release
 #     Workflow name:     release.yml
 #     Environment name:  pypi
 # Keep __version__ in src/jht/__init__.py in sync with the tag (the build reads the
-# version from there via hatch).
+# version from there via hatch); the build checks it.
+#
+# jaxht's extras pin jaxht-native and jaxht-native-cuda12 / -cuda13 at its own version, which
+# native-wheels.yml builds and publishes on the same tag. jaxht is published last: the publish
+# job waits for that workflow's run on this commit and goes ahead only if it succeeded, so a
+# jaxht whose extras cannot be installed never reaches PyPI. If native-wheels.yml fails, fix
+# and re-run its failed jobs, then re-run the failed job here.
 
 on:
   push:
@@ -24,6 +30,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: The tag is the version of every package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for f in src/jht/__init__.py native/jht_native/__init__.py native/cuda/jht_native_cuda/__init__.py; do
+            v=$(sed -n 's/^__version__ = "\(.*\)".*/\1/p' "$f")
+            if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::$f has version $v, the tag is $GITHUB_REF_NAME"; exit 1
+            fi
+          done
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -35,9 +50,30 @@ jobs:
           name: dist
           path: dist/
 
+  native:
+    name: Wait for the native packages (native-wheels.yml on this commit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for native-wheels.yml to build, check and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=""
+          for i in $(seq 1 30); do
+            id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow native-wheels.yml \
+                 --commit "$GITHUB_SHA" --event push --json databaseId --jq '.[0].databaseId // empty')
+            if [ -n "$id" ]; then break; fi
+            sleep 10
+          done
+          if [ -z "$id" ]; then echo "::error::no native-wheels.yml run for $GITHUB_SHA"; exit 1; fi
+          gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30
+
   publish:
     name: Publish to PyPI (Trusted Publishing)
-    needs: build
+    needs: [build, native]
     runs-on: ubuntu-latest
     environment:
       name: pypi

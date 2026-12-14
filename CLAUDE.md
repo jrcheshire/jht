@@ -107,9 +107,14 @@ operator seam a downstream depends on).
   it), `tests/test_api.py::test_version`, `native/jht_native/__init__.py`,
   `native/cuda/jht_native_cuda/__init__.py` and the `native` / `cuda12` / `cuda13` extras'
   pins in `pyproject.toml` (`test_native_package_version_matches` checks them), date the
-  CHANGELOG section, tag `vX.Y.Z`; `.github/workflows/release.yml` (jaxht) and
-  `native-wheels.yml` (jaxht-native wheels + sdist, jaxht-native-cuda12 / -cuda13 wheels)
-  build and publish on the tag. Author metadata lives in `pyproject.toml`,
+  CHANGELOG section, tag `vX.Y.Z`. On the tag `native-wheels.yml` builds, checks and
+  publishes the native packages (jaxht-native wheels + sdist, jaxht-native-cuda12 / -cuda13
+  wheels; nothing is published unless all of them build), and `release.yml` publishes jaxht
+  only after that run has succeeded; both refuse a tag that is not the packages' version.
+  Before tagging: dispatch `native-wheels.yml` by hand (it builds and tests without
+  publishing) and run the CUDA gates on a GPU host against the wheel's library
+  (`$JHT_NATIVE_CUDA_LIB`); the runners have no GPU and only load it
+  (`native/cuda/check_library.py`). Author metadata lives in `pyproject.toml`,
   `native/pyproject.toml`, `native/cuda/pyproject.toml` and `CITATION.cff`; keep them
   consistent.
 

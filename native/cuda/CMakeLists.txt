@@ -25,7 +25,9 @@ target_compile_definitions(jht_native_cuda PRIVATE JHT_CUDA_MIN_CAPABILITY=80)
 target_include_directories(jht_native_cuda PRIVATE "${XLA_FFI_INCLUDE}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(jht_native_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
 # the C++ runtime statically too: the library loads into any Python process, whose libstdc++
-# may be older than the compiler's
-target_link_options(jht_native_cuda PRIVATE -static-libstdc++ -static-libgcc)
+# may be older than the compiler's; and only jht's entry points exported (exports.map), so the
+# static runtimes' symbols do not meet that process's
+target_link_options(jht_native_cuda PRIVATE -static-libstdc++ -static-libgcc
+                    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 
 install(TARGETS jht_native_cuda LIBRARY DESTINATION jht_native_cuda)
