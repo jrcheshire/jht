@@ -83,7 +83,7 @@ jaxht = { path = ".", editable = true }   # the editable self-install (== [proje
 
 [tool.pixi.dependencies]
 python = ">=3.12"
-jax = ">=0.12.1"    # conda-forge jaxlib is CPU here; the GPU/CUDA build lives in the `gpu` env (below, see docs/gpu.md).
+jax = ">=0.12.1"    # conda-forge jaxlib is CPU here; the GPU/CUDA build lives in the `gpu` env (below, see docs/configuration.md).
 numpy = "*"
 # --- validation oracles (dev/test env only; NOT jht runtime deps) ---
 ducc0 = "*"
@@ -114,7 +114,7 @@ typecheck = "mypy src/jht"
 # py312 / py313 but not py314, so this env pins python 3.13. It locks from any machine and runs
 # on an NVIDIA host:
 #   pixi run -e gpu python scripts/gpu_check.py
-# See docs/gpu.md. x64 is caller-opt-in (set jax_enable_x64 before any array).
+# See docs/configuration.md. x64 is caller-opt-in (set jax_enable_x64 before any array).
 [tool.pixi.feature.gpu]
 # CUDA 12 driver, compute capability >= 8.0: conda-forge's cuDNN for jaxlib >= 0.12 requires a
 # declared __cuda_arch

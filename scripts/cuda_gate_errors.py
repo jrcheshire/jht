@@ -1,4 +1,4 @@
-"""Measure the errors of the CUDA kernels reported in docs/accuracy.md.
+"""Measure the errors of the CUDA kernels reported in docs/validation.md.
 
 Over the geometries of tests/test_cuda_legendre.py and tests/test_cuda_ring.py (plus three
 larger ring-stage cases), computes the worst relative error of the CUDA contraction

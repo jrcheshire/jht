@@ -8,7 +8,7 @@ difference of ``synthesis`` and ``map2alm`` (``niter=3``) per ``(nside, lmax, sp
 (gate ~1e-12; an OOM or compile failure is reported in the row); then, on the default
 device, the compile time and steady-state times of synthesis / adjoint / map2alm and of a
 ``vmap`` batch; finally host peak RSS and (on GPU) device peak bytes. Without a GPU the
-parity table is skipped and timing runs on the CPU. See ``docs/gpu.md``.
+parity table is skipped and timing runs on the CPU. See ``docs/validation.md``.
 
 ``jht.healpix._prepare`` and ``jht._analysis._wvec`` are ``lru_cache``-d, so each parity
 leg clears them and rebuilds under ``jax.default_device(dev)`` to run the same program on

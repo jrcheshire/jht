@@ -4,7 +4,7 @@ The accuracy matrix (``test_accuracy.py``) and the operator gates (``test_healpi
 stop at ``lmax = 256`` / ``150``. This file gates the full forward transform (recursion,
 l-contraction, per-ring FFT assembly) at high l. Synthesis has no quadrature, so the check
 is independent of the ring weights; the weighted analysis at high nside is a separate
-contract (``docs/accuracy.md``). Recursion roundoff alone is measured against mpmath in
+contract (``docs/validation.md``). Recursion roundoff alone is measured against mpmath in
 ``scripts/exploratory/highL_recursion_growth.py``.
 
 nside up to 2048 (~13 GB peak RSS, multi-second compiles): ``slow`` and ``heavy``, run in

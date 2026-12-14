@@ -8,7 +8,7 @@ name: native-wheels
 # CUDA: wheels only (CUDA 12 and 13 x Linux x86-64 and aarch64), built with NVIDIA's nvcc on the
 # manylinux image. The runners have no GPU, so each library is only loaded and checked
 # (native/cuda/check_library.py); the GPU gates run on a GPU host against a manual run's wheels
-# before a tag (docs/gpu.md).
+# before a tag (docs/validation.md).
 #
 # ONE-TIME PyPI SETUP before the first tag: on https://pypi.org -> your account ->
 # Publishing, add a pending trusted publisher with:

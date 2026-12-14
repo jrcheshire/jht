@@ -7,142 +7,70 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- **Native CUDA kernels** (`native/cuda/`, through the XLA FFI) for the Legendre contraction
-  of the on-grid transforms (spin 0, 2) and the off-grid harmonic stage (spins 0–3),
-  synthesis and adjoint, and for the on-grid ring stage (assembly, exact azimuth phase and
-  m-fold in kernels; the per-ring FFTs by XLA, the polar caps through Bluestein convolutions
-  at ~log₂ nside common lengths). Used on a CUDA GPU under `set_backend("auto")` /
-  `"native"` when installed; the off-grid grid stage and stencil keep the JAX implementation
-  on GPU. Results agree with the JAX implementation to ≤1e-12; the synthesis is bitwise
-  repeatable, the adjoint to rounding. Speed: `docs/gpu.md`.
-- The CUDA kernels ship as `jaxht-native-cuda12` and `jaxht-native-cuda13` (`pip install
-  "jaxht[cuda12]"` / `"jaxht[cuda13]"`, pinned to jaxht's version): Linux x86-64 and aarch64,
-  static CUDA runtime, native code for compute capability 8.0 / 8.6 / 9.0 / 10.0 and PTX
-  beyond; built by `.github/workflows/native-wheels.yml` on a version tag. jht checks that
-  the driver supports the library's CUDA major version and that the GPUs have the compute
-  capability it needs before using it (else a warning, and the JAX implementation). The
-  packages are MIT for their own code; the wheels' library carries NVIDIA's CUDA Runtime
-  under the CUDA Toolkit EULA (`MIT AND LicenseRef-NVIDIA-CUDA-EULA`, `native/cuda/NOTICE`).
-- pixi environment `gpu13` (CUDA 13) next to `gpu` (CUDA 12.9), both with the CUDA compiler;
-  `pixi run -e gpu build-native-cuda` builds the CUDA kernels from a checkout.
-- **Native CPU kernels for the off-grid stencil** (`native/`, through the XLA FFI): the
-  per-point read and spread of `synthesis_general`, `adjoint_synthesis_general`,
-  `grid_to_points`, `points_to_grid` and their real-DOF wrappers. 8x (read) to 25x
-  (spread) the JAX implementation per point on CPU, on a par with ducc0; no
-  `(Npts, W, W)` intermediates. Differentiable (first order in the points by the kernels;
-  higher orders in the points are taken by the JAX stencil), batched under `vmap`,
-  deterministic. Results agree with the JAX implementation to ~1e-14.
-- The native Legendre kernels contract a single map fused: once a block of rings is in
-  floating-point range, the recursion and the contraction run together in registers. On a
-  16-core Apple M4 Max at nside 512 (one thread) the contraction is 1.25-1.35x faster at
-  spin 0 and ~1.1x at spin 2. It runs where measured faster: on arm64 always; on x86-64
-  with AVX-512 in all but the spin-s adjoint, with AVX2 only in the spin-0 adjoint (0.89x
-  the time; the spin-s groups exceed AVX2's 16 vector registers). Batches keep the separate
-  passes, which share the recursion. A batch and a loop
-  of single maps now agree to rounding rather than bitwise (spin-s adjoint).
-- The native Legendre kernels fit their hot loops to the vector registers of each ISA (16
-  with AVX2, 32 on arm64 and with AVX-512); built for AVX-512, the spin-1-3 kernels and the
-  fused spin-0 synthesis use 8-double vectors (the rest of spin 0 keeps 4). On one thread
-  at nside 512 the on-grid transforms take 0.81-0.87x ducc0's time with AVX-512 and
-  0.88-1.05x with AVX2 on an AMD Zen 5 (0.89-1.09x with AVX2 on an Intel i7-14700).
-- **Native CPU kernel for the off-grid grid stage** (`native/src/sphere_grid.cc`): from
-  the Legendre kernel's output to the oversampled grid (north / south assembly, theta and
-  phi passes) and back, multi-threaded, in place of XLA's single-threaded copies and 2-D
-  FFT. Agrees with the JAX implementation to ~6e-16. With it, on a 16-core Apple M4 Max
-  (1e5-1e6 points, 16 threads), `synthesis_general` / `adjoint_synthesis_general` take
-  1.4-1.6x / 1.5-1.9x ducc0's time at lmax 1000 and 1.5-2.0x / 1.8-2.1x at lmax 2000; at
-  lmax 256, 0.65-1.3x.
-- `jht.clear_plan_cache()`: releases the FFT plans the native CPU kernels keep for the
-  process (the ring stage's per-length plans: 0.34–0.65 GB at nside 2048, 1.5–2.7 GB at nside
-  4096); the next transform rebuilds what it needs.
-- `jht.set_backend(backend)` / `jht.get_backend()`: `"auto"` (default; the native kernels of
-  the platform a program runs on, CPU or CUDA, when installed and applicable), `"jax"`,
-  `"native"`.
-- The kernels ship as the optional package `jaxht-native` (`pip install "jaxht[native]"`,
-  pinned to jaxht's version): wheels for Linux x86-64 (AVX2 + FMA), Linux aarch64 and
-  macOS arm64, built and published by `.github/workflows/native-wheels.yml` on a version
-  tag.
-- **Native CPU kernels for the on-grid transforms**, behind the same `jht.set_backend`:
-  the half-grid Legendre / Wigner-d contraction (`native/src/legendre.cc`; also the
-  off-grid harmonic stage, spins 0-3) and the ring stage (`native/src/ring.cc`: north /
-  south assembly, azimuth phase, m-folding and the per-ring FFTs, parallel over rings).
-  Covers `synthesis`, `adjoint_synthesis` and everything built on them (`analysis`, the
-  masked solvers, the `*_vjp` wrappers, the real-DOF transforms). On a 16-core Apple M4
-  Max at nside 512 / lmax 768: 1.2-1.7x ducc0's time with 16 threads and 1.3-1.6x with one
-  (spin 0 and 2); at nside 128, on a par with ducc0 (spin 2: faster). The native program
-  is a few kernel calls at any nside: the first CPU call at nside 1024 takes ~0.2-0.4 s
-  (JAX implementation 13-20 s). Differentiable (linear primitives with JVP, transpose and
-  batching rules), batched under `vmap` as one call, deterministic and independent of the
-  thread count. Against the JAX implementation: ring stage within 1.5e-14 (to nside 512),
-  contraction gated at 1e-12 (toward the poles, against 50-digit values: as accurate as
-  the JAX recursion); every healpy / ducc0 gate passes on both. The stored Legendre tables
-  (`tables=`) are not read on this path (a one-time warning says so).
-- The FFTs use a vendored copy of pocketfft (C++, BSD-3-Clause,
-  `native/third_party/pocketfft/`); `jaxht-native` is licensed MIT AND BSD-3-Clause.
+- **Native CPU kernels** (`pip install "jaxht[native]"`, package `jaxht-native`), through
+  the XLA FFI: the Legendre contraction and the ring stage of the on-grid transforms, and
+  the Legendre contraction, grid stage and stencil read / spread of the off-grid transforms.
+  Everything built on them uses them: `analysis`, the masked solvers, the `*_vjp` and
+  real-DOF wrappers, the two-stage off-grid functions (float64 data; prepared points with
+  stored weights keep the JAX stencil). On-grid they take 0.8–1.7× ducc0's
+  time, off-grid 0.7–2.1×; the compiled program is a few kernel calls at any nside, so the
+  first call at nside 1024 takes ~0.2–0.4 s. Results agree with the JAX implementation to
+  rounding, are bitwise repeatable and independent of the thread count; the kernels are
+  differentiable (JVP, transpose and batching rules; first derivatives in the points) and
+  batch under `vmap`. Wheels for Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI2, F16C), Linux aarch64 and macOS
+  arm64. Licensed MIT AND BSD-3-Clause (vendored pocketfft). `docs/configuration.md`,
+  `docs/performance.md`.
+- **Native CUDA kernels** (`pip install "jaxht[cuda12]"` or `"jaxht[cuda13]"`, packages
+  `jaxht-native-cuda12` / `-cuda13`): the Legendre contraction (on-grid spin 0 and 2,
+  off-grid harmonic stage spins 0–3) and the on-grid ring stage. On a GH200, one map at
+  nside 512: synthesis in 0.84 ms (spin 0) / 1.2 ms (spin 2), 21–31× jht's JAX
+  implementation on the same GPU. Linux x86-64 and aarch64, compute capability ≥ 8.0, static
+  CUDA runtime (only a driver is needed); jht checks the driver and the GPUs before using the
+  library and otherwise warns and runs JAX. Licensed MIT AND LicenseRef-NVIDIA-CUDA-EULA
+  (`native/cuda/NOTICE`).
+- `jht.set_backend("auto" | "jax" | "native")` / `jht.get_backend()`: under `"auto"` (the
+  default) each platform runs its native kernels where they are installed and cover the
+  call.
+- `jht.clear_plan_cache()`: releases the native CPU kernels' cached FFT plans (up to
+  ~1.5–2.8 GB at nside 4096).
+- pixi: a `gpu13` environment (CUDA 13) next to `gpu` (CUDA 12.9); tasks `build-native` and
+  `build-native-cuda`.
+- Documentation reorganized by topic: `docs/getting_started.md`, `conventions.md`,
+  `transforms.md`, `offgrid.md`, `masked.md`, `configuration.md`, `performance.md`,
+  `validation.md`, `architecture.md` (replacing `design.md`, `accuracy.md`, `consumers.md`
+  and `gpu.md`).
 
 ### Changed
-- **The off-grid grid covers θ in [0, π] only.** The oversampled NUFFT grid holds the θ
-  rows over `[0, π]` plus a margin past each pole (`offgrid_grid_shape(lmax, epsilon)` is
-  now `(nk/2 + W + 2, nm)`, half the rows of the double-Fourier-sphere torus) and is built
-  by separable θ and φ passes (FFT, kernel deconvolution, zero padding, inverse FFT per m,
-  then an inverse FFT per row, real for spin 0) instead of a 2-D FFT of the zero-padded
-  torus. Grid memory halves for spin > 0 and quarters for spin 0 (lmax 2000: 1.06 GB ->
-  0.53 / 0.27 GB). Results change at the rounding level. Grids and prepared point sets
-  from earlier versions do not carry over: prepare the points again.
-- **θ must lie in [0, π]** in the off-grid transforms and `prepare_points` (up to one
-  oversampled grid cell beyond a pole). A concrete `loc` outside raises `ValueError`; a
-  traced one makes the whole output NaN. Earlier versions evaluated any θ on the torus
-  extension.
-- The native spread writes the grid rows each chunk of points owns directly and buffers
-  only the rows past them (no grid-sized buffers); its chunk count follows the point count
-  and the grid (32-256, was 16). Deterministic and independent of the thread count, as
-  before; at lmax 2000, spin 2 on 16 threads: 25 / 28 / 39 ms -> 11 / 15 / 26 ms at 1e4 /
-  1e5 / 1e6 points.
-- The JAX implementation reads a real grid through its complex cast: XLA's gather of a
-  real grid does not fuse into the stencil sum (it materializes `(N, W, W)`); the complex
-  gather does, ~5x faster.
-- **Requires jax >= 0.12.1 and Python >= 3.12** (jax 0.12.1's own floor). The
-  `jaxht-native` wheels are built against jax 0.12.1: a native library built with newer
-  FFI headers does not register under an older jaxlib.
-- The pixi `gpu` environment declares its CUDA platforms with a compute capability
-  (`cuda = { driver = "12", arch = "8.0" }`), which conda-forge's cuDNN for jaxlib 0.12
-  requires; it covers A100 (8.0) and newer, including the RTX 3050 (8.6) and GH200 (9.0).
-- **A non-finite φ is refused** by the off-grid transforms and `prepare_points`, like a θ
-  outside the grid: a concrete `loc` raises `ValueError`, a traced one makes the whole
-  output NaN (earlier versions returned 0 at such a point and dropped it from the adjoint).
-  The same holds for a φ more than 2^30 grid cells from 0.
-- The native libraries carry a kernel-interface version that jht checks when it loads them:
-  a library built for another jht (a stale `native/build/`) is reported and not used.
-- `set_azimuth_fft_mode` / `set_cap_chunk` apply to the JAX ring stage only (off CPU, or
-  under `jht.set_backend("jax")`); the native CPU ring stage transforms each ring at its
-  exact length.
-- The off-grid harmonic stage (`synthesis_general`, `adjoint_synthesis_general`,
-  `sky_to_grid`, `grid_to_sky`) runs the Legendre recursion over the north half of its
-  reflection-symmetric Clenshaw-Curtis grid and reflects, as the on-grid transforms do:
-  1.5-2.7x faster synthesis and 2.4-3.1x faster adjoint at lmax 512-1024 on CPU (JAX
-  implementation, 10,000 points). Results change at the rounding level (<= 2e-13 at lmax
-  256).
+- **The off-grid grid covers θ in [0, π]** plus a margin past each pole, and is built by
+  separable θ and φ passes instead of a 2-D FFT of the double-Fourier-sphere torus. Grid
+  memory halves for spin > 0 and quarters for spin 0. `offgrid_grid_shape` changes, so grids
+  and prepared point sets from earlier versions do not carry over: prepare the points again.
+  Results change at the rounding level.
+- **Off-grid points must be valid:** θ in `[0, π]` (up to the grid's margin) and a finite
+  φ. A concrete `loc` outside raises `ValueError`; a traced one makes the whole output NaN.
+  Earlier versions evaluated any θ on the torus extension and returned 0 at a non-finite φ.
+- The off-grid harmonic stage runs the recursion over the north half of its symmetric
+  Clenshaw–Curtis grid and reflects: 1.5–2.7× faster synthesis and 2.4–3.1× faster adjoint
+  in the JAX implementation (lmax 512–1024). Results change at the rounding level.
+- **Requires jax ≥ 0.12.1 and Python ≥ 3.12.**
+- `set_azimuth_fft_mode` and `set_cap_chunk` apply to the JAX ring stage only.
+- `alm_metric_weight` returns a read-only array.
+- The pixi `gpu` environment declares compute capability ≥ 8.0, which conda-forge's cuDNN
+  requires.
 
 ### Fixed
-- **Recursion seeds on rings near a pole.** The seed of order m carries `sin^m θ` (spin 0)
-  or powers of `sin(θ/2)` and `cos(θ/2)` (spin ≠ 0), which were formed from the float64
-  `cos θ`; near a pole that loses ~1e-16·nside²/i² per power on HEALPix ring i (m × 1e-9 on
-  the first ring of nside 4096). The seeds now take `1 ∓ cos θ` from the ring geometry, on
-  the HEALPix grid and on the off-grid transforms' Clenshaw–Curtis rings. Spin 0 against
-  ducc0 on the first ring moves from 1.6e-10 / 8.1e-10 to 1.2e-11 / 6.8e-11 at nside 2048 /
-  4096; what remains there is rounding in the recursion. For spin ≠ 0, ducc0 forms these
-  factors from the float64 `cos θ` too, so jht and ducc0 now differ on the first rings (spin
-  2, ring 1: 1e-10 at nside 2048, 7e-10 at nside 4096); the seeds are gated against exact
-  values (`DISCREPANCIES.md`, `tests/test_seeds.py`). Other rings change at the rounding
-  level.
-- **Spin ≠ 0 seed constants.** They were a difference of large `lgamma` values, off by 4e-12
-  at m = 6000 and 1–2e-11 at m = 12000 (differently for +s and −s). They are now a short sum
-  of small terms, within 4e-16 of exact, and the seed's 2^m is carried by the ring terms, so
-  high-m seeds toward the equator are accurate to rounding.
-- Pointing derivatives of the off-grid transforms next to the ES kernel's support edge
-  (points within ~1e-8 grid cells of a node of the NUFFT grid): the kernel's `1 - z^2` is
-  now formed without cancellation, so the derivative, singular there, is accurate (it
-  was off by up to ~7%). Values and other points are unchanged to rounding.
+- **Recursion seeds on rings near a pole.** The seeds took their powers of `sin θ` (spin 0)
+  or of `sin(θ/2)` and `cos(θ/2)` (spin ≠ 0) from the float64 `cos θ`, which near a pole
+  loses ~1e-16·nside²/i² per power on HEALPix ring i. They now take `1 ∓ cos θ` from the
+  ring geometry, on the HEALPix grid and on the off-grid Clenshaw–Curtis rings. Spin 0
+  against ducc0 on the first ring: 1.6e-10 / 8.1e-10 → 1.2e-11 / 6.8e-11 at nside 2048 /
+  4096. For spin ≠ 0, jht now differs from ducc0 on the first rings by ducc0's own seed
+  error (`DISCREPANCIES.md`). Other rings change at the rounding level.
+- **Spin ≠ 0 seed constants** were a difference of large `lgamma` values, off by up to
+  1–2e-11 at m = 12000; they are now within 4e-16 of exact.
+- Pointing derivatives of the off-grid transforms next to the ES kernel's support edge (points
+  within ~1e-8 grid cells of a grid node) were off by up to ~7%; they are now accurate to
+  rounding.
 
 ## [0.6.0] - 2026-12-10
 

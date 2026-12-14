@@ -10,7 +10,7 @@ with ``use_weights=False``. HEALPix has no sampling theorem, so neither is exact
 
 i.e. on the normal equations ``S^T W S a = S^T W map``. It converges for a band-limited
 map because the HEALPix points are quasi-uniform; ring weights improve its conditioning
-(accuracy per ``niter``: ``docs/accuracy.md``).
+(accuracy per ``niter``: ``docs/validation.md``).
 
 :func:`jht.healpix.adjoint_synthesis` is the exact (unweighted) transpose ``S^T``, not
 an inverse.
@@ -72,7 +72,7 @@ def analysis(
     Arguments and return as in :func:`bare_analysis`; ``tables`` is used by every
     transform in the iteration. Costs ``niter + 1`` adjoint and ``niter`` forward
     transforms. Between ``lmax = nside`` and the ``1.5 nside`` ceiling more steps are
-    needed for the same accuracy (``docs/accuracy.md``).
+    needed for the same accuracy (``docs/validation.md``).
     """
     a = bare_analysis(maps, nside, lmax, spin, use_weights, tables=tables)
     for _ in range(niter):

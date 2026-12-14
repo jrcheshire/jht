@@ -3,7 +3,7 @@
 The weights are gated by their defining property -- the m=0 colatitude quadrature is
 exact for the even Legendre polynomials up to ``Lw = 2*nside`` -- not by matching
 HEALPix's shipped ``weight_ring_n*.fits`` (a different, undocumented solver; see
-``jht.weights`` and ``docs/accuracy.md``). The end-to-end accuracy is gated in
+``jht.weights`` and ``docs/validation.md``). The end-to-end accuracy is gated in
 ``tests/test_accuracy.py``.
 """
 
@@ -55,7 +55,7 @@ def test_m0_quadrature_exact_to_2nside():
 @pytest.mark.slow
 @pytest.mark.parametrize("nside", [1024, 2048, pytest.param(4096, marks=pytest.mark.heavy)])
 def test_m0_quadrature_exact_high_nside(nside):
-    """The weight solve stays m=0-exact at high nside (condition number ~2*nside,
+    """The weight solve stays m=0-exact at high nside (condition number ~1.24*nside,
     measured exactness ~1e-16; ``scripts/exploratory/weight_conditioning.py``), so the
     lmax <= nside quadrature exactness behind the deep inverse floor holds at scale."""
     q = _quadrature_moments(nside)

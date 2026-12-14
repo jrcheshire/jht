@@ -1,7 +1,7 @@
 """Real-DOF, power-spectrum and reverse-only wrappers of the transforms.
 
 The transforms are a_lm-linear and differentiate under JAX's native autodiff (no
-``custom_vjp`` on the plain transforms, which would block forward mode; ``docs/design.md``).
+``custom_vjp`` on the plain transforms, which would block forward mode; ``docs/transforms.md``).
 Reverse mode returns JAX's cotangent, ``G * conj(S^T v)`` with the ``(2 - delta_m0)``
 metric ``G`` (:func:`jht.healpix.alm_metric_weight`), i.e. the
 :func:`jht.healpix.adjoint_synthesis` kernel.
@@ -167,7 +167,7 @@ def synthesis_vjp(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> 
 
     Same values as :func:`jht.synthesis`. The VJP is one :func:`jht.adjoint_synthesis`
     call and equals native AD's cotangent, ``G * conj(S^T v)`` including the spin-2 m=0
-    E/B term (``docs/design.md``). Native AD through the Legendre recursion keeps one
+    E/B term (``docs/conventions.md``). Native AD through the Legendre recursion keeps one
     ``(lmax+1, lmax+1, 2 nside)`` table per transform for the backward; this keeps none.
     ``jax.jvp`` / ``jacfwd`` raise. A real ``alm`` is cast to complex. ``tables``:
     optional :func:`jht.legendre_tables`, used by both directions (no cotangent).

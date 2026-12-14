@@ -6,7 +6,7 @@ points and nothing else, and reports the versions jht expects.
 Loads ``jht_native_cuda``'s library (``$JHT_NATIVE_CUDA_LIB`` if set). ``CUDA_MAJOR``: the
 CUDA major version the library must be built for; ``REQUIRED_CAPABILITY``: the compute
 capability it must record (10 major + minor; the wheels: 80). Run by the wheel workflow on
-each wheel before it is published; the GPU gates themselves run on GPU hosts (``docs/gpu.md``).
+each wheel before it is published; the GPU gates themselves run on GPU hosts (``docs/validation.md``).
 """
 
 import ctypes

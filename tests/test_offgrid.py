@@ -161,7 +161,7 @@ def test_adjoint_vs_ducc(spin):
     v = rng.standard_normal(loc.shape[0]) if spin == 0 else rng.standard_normal((2, loc.shape[0]))
     b = np.atleast_2d(np.asarray(adjoint_synthesis_general(v, loc, spin=spin, lmax=lmax)))
     db = np.atleast_2d(_ducc_adjoint(v, loc, spin, lmax))
-    # At m=0, spin != 0 synthesis maps Re(a_l0) to Q and Im(a_l0) to U (docs/design.md,
+    # At m=0, spin != 0 synthesis maps Re(a_l0) to Q and Im(a_l0) to U (docs/conventions.md,
     # DISCREPANCIES.md): jht's strict adjoint keeps the Im(a_l0) component, ducc0 zeros
     # it. Compare on the m >= 1 modes.
     keep = np.arange(b.shape[1]) >= (lmax + 1) if spin != 0 else np.ones(b.shape[1], bool)

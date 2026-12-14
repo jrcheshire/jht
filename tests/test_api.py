@@ -1,6 +1,6 @@
 """Public-API contract: ``jht.__all__`` is the supported dependency surface.
 
-This guards the surface a downstream project pins against (``docs/consumers.md``): every
+This guards the surface a downstream project pins against (``docs/conventions.md``): every
 advertised name is importable and callable, the re-exports point at the real
 implementations, and the top-level round trip works. Also: the version pins of the native
 packages and the native libraries' load checks (version, interface, CUDA capability).

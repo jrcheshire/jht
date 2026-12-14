@@ -38,12 +38,17 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `native/cuda/common.cuh`, `legendre.cu` | CUDA Legendre contraction (spin 0–3, synthesis + adjoint): thread per ring, recursion in registers, coefficients staged per 32 l; synthesis batch tiles 1/2/4 (bitwise across batch); adjoint block per m, warp butterfly, 4 rings per thread, atomics when rings split over blocks (`$JHT_CUDA_ADJOINT=BT,R` picks a variant) |
 | `native/cuda/ring.cu` | CUDA on-grid ring stage: pre / post kernels around XLA FFTs (belt batched; polar caps by Bluestein at ~log2 nside lengths); the ring primitives' CUDA lowering is `_native_ring._synth_cuda` / `_adj_cuda` |
 
-Docs: `docs/design.md` (design, conventions, differentiability), `docs/accuracy.md`
-(the accuracy contract and the measured HEALPix floor), `docs/masked.md`,
-`docs/offgrid.md`, `docs/performance.md`, `docs/gpu.md`, `docs/consumers.md` (the
-operator seam a downstream depends on).
+Docs, one owner per topic (organized for lookup, current state only; history goes in
+`CHANGELOG.md` and git): `docs/getting_started.md` (install, first transforms, tests),
+`docs/conventions.md` (layouts, normalization, inner products, public API),
+`docs/transforms.md` (on-grid use, gradients, stored tables), `docs/offgrid.md`,
+`docs/masked.md`, `docs/configuration.md` (backends, settings, env vars, building the
+kernels), `docs/performance.md` (every timing, with its machine and script),
+`docs/validation.md` (every gate table: tolerance, reference, measured), `docs/architecture.md`
+(how it works, by module). Code comments cite docs by file; when renaming a doc or section,
+`git grep` for citers (src, tests, scripts, native, workflows, pyproject).
 
-## Conventions (pinned in `docs/design.md`)
+## Conventions (pinned in `docs/conventions.md`)
 
 - aₗₘ: healpy m-major triangular packing, complex, m ≥ 0; orthonormal Yₗₘ with the
   Condon–Shortley phase. Spin 2 is `(2, K)` (E, B) and maps are `(2, Npix)` (Q, U),
@@ -67,7 +72,7 @@ operator seam a downstream depends on).
 ## Validation contract
 
 - Every transform is gated against **healpy and ducc0** at an a-priori tolerance,
-  recorded in the relevant doc's gate table.
+  recorded in `docs/validation.md`.
 - Tolerances are not relaxed to make a test pass. Find the mechanism first; log any
   residual numeric mismatch in `DISCREPANCIES.md`.
 - Gate spin-2 analysis per (ℓ, m) below the ℓ ≤ 1.5·nside band-limit ceiling, so
@@ -96,7 +101,7 @@ operator seam a downstream depends on).
 - Runtime dependencies are `jax` + `numpy` only; healpy / ducc0 are test oracles in
   the pixi env, never `[project.dependencies]`.
 - GPU envs: `pixi run -e gpu ...` (CUDA 12.9) or `-e gpu13` (CUDA 13) on an NVIDIA machine
-  (`docs/gpu.md`); `pixi run -e gpu build-native-cuda` builds the CUDA kernels into
+  (`docs/configuration.md`); `pixi run -e gpu build-native-cuda` builds the CUDA kernels into
   `native/build/libjht_native_cuda.so`. The CUDA gates are `tests/test_cuda_legendre.py` and
   `tests/test_cuda_ring.py` (skipped without a GPU and the library); no CI has a GPU, so
   they run on a GPU host before a merge. Lock the CUDA envs from macOS with `osx-arm64` in

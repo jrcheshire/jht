@@ -4,7 +4,7 @@ Per ``(nside, lmax, spin)``, round-trips broadband band-limited a_lm through
 ``synthesis`` and ``analysis`` and prints the max-abs a_lm error against the input for
 four estimators: unweighted / ring-weighted (``jht.weights``), each bare (``niter=0``)
 and iterated (``niter=3``); for spin 0 also ``healpy.map2alm(use_weights=True, iter=3)``.
-Source of the inverse tables in ``docs/accuracy.md``. Run::
+Source of the inverse tables in ``docs/validation.md``. Run::
 
     pixi run python scripts/accuracy_sweep.py                          # ladder to nside 256
     pixi run python scripts/accuracy_sweep.py --max 512                # cap nside

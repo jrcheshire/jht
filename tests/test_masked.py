@@ -35,7 +35,7 @@ from jht.weights import pixel_weights  # noqa: E402
 
 ISO_TOL = 1e-12  # isometry round-trip / norm (measured ~2e-16)
 OP_TOL = 1e-10  # masked operator: dense match, symmetry (measured ~4e-15)
-PSEUDO_TOL = 1e-10  # unweighted pseudo-a_lm vs healpy/ducc (measured ~3e-15)
+PSEUDO_TOL = 1e-10  # unweighted pseudo-a_lm vs healpy (measured ~3e-15)
 RECOVER_TOL = 1e-6  # deconvolution recovers truth where well-posed (measured ~1e-13)
 DENSE_TOL = 1e-8  # CG == explicit dense solve (CG tol-limited; measured ~1e-13)
 
@@ -179,7 +179,7 @@ def test_operator_symmetric_and_psd(spin):
 
 
 # --------------------------------------------------------------------------- #
-# M-pseudo: the canonical (unweighted) pseudo-a_lm == healpy/ducc
+# M-pseudo: the canonical (unweighted) pseudo-a_lm == healpy
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("nside,lmax", [(16, 16), (32, 32)])
 @pytest.mark.parametrize("which", ["binary", "apod"])

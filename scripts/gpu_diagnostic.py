@@ -27,7 +27,7 @@ Usage::
     pixi run -e gpu python scripts/gpu_diagnostic.py --max-wall 1800   # cap total wall time
     python scripts/gpu_diagnostic.py --dry-run --limit-gb 10           # preview a 10 GB device
 
-See ``docs/gpu.md``.
+See ``docs/performance.md``.
 """
 
 from __future__ import annotations

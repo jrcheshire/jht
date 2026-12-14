@@ -28,7 +28,7 @@ from jht.healpix import (  # noqa: E402
     synthesis,
 )
 
-S_SYNTH_TOL = 1e-10  # a-priori (measured <= 1e-13; docs/accuracy.md)
+S_SYNTH_TOL = 1e-10  # a-priori (measured <= 1e-13; docs/validation.md)
 ADJ_TOL = 1e-10
 
 

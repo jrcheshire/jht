@@ -1,6 +1,6 @@
 """HEALPix RING geometry, the a_lm layout, and the on-grid transforms.
 
-Conventions (checked against healpy / ducc0; pinned in ``docs/design.md``):
+Conventions (checked against healpy / ducc0; pinned in ``docs/conventions.md``):
 
 * a_lm: healpy m-major triangular packing, ``idx(l,m) = m*(2*lmax+1-m)//2 + l``,
   only ``m >= 0`` stored, size ``(lmax+1)(lmax+2)/2``.
@@ -78,7 +78,7 @@ def alm_metric_weight(lmax: int) -> np.ndarray:
         ``jax.vjp(synthesis)(v) == G * conj(adjoint_synthesis(v))``
 
     exactly for spin 0; for spin 2 exactly at ``m>0``, the ``m=0`` modes carrying an
-    extra E/B-mixing term (``docs/design.md``).
+    extra E/B-mixing term (``docs/conventions.md``).
     """
     ms = np.concatenate([np.full(lmax + 1 - m, m) for m in range(lmax + 1)])
     w = np.where(ms == 0, 1.0, 2.0)
@@ -95,7 +95,7 @@ def _tri_dense_maps(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     * ``valid_mask[m,l]`` -> True where ``l >= m``;
     * ``pack_idx[k]`` -> flat dense index ``m*M + l`` of triangular entry ``k``, for
       ``dense_to_tri`` (dense -> alm) as the gather ``dense.ravel()[pack_idx]``; a
-      scatter there is far slower in fp64 on GPU (``docs/gpu.md``).
+      scatter there is far slower in fp64 on GPU (``docs/architecture.md``).
     """
     M = lmax + 1
     gather = np.zeros((M, M), dtype=np.int64)
@@ -252,7 +252,7 @@ def _prepare(
         warnings.warn(
             f"jht: lmax={lmax} exceeds the HEALPix band-limit ceiling 1.5*nside "
             f"(= {1.5 * nside:g} for nside={nside}); the transform is validated up to "
-            "the ceiling (to nside=4096), accuracy above it is not (see docs/accuracy.md).",
+            "the ceiling (to nside=4096), accuracy above it is not (see docs/validation.md).",
             stacklevel=2,
         )
     geo = RingInfo(nside)
@@ -513,7 +513,7 @@ def legendre_tables_nbytes(
     ``R = ceil((lmax+1)/2)`` folded rows, ``T = 2*nside`` half-grid colatitudes,
     ``K`` the l-block (``ell_block``, default the current :func:`jht.set_ell_block`
     setting) and ``nb = ceil(S/K)`` blocks over the ``S ~ lmax+2`` folded steps.
-    About 2.4 GB per table at ``nside=512, lmax=768``.
+    About 2.5 GB per table at ``nside=512, lmax=768``.
     """
     if spin not in (0, 2):
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")

@@ -6,7 +6,7 @@ differentiable under JAX's native autodiff; runtime dependencies are jax and num
 optional native CPU and CUDA kernels (:func:`set_backend`). Validated to nside <= 4096 /
 l_max <~ 6000.
 
-Conventions (``docs/design.md``): healpy m-major triangular a_lm packing, orthonormal Y_lm
+Conventions (``docs/conventions.md``): healpy m-major triangular a_lm packing, orthonormal Y_lm
 with the Condon-Shortley phase, HEALPix-internal (COSMO) polarization.
 
 float64 is opt-in per entry point; library code never touches the global JAX config.
@@ -22,8 +22,8 @@ Quick start::
     m = jht.synthesis(alm, nside, lmax, spin=0)        # a_lm -> map
     a = jht.analysis(m, nside, lmax, spin=0, niter=3)  # map -> a_lm (weighted)
 
-See ``README.md`` for an overview, ``docs/consumers.md`` for the API a downstream
-project depends on, and ``docs/gpu.md`` for GPU use.
+See ``README.md`` for an overview and ``docs/`` for the documentation; the supported API is
+``__all__`` (``docs/conventions.md``).
 """
 
 from __future__ import annotations

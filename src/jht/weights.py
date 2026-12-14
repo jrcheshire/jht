@@ -18,14 +18,14 @@ bare-estimator floor and condition the Jacobi iteration of :func:`jht.analysis`.
 Degree ``2*nside`` integrates the analysis products ``lambda_l0 lambda_l'0`` (degree
 ``l + l' <= 2*lmax``) exactly only for ``lmax <= nside``; between ``nside`` and the
 ``1.5*nside`` ceiling the residual quadrature error grows and analysis needs more
-iterations (``docs/accuracy.md``). The fully determined ``Lw = 4*nside-2`` is an
+iterations (``docs/validation.md``). The fully determined ``Lw = 4*nside-2`` is an
 ill-conditioned Vandermonde system; the minimum-norm solution regularizes the freedom
 left at ``Lw = 2*nside``.
 
 These are jht's own weights, not HEALPix's: the solver behind HEALPix's
 ``weight_ring_n*.fits`` files has no documented degree target. They are validated end to
 end (the weighted round trip matches ``healpy.map2alm(use_weights=True)``;
-``docs/accuracy.md``), not against HEALPix's weight array. Computed once per ``nside``
+``docs/validation.md``), not against HEALPix's weight array. Computed once per ``nside``
 (cached), outside any JAX trace.
 """
 
