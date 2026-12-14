@@ -196,11 +196,9 @@ def test_table_seeds_at_true_colatitude(nside):
                 assert err <= _seed_tol(float(ln_seed)), (i, spin, m, err)
 
 
-@pytest.mark.skipif(not _native.available(), reason="native kernels not built")
-@pytest.mark.usefixtures("cpu_device")
-@pytest.mark.parametrize("nside", [1024, 4096, 8192])
-def test_native_seeds_at_true_colatitude(nside):
-    """The native recursion's first row (``lambda_table``) at the HEALPix rings."""
+def check_kernel_seeds(nside: int) -> None:
+    """The first row of the native recursion on the default device (``lambda_table``: the CPU
+    or the CUDA kernels) at the HEALPix rings, against the exact seeds."""
     from jht import _native_legendre as NL
 
     geo = RingInfo(nside)
@@ -216,6 +214,13 @@ def test_native_seeds_at_true_colatitude(nside):
             exact = Decimal(sign) * _pref(spin, m, j) * ln_seed.exp()
             rel = abs(float(Decimal(got) / exact - 1))
             assert rel <= _seed_tol(float(ln_seed)), (i, spin, m, rel)
+
+
+@pytest.mark.skipif(not _native.available(), reason="native kernels not built")
+@pytest.mark.usefixtures("cpu_device")
+@pytest.mark.parametrize("nside", [1024, 4096, 8192])
+def test_native_seeds_at_true_colatitude(nside):
+    check_kernel_seeds(nside)
 
 
 def test_default_ring_logs_are_exact_in_x():
