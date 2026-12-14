@@ -88,6 +88,7 @@ def main() -> None:
     from jht._recursion import build_recursion_plan, synth_contract_eo  # noqa: E402
     from jht.healpix import RingInfo, _ring_groups, alm_size  # noqa: E402
 
+    jht.set_backend("jax")  # the JAX ring stage is what this profiles
     dev = next((d for d in jax.devices() if d.platform == "gpu"), jax.devices("cpu")[0])
     print(f"profile_compile_time  dtype={args.dtype}  device={dev}  jax={jax.__version__}")
     hdr = (

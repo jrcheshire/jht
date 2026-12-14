@@ -3,10 +3,12 @@
 Prints, per ``(nside, lmax, spin)``: the first-call wall time of ``synthesis`` /
 ``adjoint_synthesis`` (trace + XLA compile + run), the steady-state time (best of a few
 calls) of each and of ``analysis`` (``niter=3``; skipped above ``--no-map2alm-above``),
-and the process peak RSS. Run::
+and the process peak RSS (cumulative over the ladder). ``--backend`` (default ``jax``)
+selects the implementation. Run::
 
-    pixi run python scripts/bench_transforms.py            # default ladder
-    pixi run python scripts/bench_transforms.py --max 512  # cap nside
+    pixi run python scripts/bench_transforms.py                     # default ladder
+    pixi run python scripts/bench_transforms.py --max 512           # cap nside
+    pixi run python scripts/bench_transforms.py --backend native    # native CPU kernels
 
 GPU timing: ``scripts/gpu_check.py`` / ``scripts/gpu_diagnostic.py``. The table is in
 ``docs/performance.md``.
@@ -25,6 +27,7 @@ jax.config.update("jax_enable_x64", True)
 
 import numpy as np  # noqa: E402
 
+import jht  # noqa: E402
 from jht import map2alm  # noqa: E402  (alias of jht.analysis)
 from jht.healpix import adjoint_synthesis, alm_size, synthesis  # noqa: E402
 
@@ -99,13 +102,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--max", type=int, default=2048, help="largest nside to run")
     ap.add_argument("--no-map2alm-above", type=int, default=1024, help="skip map2alm above this nside")
+    ap.add_argument("--backend", default="jax", choices=["auto", "jax", "native"])
     args = ap.parse_args()
+    jht.set_backend(args.backend)
 
     hdr = (
         f"{'nside':>5} {'lmax':>5} {'npix':>10} {'spin':>4} {'compile_s':>9} "
         f"{'synth_ms':>9} {'adj_ms':>9} {'map2alm_ms':>10} {'peakRSS_MB':>10}"
     )
-    print(f"jht transform benchmark (CPU, float64, jax {jax.__version__})\n")
+    print(f"jht transform benchmark (CPU, float64, jax {jax.__version__}, backend {args.backend})\n")
     print(hdr)
     print("-" * len(hdr))
     for nside, lmax in LADDER:
