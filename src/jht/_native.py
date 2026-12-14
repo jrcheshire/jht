@@ -45,6 +45,7 @@ _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128"
             "jht_ring_synth", "jht_ring_adjoint", "jht_ring_geometry",
             "jht_sgrid_synth_f64", "jht_sgrid_synth_c128", "jht_sgrid_adjoint_f64",
             "jht_sgrid_adjoint_c128")
+_ABI = 2  # the kernels' interface version: jht_native_abi() of native/src/cpu_check.cc
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
@@ -89,6 +90,12 @@ def _load() -> ctypes.CDLL | None:
         lib = ctypes.cdll.LoadLibrary(str(path))
     except OSError as e:
         why_unavailable = f"failed to load {path}: {e}"
+        warnings.warn(f"jht: native kernels not used: {why_unavailable}", stacklevel=3)
+        return None
+    abi = getattr(lib, "jht_native_abi", None)
+    if abi is None or abi() != _ABI:  # a library of another jht version (a stale build)
+        why_unavailable = (f"{path} has kernel interface {abi() if abi else 1}, this jht needs "
+                           f"{_ABI}: rebuild it (native/build.sh)")
         warnings.warn(f"jht: native kernels not used: {why_unavailable}", stacklevel=3)
         return None
     check = getattr(lib, "jht_native_cpu_supported", None)

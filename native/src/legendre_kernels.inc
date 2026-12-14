@@ -86,7 +86,7 @@ struct Block {
       scale[i] = 0;
       if (i < n) {
         xi = xs[t0 + i];
-        seed(sd, m, s, rl, t0 + i, &pi, &scale[i]);
+        seed(sd, m, rl, t0 + i, &pi, &scale[i]);
       }
       x[i / kVW][i % kVW] = xi;
       p[i / kVW][i % kVW] = pi;

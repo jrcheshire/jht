@@ -130,23 +130,34 @@ class RingInfo:
         south = i > 3 * nside
         equ = ~north & ~south
 
+        # versine: (1 - z, 1 + z). In a polar cap the small one is i^2 / (3 nside^2) itself,
+        # which a float64 z = 1 - i^2 / (3 nside^2) holds to ~1e-16 nside^2 / i^2 only; the
+        # Legendre recursion's seeds take it from here (_recursion.ring_logs).
+        versine = np.empty((2,) + i.shape, dtype=np.float64)
+
         npr[north] = 4 * i[north]
-        z[north] = 1.0 - i[north] ** 2 / (3.0 * nside**2)
+        t = i[north] ** 2 / (3.0 * nside**2)
+        z[north] = 1.0 - t
+        versine[:, north] = t, 2.0 - t
         phi0[north] = np.pi / (4.0 * i[north])
 
         ii = 4 * nside - i[south]
         npr[south] = 4 * ii
-        z[south] = -(1.0 - ii**2 / (3.0 * nside**2))
+        t = ii**2 / (3.0 * nside**2)
+        z[south] = -(1.0 - t)
+        versine[:, south] = 2.0 - t, t
         phi0[south] = np.pi / (4.0 * ii)
 
         ieq = i[equ]
         npr[equ] = 4 * nside
         z[equ] = 4.0 / 3.0 - 2.0 * ieq / (3.0 * nside)
+        versine[:, equ] = 1.0 - z[equ], 1.0 + z[equ]
         phi0[equ] = np.where((ieq - nside) % 2 == 0, np.pi / (4.0 * nside), 0.0)
 
         self.nside = nside
         self.npix = 12 * nside**2
         self.z = z
+        self.versine = versine  # (2, nrings): 1 - z, 1 + z
         self.npix_ring = npr
         self.phi0 = phi0
         self.startpix = np.concatenate([[0], np.cumsum(npr)[:-1]])
@@ -256,6 +267,7 @@ def _prepare(
                cap_chunk=cap_chunk)
     # the recursion runs on the north half + equator: rings 0..2*nside-1
     x_half = geo.z[: 2 * nside]
+    vers = geo.versine[:, : 2 * nside]
 
     def tri_to_dense(alm):  # (K,) -> (M, lmax+1)
         return jnp.where(valid, alm[gather], 0.0 + 0.0j)
@@ -264,7 +276,7 @@ def _prepare(
         return b_dense.ravel()[pack]
 
     if spin == 0:
-        plan = build_recursion_plan(x_half, 0, lmax)
+        plan = build_recursion_plan(x_half, 0, lmax, vers)
 
         @jax.jit
         def synth(alm, lam):
@@ -279,8 +291,8 @@ def _prepare(
 
         return _Prepared(_opaque(synth), _opaque(adj))
 
-    plan_p = build_recursion_plan(x_half, 2, lmax)
-    plan_m = build_recursion_plan(x_half, -2, lmax)
+    plan_p = build_recursion_plan(x_half, 2, lmax, vers)
+    plan_m = build_recursion_plan(x_half, -2, lmax, vers)
 
     @jax.jit
     def synth2(alm2d, lam):  # (2, K) -> (2, npix)
@@ -516,12 +528,13 @@ def legendre_tables_nbytes(
 
 @lru_cache(maxsize=None)
 def _table_builder(nside: int, lmax: int, spin: int, K: int) -> Callable[[], tuple]:
-    x_half = RingInfo(nside).z[: 2 * nside]
+    geo = RingInfo(nside)
+    x_half, vers = geo.z[: 2 * nside], geo.versine[:, : 2 * nside]
     if spin == 0:
-        plan = build_recursion_plan(x_half, 0, lmax)
+        plan = build_recursion_plan(x_half, 0, lmax, vers)
         return jax.jit(lambda: (lambda_blocks_one(plan, x_half, K),))
-    plan_p = build_recursion_plan(x_half, 2, lmax)
-    plan_m = build_recursion_plan(x_half, -2, lmax)
+    plan_p = build_recursion_plan(x_half, 2, lmax, vers)
+    plan_m = build_recursion_plan(x_half, -2, lmax, vers)
     return jax.jit(lambda: tuple(lambda_blocks_two(plan_p, plan_m, x_half, K)))
 
 

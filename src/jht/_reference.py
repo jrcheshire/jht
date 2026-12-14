@@ -18,10 +18,10 @@ from ._recursion import normalized_legendre, spin_weighted_lambda
 from .healpix import RingInfo, alm_column_base
 
 
-def _ring_coeffs_spin0(alm, x, lmax: int) -> jax.Array:
+def _ring_coeffs_spin0(alm, x, lmax: int, versine=None) -> jax.Array:
     rows = []
     for m in range(lmax + 1):
-        lam = normalized_legendre(x, m, lmax)
+        lam = normalized_legendre(x, m, lmax, versine)
         base = alm_column_base(m, lmax)
         a_m = alm[base : base + (lmax - m + 1)]
         rows.append(jnp.tensordot(a_m, lam, axes=([0], [0])))
@@ -36,12 +36,12 @@ def _ring_to_pixels(Gm, npix_ring: int, lmax: int) -> jax.Array:
     return jnp.real(jnp.fft.ifft(C) * npix_ring)
 
 
-def _spin2_ring_coeffs(aE, aB, x, lmax: int):
+def _spin2_ring_coeffs(aE, aB, x, lmax: int, versine=None):
     fp, fm = [], []
     for m in range(lmax + 1):
         lmin = max(m, 2)
-        lp = spin_weighted_lambda(x, m, 2, lmax)
-        lm = spin_weighted_lambda(x, m, -2, lmax)
+        lp = spin_weighted_lambda(x, m, 2, lmax, versine)
+        lm = spin_weighted_lambda(x, m, -2, lmax, versine)
         base = alm_column_base(m, lmax)
         off = lmin - m
         aEc = aE[base + off : base + (lmax - m + 1)]
@@ -53,8 +53,8 @@ def _spin2_ring_coeffs(aE, aB, x, lmax: int):
 
 def _synthesis_spin2(alm, nside: int, lmax: int) -> jax.Array:
     geo = RingInfo(nside)
-    x = jnp.asarray(geo.z)
-    Fp, Fm = _spin2_ring_coeffs(alm[0], alm[1], x, lmax)
+    x, versine = jnp.asarray(geo.z), geo.versine
+    Fp, Fm = _spin2_ring_coeffs(alm[0], alm[1], x, lmax, versine)
     m_pos = jnp.arange(lmax + 1)
     q_rings, u_rings = [], []
     for r in range(geo.nrings):
@@ -71,7 +71,7 @@ def _synthesis_spin2(alm, nside: int, lmax: int) -> jax.Array:
 
 def _adjoint_synthesis_spin2(maps, nside: int, lmax: int) -> jax.Array:
     geo = RingInfo(nside)
-    x = jnp.asarray(geo.z)
+    x, versine = jnp.asarray(geo.z), geo.versine
     m_pos = jnp.arange(lmax + 1)
     fpb, fmb = [], []
     for r in range(geo.nrings):
@@ -87,8 +87,8 @@ def _adjoint_synthesis_spin2(maps, nside: int, lmax: int) -> jax.Array:
     aE_blocks, aB_blocks = [], []
     for m in range(lmax + 1):
         lmin = max(m, 2)
-        lp = spin_weighted_lambda(x, m, 2, lmax)
-        lm = spin_weighted_lambda(x, m, -2, lmax)
+        lp = spin_weighted_lambda(x, m, 2, lmax, versine)
+        lm = spin_weighted_lambda(x, m, -2, lmax, versine)
         p2 = jnp.tensordot(lp, Fpb[m], axes=([1], [0]))
         m2 = jnp.tensordot(lm, Fmb[m], axes=([1], [0]))
         ae = 0.5 * (-p2 - m2)
@@ -109,8 +109,8 @@ def synthesis_reference(alm, nside: int, lmax: int, spin: int = 0) -> jax.Array:
     if spin != 0:
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
     geo = RingInfo(nside)
-    x = jnp.asarray(geo.z)
-    Fm = _ring_coeffs_spin0(alm, x, lmax)
+    x, versine = jnp.asarray(geo.z), geo.versine
+    Fm = _ring_coeffs_spin0(alm, x, lmax, versine)
     m_pos = jnp.arange(lmax + 1)
     rings = []
     for r in range(geo.nrings):
@@ -126,7 +126,7 @@ def adjoint_synthesis_reference(m, nside: int, lmax: int, spin: int = 0) -> jax.
     if spin != 0:
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
     geo = RingInfo(nside)
-    x = jnp.asarray(geo.z)
+    x, versine = jnp.asarray(geo.z), geo.versine
     m_pos = jnp.arange(lmax + 1)
     Vm_cols = []
     for r in range(geo.nrings):
@@ -137,6 +137,6 @@ def adjoint_synthesis_reference(m, nside: int, lmax: int, spin: int = 0) -> jax.
     Vm = jnp.stack(Vm_cols, axis=1)
     blocks = []
     for mm in range(lmax + 1):
-        lam = normalized_legendre(x, mm, lmax)
+        lam = normalized_legendre(x, mm, lmax, versine)
         blocks.append(jnp.tensordot(lam, Vm[mm], axes=([1], [0])))
     return jnp.concatenate(blocks)

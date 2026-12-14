@@ -11,3 +11,7 @@ extern "C" int jht_native_cpu_supported() {
   return 1;
 #endif
 }
+
+// The kernels' interface version (FFI arguments and their meaning): jht loads a library only
+// if it matches jht._native._ABI. Bump both when a handler's signature or semantics change.
+extern "C" int jht_native_abi() { return 2; }

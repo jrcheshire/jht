@@ -190,3 +190,22 @@ def test_native_backend_on_a_cuda_only_install(monkeypatch):
     monkeypatch.setattr(_backend, "default_platform", lambda: "cpu")
     with pytest.raises(RuntimeError, match="unavailable"):
         _backend.use_native("the off-grid read", plan, g, x, x)
+
+
+def test_native_refuses_a_library_of_another_interface(monkeypatch):
+    """A library whose kernel interface version is not this jht's is reported and not used."""
+    import ctypes
+
+    import pytest
+
+    from jht import _native
+
+    if not _native.available():
+        pytest.skip("native kernels not built")
+    path = _native._library_path()
+    monkeypatch.setattr(_native, "_library_path", lambda: path)
+    monkeypatch.setattr(_native, "_ABI", _native._ABI + 1)
+    monkeypatch.setattr(_native, "why_unavailable", _native.why_unavailable)  # restored after
+    assert ctypes.cdll.LoadLibrary(str(path)).jht_native_abi() == _native._ABI - 1
+    with pytest.warns(UserWarning, match="kernel interface"):
+        assert _native._load() is None

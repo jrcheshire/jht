@@ -33,6 +33,7 @@ _TARGETS = (("jht_cuda_legendre_lambda", "jht_legendre_lambda"),
 _COVERED = frozenset({(k, s) for k in ("legendre_synth", "legendre_adjoint") for s in range(4)}
                      | {(k, s) for k in ("ring_synth", "ring_adjoint") for s in (0, 2)})
 
+_ABI = 2  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
 _state: dict[str, bool] = {}
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
 
@@ -81,6 +82,12 @@ def _load() -> bool:
         lib = ctypes.cdll.LoadLibrary(str(path))
     except OSError as e:
         why_unavailable = f"failed to load {path}: {e}"
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
+    abi = getattr(lib, "jht_cuda_abi", None)
+    if abi is None or abi() != _ABI:  # a library of another jht version (a stale build)
+        why_unavailable = (f"{path} has kernel interface {abi() if abi else 1}, this jht needs "
+                           f"{_ABI}: rebuild it (native/cuda/build.sh)")
         warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
         return False
     check = getattr(lib, "jht_cuda_driver_supported", None)

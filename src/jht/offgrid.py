@@ -86,8 +86,11 @@ def _prepare(lmax: int, spin: int, epsilon: float) -> _OffgridPrep:
     # The CC grid is reflection-symmetric (ring i <-> ntheta_s-1-i): the recursion runs over
     # the north half (+ equator) only; see _recursion "North/South (equatorial) symmetry".
     t_half = (ntheta_s + 1) // 2
-    plan_pos = build_recursion_plan(x_cc[:t_half], spin, lmax)
-    plan_neg = plan_pos if spin == 0 else build_recursion_plan(x_cc[:t_half], -spin, lmax)
+    # 1 -+ cos(theta) from theta itself, for the recursion's seeds near the pole
+    half = theta_cc[:t_half] / 2.0
+    vers = (2.0 * np.sin(half) ** 2, 2.0 * np.cos(half) ** 2)
+    plan_pos = build_recursion_plan(x_cc[:t_half], spin, lmax, vers)
+    plan_neg = plan_pos if spin == 0 else build_recursion_plan(x_cc[:t_half], -spin, lmax, vers)
     ntheta_d = 2 * ntheta_s - 2  # DFS period
     nplan = nufft_plan(ntheta_d, 2 * lmax + 1, epsilon, True)
     mrows = np.arange(lmax + 1) if spin == 0 else np.arange(-lmax, lmax + 1)

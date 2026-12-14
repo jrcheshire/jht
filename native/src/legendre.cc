@@ -7,8 +7,10 @@
 //   s != 0: {}_s lambda_{l,m}(theta) = pref_l d^l_{-m,s}(theta), pref_l = (-1)^m sqrt((2l+1)/4pi),
 //           from the Wigner-d recursion d_l = (alpha_l x + beta_l) d_{l-1} - gamma_l d_{l-2}.
 // x = cos(theta). Coefficients are the formulas of jht._recursion._plan_arrays; the seed
-// at l = lmin is the one of jht._recursion._seed_vectors_np (constants passed in from
-// Python), its log-magnitude evaluated per colatitude.
+// at l = lmin is sign exp(c + pow_cos lc + pow_sin ls) with the per-order constants of
+// jht._recursion._seed_vectors_np and the per-ring logarithms of jht._recursion.ring_logs,
+// lc = log(1 + cos theta) / 2 and ls = log(1 - cos theta) / 2, all passed in from Python
+// (the ring geometry knows 1 - cos theta near a pole; a float64 cos theta does not).
 //
 // The recursion runs on mu_l = value_l / f_l, f_lmin = f_lmin+1 = 1, f_l = gamma_l f_{l-2}, which
 // turns the step into two fused multiply-adds, mu_l = (alpha'_l x + beta'_l) mu_{l-1} - mu_{l-2}
@@ -55,9 +57,9 @@ constexpr double kInv4Pi = 0.0795774715459476678844418816862571882;  // 1 / (4 p
 // Seed constants of one spin for every order m (from jht._recursion._seed_vectors_np).
 struct Seeds {
   const double* sign;       // (M,) sign of d^lmin (s != 0) or of lambda_mm (s == 0)
-  const double* log_const;  // (M,) theta-independent log-magnitude
-  const int64_t* pow_cos;   // (M,) exponent of cos(theta/2) (s != 0)
-  const int64_t* pow_sin;   // (M,) exponent of sin(theta/2) (s != 0)
+  const double* log_const;  // (M,) c: the log-magnitude's constant, less lmin log 2
+  const int64_t* pow_cos;   // (M,) exponent of sqrt(2) cos(theta/2)
+  const int64_t* pow_sin;   // (M,) exponent of sqrt(2) sin(theta/2)
 };
 
 // Recurrence coefficients of one (m, s): index l produces nu_l, l = lmin+1 .. lmax (after
@@ -133,33 +135,21 @@ struct Coeffs {
   }
 };
 
-// Per-ring logarithms the seeds need, computed once per call: log sin(theta) (spin 0),
-// log cos(theta/2) and log sin(theta/2) (spin != 0); -inf at a pole.
+// Per-ring logarithms of the seeds (from jht._recursion.ring_logs; -inf at a pole).
 struct RingLogs {
-  std::vector<double> lsin, lcos_h, lsin_h;
-
-  RingLogs(const double* x, int64_t T) : lsin(T), lcos_h(T), lsin_h(T) {
-    for (int64_t t = 0; t < T; ++t) {
-      lsin[t] = std::log(std::sqrt(std::fmax(0.0, 1.0 - x[t] * x[t])));
-      lcos_h[t] = std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 + x[t]) / 2.0))));
-      lsin_h[t] = std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 - x[t]) / 2.0))));
-    }
-  }
+  const double* ls;  // (T,) log(1 - cos theta) / 2 = log(sqrt(2) sin(theta/2))
+  const double* lc;  // (T,) log(1 + cos theta) / 2 = log(sqrt(2) cos(theta/2))
 };
 
 // The seed (recursion value at l = lmin: lambda_mm for s == 0, d^lmin for s != 0) of order m
-// at ring t as a mantissa and a scale.
-inline void seed(const Seeds& sd, int64_t m, int64_t s, const RingLogs& rl, int64_t t,
-                 double* mant, int* scale) {
+// at ring t as a mantissa and a scale. A zero power skips its term (no 0 * -inf at a pole).
+inline void seed(const Seeds& sd, int64_t m, const RingLogs& rl, int64_t t, double* mant,
+                 int* scale) {
   double log_abs = sd.log_const[m];
-  double sign = sd.sign[m];
-  if (s == 0) {
-    if (m > 0) log_abs += static_cast<double>(m) * rl.lsin[t];
-  } else {
-    const int64_t pc = sd.pow_cos[m], ps = sd.pow_sin[m];
-    if (pc > 0) log_abs += static_cast<double>(pc) * rl.lcos_h[t];
-    if (ps > 0) log_abs += static_cast<double>(ps) * rl.lsin_h[t];
-  }
+  const double sign = sd.sign[m];
+  const int64_t pc = sd.pow_cos[m], ps = sd.pow_sin[m];
+  if (pc > 0) log_abs += static_cast<double>(pc) * rl.lc[t];
+  if (ps > 0) log_abs += static_cast<double>(ps) * rl.ls[t];
   if (!(log_abs > -HUGE_VAL)) {  // -inf: a pole where this order vanishes
     *mant = 0.0;
     *scale = 0;
@@ -179,7 +169,7 @@ void column(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, int64_t lmax
   for (int64_t t = 0; t < T; ++t) {
     double p, q = 0.0;
     int scale;
-    seed(sd, m, s, rl, t, &p, &scale);
+    seed(sd, m, rl, t, &p, &scale);
     out[lmin * T + t] = scale == 0 ? c.pref[lmin] * p : 0.0;
     for (int64_t l = lmin + 1; l <= lmax; ++l) {
       const double r = q + (c.alpha[l] * x[t] + c.beta[l]) * p;
@@ -197,6 +187,7 @@ void column(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, int64_t lmax
 
 // Debug / test target: the full columns of the orders ms at the colatitudes x.
 ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
+                      ffi::Buffer<ffi::F64, 1> ls, ffi::Buffer<ffi::F64, 1> lc,
                       ffi::Buffer<ffi::S64, 1> ms, ffi::Buffer<ffi::F64, 1> sign,
                       ffi::Buffer<ffi::F64, 1> log_const, ffi::Buffer<ffi::S64, 1> pow_cos,
                       ffi::Buffer<ffi::S64, 1> pow_sin, ffi::ResultBuffer<ffi::F64, 3> out,
@@ -208,6 +199,8 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
   if (sign.dimensions()[0] != M || log_const.dimensions()[0] != M ||
       pow_cos.dimensions()[0] != M || pow_sin.dimensions()[0] != M)
     return ffi::Error::InvalidArgument("seed vectors must have lmax + 1 entries");
+  if (ls.dimensions()[0] != T || lc.dimensions()[0] != T)
+    return ffi::Error::InvalidArgument("ring logarithms must have len(x) entries");
   if (out->dimensions()[0] != nm || out->dimensions()[1] != M || out->dimensions()[2] != T)
     return ffi::Error::InvalidArgument("output shape must be (len(ms), lmax + 1, len(x))");
   const int64_t* mv = ms.typed_data();
@@ -217,7 +210,7 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
                  pow_sin.typed_data()};
   const double* xv = x.typed_data();
   double* o = out->typed_data();
-  const RingLogs rl(xv, T);
+  const RingLogs rl{ls.typed_data(), lc.typed_data()};
   parallel_for(pool, nm, [&](int64_t i) {
     Coeffs c;
     c.build(mv[i], spin, lmax);
@@ -229,8 +222,10 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
 auto lambda_binding() {
   return ffi::Ffi::Bind()
       .Ctx<ffi::ThreadPool>()
-      .Arg<ffi::Buffer<ffi::F64, 1>>()
-      .Arg<ffi::Buffer<ffi::S64, 1>>()
+      .Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+      .Arg<ffi::Buffer<ffi::F64, 1>>()  // ls
+      .Arg<ffi::Buffer<ffi::F64, 1>>()  // lc
+      .Arg<ffi::Buffer<ffi::S64, 1>>()  // ms
       .Arg<ffi::Buffer<ffi::F64, 1>>()
       .Arg<ffi::Buffer<ffi::F64, 1>>()
       .Arg<ffi::Buffer<ffi::S64, 1>>()
@@ -359,8 +354,8 @@ ffi::Error check_seeds(int64_t M, const SeedArg& a, const SeedArg& b, const PowA
 }
 
 ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
-                     ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
-                     PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                     ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
+                     SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                      ffi::ResultBuffer<ffi::C128, 5> out, int64_t spin, int64_t lmax) {
   const auto cd = coef.dimensions();
   const Shape sh{cd[0], cd[1], cd[2], cd[3], x.dimensions()[0], spin, lmax,
@@ -371,6 +366,8 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != sh.nch || od[2] != 2 || od[3] != sh.M || od[4] != sh.T)
     return ffi::Error::InvalidArgument("output must be (B, nch, 2, lmax + 1, len(x))");
+  if (ls.dimensions()[0] != sh.T || lc.dimensions()[0] != sh.T)
+    return ffi::Error::InvalidArgument("ring logarithms must have len(x) entries");
   if (auto e = check_seeds(sh.M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
   if (auto e = check_seeds(sh.M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
   const Seeds sd[2] = {{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
@@ -378,7 +375,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   const auto* c = reinterpret_cast<const double*>(coef.typed_data());
   auto* o = reinterpret_cast<double*>(out->typed_data());
   const double* xv = x.typed_data();
-  const RingLogs rl(xv, sh.T);
+  const RingLogs rl{ls.typed_data(), lc.typed_data()};
   const bool fused = use_fused(sh.B, spin, false);
   // spin 0 at the spin-s width when fused (see the vector widths above); bitwise the same
   // output, as each ring's sums take the same steps in the same order at either width
@@ -388,8 +385,8 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
 }
 
 ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
-                       ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
-                       PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                       ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
+                       SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                        ffi::ResultBuffer<ffi::C128, 4> out, int64_t spin, int64_t lmax) {
   const auto vd = V.dimensions();
   const Shape sh{vd[0], vd[1], vd[3], lmax + 1, x.dimensions()[0], spin, lmax,
@@ -400,6 +397,8 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != sh.nch || od[2] != sh.M || od[3] != sh.L1)
     return ffi::Error::InvalidArgument("output must be (B, nch, lmax + 1, lmax + 1)");
+  if (ls.dimensions()[0] != sh.T || lc.dimensions()[0] != sh.T)
+    return ffi::Error::InvalidArgument("ring logarithms must have len(x) entries");
   if (auto e = check_seeds(sh.M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
   if (auto e = check_seeds(sh.M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
   const Seeds sd[2] = {{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
@@ -407,7 +406,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const auto* v = reinterpret_cast<const double*>(V.typed_data());
   auto* o = reinterpret_cast<double*>(out->typed_data());
   const double* xv = x.typed_data();
-  const RingLogs rl(xv, sh.T);
+  const RingLogs rl{ls.typed_data(), lc.typed_data()};
   auto* adjoint_m_fn = spin == 0 ? &spin0::adjoint_m : &spins::adjoint_m;
   const bool fused = use_fused(sh.B, spin, true);
   parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m_fn(sd, sh, m, xv, rl, v, o, fused); });
@@ -419,7 +418,9 @@ auto contract_binding() {
   return ffi::Ffi::Bind()
       .Ctx<ffi::ThreadPool>()
       .template Arg<ffi::Buffer<ffi::C128, RankIn>>()
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()
+      .template Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+      .template Arg<SeedArg>()                   // ls
+      .template Arg<SeedArg>()                   // lc
       .template Arg<SeedArg>()
       .template Arg<SeedArg>()
       .template Arg<PowArg>()
