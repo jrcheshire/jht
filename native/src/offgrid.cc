@@ -514,6 +514,7 @@ ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 3> grid, ffi::Buffer<ff
                     ffi::ResultBuffer<T, 2> out, int64_t W,
                     double scale_k, double scale_m, double beta, int64_t order, int64_t k0,
                     int64_t window) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const int64_t B = grid.dimensions()[0], nk = grid.dimensions()[1], nm = grid.dimensions()[2];
   if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
   const int64_t npts = x.dimensions()[0];
@@ -532,6 +533,7 @@ ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 3> grid, ffi::Buffer<ff
     });
   });
   return run.failure() ? run : err;
+  });
 }
 
 template <ffi::DataType T>
@@ -541,6 +543,7 @@ ffi::Error SpreadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 2> vals, ffi::Buffer<
                       ffi::ResultBuffer<T, 3> grid, int64_t W,
                       double scale_k, double scale_m, double beta, int64_t order, int64_t k0,
                       int64_t window) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const int64_t B = grid->dimensions()[0], nk = grid->dimensions()[1],
                 nm = grid->dimensions()[2];
   if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
@@ -560,6 +563,7 @@ ffi::Error SpreadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 2> vals, ffi::Buffer<
     });
   });
   return run.failure() ? run : err;
+  });
 }
 
 template <ffi::DataType T>

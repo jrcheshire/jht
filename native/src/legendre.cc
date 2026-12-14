@@ -192,6 +192,7 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
                       ffi::Buffer<ffi::F64, 1> log_const, ffi::Buffer<ffi::S64, 1> pow_cos,
                       ffi::Buffer<ffi::S64, 1> pow_sin, ffi::ResultBuffer<ffi::F64, 3> out,
                       int64_t spin, int64_t lmax) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const int64_t T = x.dimensions()[0], nm = ms.dimensions()[0], M = lmax + 1;
   if (spin < -3 || spin > 3) return ffi::Error::InvalidArgument("|spin| must be <= 3");
   // column() writes its first row at l = max(m, |spin|)
@@ -217,6 +218,7 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
     column(sd, c, mv[i], spin, lmax, xv, rl, T, o + i * M * T);
   });
   return ffi::Error::Success();
+  });
 }
 
 auto lambda_binding() {
@@ -357,6 +359,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
                      ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
                      SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                      ffi::ResultBuffer<ffi::C128, 5> out, int64_t spin, int64_t lmax) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto cd = coef.dimensions();
   const Shape sh{cd[0], cd[1], cd[2], cd[3], x.dimensions()[0], spin, lmax,
                  sorted_polar_first(x.typed_data(), x.dimensions()[0])};
@@ -382,12 +385,14 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   auto* synth_m_fn = spin == 0 && !fused ? &spin0::synth_m : &spins::synth_m;
   parallel_for(pool, sh.M, [&](int64_t m) { synth_m_fn(sd, sh, m, xv, rl, c, o, fused); });
   return ffi::Error::Success();
+  });
 }
 
 ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
                        ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
                        SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                        ffi::ResultBuffer<ffi::C128, 4> out, int64_t spin, int64_t lmax) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto vd = V.dimensions();
   const Shape sh{vd[0], vd[1], vd[3], lmax + 1, x.dimensions()[0], spin, lmax,
                  sorted_polar_first(x.typed_data(), x.dimensions()[0])};
@@ -411,6 +416,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const bool fused = use_fused(sh.B, spin, true);
   parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m_fn(sd, sh, m, xv, rl, v, o, fused); });
   return ffi::Error::Success();
+  });
 }
 
 template <int RankIn, int RankOut>

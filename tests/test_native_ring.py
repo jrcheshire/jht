@@ -41,9 +41,10 @@ RING_TOL = 1e-12
 ADJ_TOL = 1e-14
 
 # lmax below, at and above the band-limit ceiling, up to 3 nside (m folds several times
-# into the small polar rings); odd and even
-CASES = [(1, 1), (1, 3), (2, 1), (2, 5), (2, 6), (4, 2), (4, 9), (4, 12), (8, 4), (8, 17),
-         (8, 24), (32, 47), (32, 96)]
+# into the small polar rings), odd and even; lmax >= 4 nside, where m also wraps on the belt
+# rings ((2, 9), (3, 13)); an nside that is not a power of two ((3, 8), (3, 13))
+CASES = [(1, 1), (1, 3), (2, 1), (2, 5), (2, 6), (2, 9), (3, 8), (3, 13), (4, 2), (4, 9),
+         (4, 12), (8, 4), (8, 17), (8, 24), (32, 47), (32, 96)]
 
 
 @contextlib.contextmanager

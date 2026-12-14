@@ -302,6 +302,7 @@ ffi::Error check_common(int64_t nside, int64_t lmax, int64_t spin) {
 ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> F,
                      ffi::ResultBuffer<ffi::F64, 3> out, int64_t nside, int64_t lmax, int64_t spin,
                      int64_t minus_m0) {
+  return jht_native::guarded([&]() -> ffi::Error {
   if (auto e = check_common(nside, lmax, spin); e.failure()) return e;
   const auto fd = F.dimensions();
   const Shape sh{fd[0], fd[1], lmax + 1, 2 * nside, nside, 12 * nside * nside, spin};
@@ -324,11 +325,13 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> F,
       synth_block(sh, f, o, block_rings(sh, plans, k, ns), ns, minus_m0 != 0, s);
   });
   return ffi::Error::Success();
+  });
 }
 
 ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
                        ffi::ResultBuffer<ffi::C128, 5> out, int64_t nside, int64_t lmax,
                        int64_t spin) {
+  return jht_native::guarded([&]() -> ffi::Error {
   if (auto e = check_common(nside, lmax, spin); e.failure()) return e;
   const auto md = map.dimensions();
   const Shape sh{md[0], spin == 0 ? 1 : 2, lmax + 1, 2 * nside, nside, 12 * nside * nside, spin};
@@ -355,10 +358,12 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
           for (int64_t m = 0; m < sh.M; ++m) v[sh.f(b, c, 1, m, sh.T - 1)] = cplx(0.0, 0.0);
   });
   return ffi::Error::Success();
+  });
 }
 
 // (nrings, 3): N, first pixel, shift, for each 1-based ring 1 .. 4 nside - 1 (test target).
 ffi::Error GeometryImpl(ffi::ResultBuffer<ffi::S64, 2> out, int64_t nside) {
+  return jht_native::guarded([&]() -> ffi::Error {
   if (nside < 1) return ffi::Error::InvalidArgument("nside must be >= 1");
   const auto od = out->dimensions();
   if (od[0] != 4 * nside - 1 || od[1] != 3)
@@ -371,6 +376,7 @@ ffi::Error GeometryImpl(ffi::ResultBuffer<ffi::S64, 2> out, int64_t nside) {
     o[3 * (i - 1) + 2] = g.shift ? 1 : 0;
   }
   return ffi::Error::Success();
+  });
 }
 
 auto synth_binding() {

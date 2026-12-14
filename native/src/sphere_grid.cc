@@ -296,6 +296,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> legs,
                      ffi::Buffer<ffi::F64, 1> ts, ffi::Buffer<ffi::F64, 1> rs,
                      ffi::ResultBuffer<DT, 3> grid, int64_t spin, int64_t ns, int64_t nk,
                      int64_t k0, int64_t nm) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto ld = legs.dimensions(), gd = grid->dimensions();
   Geom g;
   if (auto e = make_geom(ld[0], ld[1], ld[3], ld[4], spin, ns, nk, k0, gd[1], nm,
@@ -310,6 +311,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> legs,
   auto* out = reinterpret_cast<double*>(grid->typed_data());
   synth<DT == ffi::F64>(pool, g, L, ts.typed_data(), rs.typed_data(), out);
   return ffi::Error::Success();
+  });
 }
 
 template <ffi::DataType DT>
@@ -317,6 +319,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<DT, 3> grid,
                        ffi::Buffer<ffi::F64, 1> ts, ffi::Buffer<ffi::F64, 1> rs,
                        ffi::ResultBuffer<ffi::C128, 5> legs, int64_t spin, int64_t ns,
                        int64_t nk, int64_t k0, int64_t nm) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto ld = legs->dimensions(), gd = grid.dimensions();
   Geom g;
   if (auto e = make_geom(ld[0], ld[1], ld[3], ld[4], spin, ns, nk, k0, gd[1], nm,
@@ -331,6 +334,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<DT, 3> grid,
   auto* V = reinterpret_cast<cplx*>(legs->typed_data());
   adjoint<DT == ffi::F64>(pool, g, G, ts.typed_data(), rs.typed_data(), V);
   return ffi::Error::Success();
+  });
 }
 
 template <ffi::DataType DT>
