@@ -182,6 +182,6 @@ ignore_missing_imports = true
 # `slow`: oracle / sweep tests excluded from the fast CI gate (`pixi run test-fast`), run by the
 # full suite (`pixi run test`, full-suite.yml). `heavy`: excluded from CI, run locally.
 markers = [
-  "slow: heavy oracle / sweep test; run by the full suite + nightly, not the fast gate",
+  "slow: heavy oracle / sweep test; run by the full suite, not the fast gate",
   "heavy: peak memory beyond a GitHub-hosted runner (>3 GB); run locally (`pixi run test`), never in CI",
 ]
