@@ -10,7 +10,8 @@ imported from there), with the CUDA kernels in place of the CPU ones:
 * the contraction (synthesis and adjoint, spin 0 .. 3): ``CONTRACT_TOL`` against the JAX
   contraction (theta >= 0.03) on every geometry, finite, zero where no order is active; one
   geometry (``range1000``) has orders that come into range and grow to significance, so the
-  rescaling of values below the range is gated;
+  rescaling of values below the range is gated; one (``chunks1100``) has more rings than an
+  adjoint block takes at once;
   ``ADJ_TOL`` for the transpose identity;
 * synthesis: each output element is one thread's sum in a fixed order, so repeated calls, a
   batch against its members alone, and eager against compiled calls agree bitwise. Adjoint:
@@ -151,7 +152,11 @@ def _range_grid():
 CASES = ([(f"{k}{lmax}-s{sp}", (lambda k=k, lmax=lmax, sp=sp: TNL._half_grid(k, lmax, sp)), lmax, sp)
           for k, lmax, sp in TNL.GEOMETRIES]
          + [(f"{c[0]}-s{c[3]}", c[1], c[2], c[3]) for c in TNL.FUSED_CASES]
-         + [(f"range1000-s{sp}", _range_grid, 1000, sp) for sp in (0, 2)])
+         + [(f"range1000-s{sp}", _range_grid, 1000, sp) for sp in (0, 2)]
+         # 1100 rings at lmax 1100: an adjoint block (one per order m here) walks several ring
+         # chunks of 4 x 128 rings
+         + [(f"chunks1100-s{sp}", (lambda: TNL._polar_grid(1100, 0.05)), 1100, sp)
+            for sp in (0, 2)])
 IDS = [c[0] for c in CASES]
 
 
