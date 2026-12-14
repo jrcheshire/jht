@@ -11,7 +11,8 @@ imported from there), with the CUDA kernels in place of the CPU ones:
   contraction (theta >= 0.03) on every geometry, finite, zero where no order is active; one
   geometry (``range1000``) has orders that come into range and grow to significance, so the
   rescaling of values below the range is gated; one (``chunks1100``) has more rings than an
-  adjoint block takes at once;
+  adjoint block takes at once; one (``groups1100``) splits each order's rings over several
+  adjoint blocks;
   ``ADJ_TOL`` for the transpose identity;
 * synthesis: each output element is one thread's sum in a fixed order, so repeated calls, a
   batch against its members alone, and eager against compiled calls agree bitwise. Adjoint:
@@ -156,7 +157,10 @@ CASES = ([(f"{k}{lmax}-s{sp}", (lambda k=k, lmax=lmax, sp=sp: TNL._half_grid(k, 
          # 1100 rings at lmax 1100: an adjoint block (one per order m here) walks several ring
          # chunks of 4 x 128 rings
          + [(f"chunks1100-s{sp}", (lambda: TNL._polar_grid(1100, 0.05)), 1100, sp)
-            for sp in (0, 2)])
+            for sp in (0, 2)]
+         # 1100 rings at lmax 40: few orders, so each order's rings split over several adjoint
+         # blocks, which add with atomics (any GPU, default variant)
+         + [(f"groups1100-s{sp}", (lambda: TNL._polar_grid(1100, 0.05)), 40, sp) for sp in (0, 2)])
 IDS = [c[0] for c in CASES]
 
 
