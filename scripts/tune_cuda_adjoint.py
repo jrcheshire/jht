@@ -4,7 +4,7 @@
 captures the handler's choice). One JSON line per case to ``--out`` (and stdout).
 
     pixi run -e gpu python scripts/tune_cuda_adjoint.py --nside 256 512 1024 2048 \\
-        --spins 0 2 --batch 1 8 --out tune_adjoint_gh200.jsonl
+        --spins 0 2 --batch 1 8 --out tune_adjoint.jsonl
 """
 
 from __future__ import annotations
@@ -51,10 +51,11 @@ def main():
     rng = np.random.default_rng(0)
     for nside in args.nside:
         lmax = 3 * nside // 2 - 1
-        x = RingInfo(nside).z[: 2 * nside]
+        geo = RingInfo(nside)
+        x = geo.z[: 2 * nside]
         for spin in args.spins:
             nch = 1 if spin == 0 else 2
-            kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x))
+            kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x, geo.versine[:, : 2 * nside]))
             for B in args.batch:
                 shape = (B, nch, 2, lmax + 1, 2 * nside)
                 V = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))

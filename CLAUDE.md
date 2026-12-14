@@ -21,7 +21,7 @@ nothing in `src/` should assume a particular downstream pipeline.
 | module | contents |
 |---|---|
 | `healpix.py` | on-grid `synthesis` and its exact transpose `adjoint_synthesis`; ring geometry, aₗₘ packing |
-| `_recursion.py` | normalized associated-Legendre ℓ-recursion with branch-free log-renormalization |
+| `_recursion.py` | normalized associated-Legendre ℓ-recursion with branch-free log-renormalization; seeds from per-order constants and per-ring logarithms (`ring_logs`) |
 | `_azimuth.py` | per-ring azimuthal FFTs (unrolled, or the looped/chirp-z mode for O(1) compiled kernels) |
 | `_analysis.py`, `weights.py` | `analysis` / `map2alm` (ring quadrature weights + Jacobi iteration), `bare_analysis` |
 | `diff.py` | real-DOF transforms (`synthesis_real`, `analysis_real`, …), `bandpower`, reverse-only `*_vjp` |
@@ -34,16 +34,21 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `_native_legendre.py`, `native/src/legendre.cc`, `legendre_kernels.inc` | native half-grid Legendre / Wigner-d contraction (on-grid spin 0/2, off-grid harmonic stage spin 0–3); dispatch via `platform_dependent`; the `.inc` holds the vector-width-dependent kernels, compiled once per width (AVX-512: 8 doubles for spin s and the fused spin-0 synthesis, 4 for the rest of spin 0); a ready block runs fused (recursion + contraction in registers) for one map where measured faster per ISA (`kFusedByDefault` in legendre.cc), else buffered (`JHT_NATIVE_LEGENDRE_KERNEL=fused\|buffered` forces one) |
 | `_native_ring.py`, `native/src/ring.cc` | native on-grid ring stage (assembly, exact phase, m-fold, per-ring FFTs); real-linear primitives whose non-CPU lowering is `healpix._ring_stage` |
 | `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` and `sphere_grid.cc` |
-| `_native_cuda.py` | loads the CUDA library (`$JHT_NATIVE_CUDA_LIB`, package `jht_native_cuda`, or `native/build/`) when JAX has a CUDA backend and the driver supports its CUDA major; registers its handlers under the CPU targets' names for platform CUDA; `covers(kind, spin)` gates the primitives' CUDA lowerings |
+| `_native_cuda.py` | loads the CUDA library (`$JHT_NATIVE_CUDA_LIB`, package `jht_native_cuda`, or `native/build/`) when JAX has a CUDA backend and the driver supports its CUDA major; registers its Legendre handlers under the CPU targets' names for platform CUDA and the ring stage's pre / post kernels under their own; `covers(kind, spin)` gates the primitives' CUDA lowerings |
 | `native/cuda/common.cuh`, `legendre.cu` | CUDA Legendre contraction (spin 0–3, synthesis + adjoint): thread per ring, recursion in registers, coefficients staged per 32 l; synthesis batch tiles 1/2/4 (bitwise across batch); adjoint block per m, warp butterfly, 4 rings per thread, atomics when rings split over blocks (`$JHT_CUDA_ADJOINT=BT,R` picks a variant) |
 | `native/cuda/ring.cu` | CUDA on-grid ring stage: pre / post kernels around XLA FFTs (belt batched; polar caps by Bluestein at ~log2 nside lengths); the ring primitives' CUDA lowering is `_native_ring._synth_cuda` / `_adj_cuda` |
 
-Docs: `docs/design.md` (design, conventions, differentiability), `docs/accuracy.md`
-(the accuracy contract and the measured HEALPix floor), `docs/masked.md`,
-`docs/offgrid.md`, `docs/performance.md`, `docs/gpu.md`, `docs/consumers.md` (the
-operator seam a downstream depends on).
+Docs, one owner per topic (organized for lookup, current state only; history goes in
+`CHANGELOG.md` and git): `docs/getting_started.md` (install, first transforms, tests),
+`docs/conventions.md` (layouts, normalization, inner products, public API),
+`docs/transforms.md` (on-grid use, gradients, stored tables), `docs/offgrid.md`,
+`docs/masked.md`, `docs/configuration.md` (backends, settings, env vars, building the
+kernels), `docs/performance.md` (every timing, with its machine and script),
+`docs/validation.md` (every gate table: tolerance, reference, measured), `docs/architecture.md`
+(how it works, by module). Code comments cite docs by file; when renaming a doc or section,
+`git grep` for citers (src, tests, scripts, native, workflows, pyproject).
 
-## Conventions (pinned in `docs/design.md`)
+## Conventions (pinned in `docs/conventions.md`)
 
 - aₗₘ: healpy m-major triangular packing, complex, m ≥ 0; orthonormal Yₗₘ with the
   Condon–Shortley phase. Spin 2 is `(2, K)` (E, B) and maps are `(2, Npix)` (Q, U),
@@ -56,11 +61,18 @@ operator seam a downstream depends on).
   in tests and scripts). Library code never touches global JAX config.
 - Static per-(nside, lmax) tables are built in-trace or held as NumPy, never cached as
   jnp arrays: a cache first populated under a trace leaks tracers.
+- A recursion plan for a grid with rings near a pole takes the grid's `1 ∓ cos θ`
+  (`build_recursion_plan(x, spin, lmax, versine)`; `RingInfo.versine`): a float64 `cos θ`
+  does not hold it there, and the seeds need it.
+- The native kernels' FFI signatures are versioned: `_ABI` in `_native.py` /
+  `_native_cuda.py` against `jht_native_abi()` (`native/src/cpu_check.cc`) /
+  `jht_cuda_abi()` (`native/cuda/legendre.cu`). Bump both sides when a handler's arguments
+  or their meaning change.
 
 ## Validation contract
 
 - Every transform is gated against **healpy and ducc0** at an a-priori tolerance,
-  recorded in the relevant doc's gate table.
+  recorded in `docs/validation.md`.
 - Tolerances are not relaxed to make a test pass. Find the mechanism first; log any
   residual numeric mismatch in `DISCREPANCIES.md`.
 - Gate spin-2 analysis per (ℓ, m) below the ℓ ≤ 1.5·nside band-limit ceiling, so
@@ -89,7 +101,7 @@ operator seam a downstream depends on).
 - Runtime dependencies are `jax` + `numpy` only; healpy / ducc0 are test oracles in
   the pixi env, never `[project.dependencies]`.
 - GPU envs: `pixi run -e gpu ...` (CUDA 12.9) or `-e gpu13` (CUDA 13) on an NVIDIA machine
-  (`docs/gpu.md`); `pixi run -e gpu build-native-cuda` builds the CUDA kernels into
+  (`docs/configuration.md`); `pixi run -e gpu build-native-cuda` builds the CUDA kernels into
   `native/build/libjht_native_cuda.so`. The CUDA gates are `tests/test_cuda_legendre.py` and
   `tests/test_cuda_ring.py` (skipped without a GPU and the library); no CI has a GPU, so
   they run on a GPU host before a merge. Lock the CUDA envs from macOS with `osx-arm64` in
@@ -100,9 +112,14 @@ operator seam a downstream depends on).
   it), `tests/test_api.py::test_version`, `native/jht_native/__init__.py`,
   `native/cuda/jht_native_cuda/__init__.py` and the `native` / `cuda12` / `cuda13` extras'
   pins in `pyproject.toml` (`test_native_package_version_matches` checks them), date the
-  CHANGELOG section, tag `vX.Y.Z`; `.github/workflows/release.yml` (jaxht) and
-  `native-wheels.yml` (jaxht-native wheels + sdist, jaxht-native-cuda12 / -cuda13 wheels)
-  build and publish on the tag. Author metadata lives in `pyproject.toml`,
+  CHANGELOG section, tag `vX.Y.Z`. On the tag `native-wheels.yml` builds, checks and
+  publishes the native packages (jaxht-native wheels + sdist, jaxht-native-cuda12 / -cuda13
+  wheels; nothing is published unless all of them build), and `release.yml` publishes jaxht
+  only after that run has succeeded; both refuse a tag that is not the packages' version.
+  Before tagging: dispatch `native-wheels.yml` by hand (it builds and tests without
+  publishing) and run the CUDA gates on a GPU host against the wheel's library
+  (`$JHT_NATIVE_CUDA_LIB`); the runners have no GPU and only load it
+  (`native/cuda/check_library.py`). Author metadata lives in `pyproject.toml`,
   `native/pyproject.toml`, `native/cuda/pyproject.toml` and `CITATION.cff`; keep them
   consistent.
 

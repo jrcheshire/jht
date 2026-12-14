@@ -32,7 +32,7 @@ import pytest  # noqa: E402
 
 import jht  # noqa: E402
 from jht import _native  # noqa: E402
-from jht.healpix import RingInfo, _ring_stage, alm_size  # noqa: E402
+from jht.healpix import RingInfo, _prepare, _ring_stage, alm_size  # noqa: E402
 
 pytestmark = [pytest.mark.skipif(not _native.available(), reason="native kernels not built"),
               pytest.mark.usefixtures("cpu_device")]  # the kernels, also on a GPU host
@@ -41,9 +41,10 @@ RING_TOL = 1e-12
 ADJ_TOL = 1e-14
 
 # lmax below, at and above the band-limit ceiling, up to 3 nside (m folds several times
-# into the small polar rings); odd and even
-CASES = [(1, 1), (1, 3), (2, 1), (2, 5), (2, 6), (4, 2), (4, 9), (4, 12), (8, 4), (8, 17),
-         (8, 24), (32, 47), (32, 96)]
+# into the small polar rings), odd and even; lmax >= 4 nside, where m also wraps on the belt
+# rings ((2, 9), (3, 13)); an nside that is not a power of two ((3, 8), (3, 13))
+CASES = [(1, 1), (1, 3), (2, 1), (2, 5), (2, 6), (2, 9), (3, 8), (3, 13), (4, 2), (4, 9),
+         (4, 12), (8, 4), (8, 17), (8, 24), (32, 47), (32, 96)]
 
 
 @contextlib.contextmanager
@@ -189,8 +190,9 @@ def test_thread_count_bitwise(tmp_path):
 @pytest.mark.parametrize("spin", [0, 2])
 def test_transposes_of_transforms_native_vs_jax(spin):
     """The transposes of synthesis and of adjoint_synthesis (the adjoint's transpose runs the
-    synthesis kernel with minus_m0), through ``jax.vjp``, native vs JAX. (``jax.linear_transpose``
-    of the transforms fails at the recursion's ``lax.scan`` on JAX 0.9.2, on either backend.)"""
+    synthesis kernel with minus_m0), through ``jax.vjp``, native vs JAX. (``jax.vjp``, not
+    ``jax.linear_transpose``, which fails at the recursion's ``lax.scan`` on either
+    backend.)"""
     nside, lmax = 16, 23
     rng = np.random.default_rng(14)
     a_shape = (alm_size(lmax),) if spin == 0 else (2, alm_size(lmax))
@@ -253,6 +255,45 @@ def test_cpu_program_does_not_trace_the_jax_ring_stage():
         text = (str(jax.make_jaxpr(lambda a: jht.synthesis(a, 16, 23, 2))(a))
                 + str(jax.make_jaxpr(lambda m: jht.adjoint_synthesis(m, 16, 23, 2))(m)))
     assert "jht_native_ring" in text and " fft[" not in text  # the FFT op, not fft_mode=...
+
+
+@pytest.mark.parametrize("spin", [0, 2])
+def test_adjoint_takes_any_real_map_dtype(spin):
+    """A float32 or integer map goes through the native ring stage as float64, as under JAX."""
+    nside, lmax = 4, 6
+    rng = np.random.default_rng(31)
+    shape = (12 * nside**2,) if spin == 0 else (2, 12 * nside**2)
+    m = np.round(8 * rng.standard_normal(shape))  # integers: exact in every dtype below
+    with backend("native"):
+        want = np.asarray(jht.adjoint_synthesis(jnp.asarray(m), nside, lmax, spin))
+        for dtype in (np.float32, np.int64):
+            got = np.asarray(jht.adjoint_synthesis(jnp.asarray(m, dtype), nside, lmax, spin))
+            np.testing.assert_array_equal(got, want)
+
+
+def test_native_transform_builds_no_jax_ring_stage():
+    """The JAX ring stage and its npix-sized index tables are built only where it runs: not
+    when a transform is prepared on the native primitives."""
+    nside, lmax = 6, 8  # a size no other test prepares
+    before = _ring_stage.cache_info().misses
+    _prepare.__wrapped__(nside, lmax, 0, native=True)
+    assert _ring_stage.cache_info().misses == before
+    _prepare.__wrapped__(nside, lmax, 0, native=False)
+    assert _ring_stage.cache_info().misses == before + 1
+
+
+def test_clear_plan_cache():
+    """``jht.clear_plan_cache`` drops the kernels' FFT plans; transforms then rebuild them and
+    give the same map."""
+    nside, lmax = 8, 12
+    rng = np.random.default_rng(41)
+    a = jnp.asarray(rng.standard_normal(alm_size(lmax)) + 1j * rng.standard_normal(alm_size(lmax)))
+    with backend("native"):
+        first = np.asarray(jht.synthesis(a, nside, lmax, 0))
+        assert jht.clear_plan_cache() >= nside  # at least the ring lengths 4 .. 4 nside
+        assert jht.clear_plan_cache() == 0
+        np.testing.assert_array_equal(np.asarray(jht.synthesis(a, nside, lmax, 0)), first)
+        assert jht.clear_plan_cache() >= nside
 
 
 def test_lowering_for_other_platforms():

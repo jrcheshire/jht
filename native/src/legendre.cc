@@ -7,16 +7,18 @@
 //   s != 0: {}_s lambda_{l,m}(theta) = pref_l d^l_{-m,s}(theta), pref_l = (-1)^m sqrt((2l+1)/4pi),
 //           from the Wigner-d recursion d_l = (alpha_l x + beta_l) d_{l-1} - gamma_l d_{l-2}.
 // x = cos(theta). Coefficients are the formulas of jht._recursion._plan_arrays; the seed
-// at l = lmin is the one of jht._recursion._seed_vectors_np (constants passed in from
-// Python), its log-magnitude evaluated per colatitude.
+// at l = lmin is sign exp(c + pow_cos lc + pow_sin ls) with the per-order constants of
+// jht._recursion._seed_vectors_np and the per-ring logarithms of jht._recursion.ring_logs,
+// lc = log(1 + cos theta) / 2 and ls = log(1 - cos theta) / 2, all passed in from Python
+// (the ring geometry knows 1 - cos theta near a pole; a float64 cos theta does not).
 //
 // The recursion runs on mu_l = value_l / f_l, f_lmin = f_lmin+1 = 1, f_l = gamma_l f_{l-2}, which
 // turns the step into two fused multiply-adds, mu_l = (alpha'_l x + beta'_l) mu_{l-1} - mu_{l-2}
 // (alpha', beta' = alpha, beta times f_{l-1} / f_l), as libsharp does; f_l and pref_l are applied
-// outside the recursion (to the coefficients in synthesis, the ring sums in the adjoint). The
-// scaling factors are the same for +s and -s. Against 50-digit values this is as accurate as
-// jht's JAX recursion (tests/test_native_legendre.py). Folding pref_l into the recurrence
-// coefficients instead costs accuracy near the poles (~2x).
+// outside the recursion (to the coefficients in synthesis, the ring sums in the adjoint);
+// folding pref_l into the recurrence coefficients would cost accuracy near the poles. The
+// scaling factors are the same for +s and -s. Accuracy is gated against 50-digit values in
+// tests/test_native_legendre.py.
 //
 // Signs: the kernels hold nu_l = eps_k mu_l, k = l - lmin, eps = +, -, -, + for k mod 4, and
 // store alpha', beta' negated at odd k, so that every step is one multiply-add chain with no
@@ -55,9 +57,9 @@ constexpr double kInv4Pi = 0.0795774715459476678844418816862571882;  // 1 / (4 p
 // Seed constants of one spin for every order m (from jht._recursion._seed_vectors_np).
 struct Seeds {
   const double* sign;       // (M,) sign of d^lmin (s != 0) or of lambda_mm (s == 0)
-  const double* log_const;  // (M,) theta-independent log-magnitude
-  const int64_t* pow_cos;   // (M,) exponent of cos(theta/2) (s != 0)
-  const int64_t* pow_sin;   // (M,) exponent of sin(theta/2) (s != 0)
+  const double* log_const;  // (M,) c: the log-magnitude's constant, less lmin log 2
+  const int64_t* pow_cos;   // (M,) exponent of sqrt(2) cos(theta/2)
+  const int64_t* pow_sin;   // (M,) exponent of sqrt(2) sin(theta/2)
 };
 
 // Recurrence coefficients of one (m, s): index l produces nu_l, l = lmin+1 .. lmax (after
@@ -133,33 +135,21 @@ struct Coeffs {
   }
 };
 
-// Per-ring logarithms the seeds need, computed once per call: log sin(theta) (spin 0),
-// log cos(theta/2) and log sin(theta/2) (spin != 0); -inf at a pole.
+// Per-ring logarithms of the seeds (from jht._recursion.ring_logs; -inf at a pole).
 struct RingLogs {
-  std::vector<double> lsin, lcos_h, lsin_h;
-
-  RingLogs(const double* x, int64_t T) : lsin(T), lcos_h(T), lsin_h(T) {
-    for (int64_t t = 0; t < T; ++t) {
-      lsin[t] = std::log(std::sqrt(std::fmax(0.0, 1.0 - x[t] * x[t])));
-      lcos_h[t] = std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 + x[t]) / 2.0))));
-      lsin_h[t] = std::log(std::sqrt(std::fmin(1.0, std::fmax(0.0, (1.0 - x[t]) / 2.0))));
-    }
-  }
+  const double* ls;  // (T,) log(1 - cos theta) / 2 = log(sqrt(2) sin(theta/2))
+  const double* lc;  // (T,) log(1 + cos theta) / 2 = log(sqrt(2) cos(theta/2))
 };
 
 // The seed (recursion value at l = lmin: lambda_mm for s == 0, d^lmin for s != 0) of order m
-// at ring t as a mantissa and a scale.
-inline void seed(const Seeds& sd, int64_t m, int64_t s, const RingLogs& rl, int64_t t,
-                 double* mant, int* scale) {
+// at ring t as a mantissa and a scale. A zero power skips its term (no 0 * -inf at a pole).
+inline void seed(const Seeds& sd, int64_t m, const RingLogs& rl, int64_t t, double* mant,
+                 int* scale) {
   double log_abs = sd.log_const[m];
-  double sign = sd.sign[m];
-  if (s == 0) {
-    if (m > 0) log_abs += static_cast<double>(m) * rl.lsin[t];
-  } else {
-    const int64_t pc = sd.pow_cos[m], ps = sd.pow_sin[m];
-    if (pc > 0) log_abs += static_cast<double>(pc) * rl.lcos_h[t];
-    if (ps > 0) log_abs += static_cast<double>(ps) * rl.lsin_h[t];
-  }
+  const double sign = sd.sign[m];
+  const int64_t pc = sd.pow_cos[m], ps = sd.pow_sin[m];
+  if (pc > 0) log_abs += static_cast<double>(pc) * rl.lc[t];
+  if (ps > 0) log_abs += static_cast<double>(ps) * rl.ls[t];
   if (!(log_abs > -HUGE_VAL)) {  // -inf: a pole where this order vanishes
     *mant = 0.0;
     *scale = 0;
@@ -179,7 +169,7 @@ void column(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, int64_t lmax
   for (int64_t t = 0; t < T; ++t) {
     double p, q = 0.0;
     int scale;
-    seed(sd, m, s, rl, t, &p, &scale);
+    seed(sd, m, rl, t, &p, &scale);
     out[lmin * T + t] = scale == 0 ? c.pref[lmin] * p : 0.0;
     for (int64_t l = lmin + 1; l <= lmax; ++l) {
       const double r = q + (c.alpha[l] * x[t] + c.beta[l]) * p;
@@ -197,15 +187,21 @@ void column(const Seeds& sd, const Coeffs& c, int64_t m, int64_t s, int64_t lmax
 
 // Debug / test target: the full columns of the orders ms at the colatitudes x.
 ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
+                      ffi::Buffer<ffi::F64, 1> ls, ffi::Buffer<ffi::F64, 1> lc,
                       ffi::Buffer<ffi::S64, 1> ms, ffi::Buffer<ffi::F64, 1> sign,
                       ffi::Buffer<ffi::F64, 1> log_const, ffi::Buffer<ffi::S64, 1> pow_cos,
                       ffi::Buffer<ffi::S64, 1> pow_sin, ffi::ResultBuffer<ffi::F64, 3> out,
                       int64_t spin, int64_t lmax) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const int64_t T = x.dimensions()[0], nm = ms.dimensions()[0], M = lmax + 1;
   if (spin < -3 || spin > 3) return ffi::Error::InvalidArgument("|spin| must be <= 3");
+  // column() writes its first row at l = max(m, |spin|)
+  if (lmax < std::abs(spin)) return ffi::Error::InvalidArgument("lmax must be >= |spin|");
   if (sign.dimensions()[0] != M || log_const.dimensions()[0] != M ||
       pow_cos.dimensions()[0] != M || pow_sin.dimensions()[0] != M)
     return ffi::Error::InvalidArgument("seed vectors must have lmax + 1 entries");
+  if (ls.dimensions()[0] != T || lc.dimensions()[0] != T)
+    return ffi::Error::InvalidArgument("ring logarithms must have len(x) entries");
   if (out->dimensions()[0] != nm || out->dimensions()[1] != M || out->dimensions()[2] != T)
     return ffi::Error::InvalidArgument("output shape must be (len(ms), lmax + 1, len(x))");
   const int64_t* mv = ms.typed_data();
@@ -215,20 +211,23 @@ ffi::Error LambdaImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 1> x,
                  pow_sin.typed_data()};
   const double* xv = x.typed_data();
   double* o = out->typed_data();
-  const RingLogs rl(xv, T);
+  const RingLogs rl{ls.typed_data(), lc.typed_data()};
   parallel_for(pool, nm, [&](int64_t i) {
     Coeffs c;
     c.build(mv[i], spin, lmax);
     column(sd, c, mv[i], spin, lmax, xv, rl, T, o + i * M * T);
   });
   return ffi::Error::Success();
+  });
 }
 
 auto lambda_binding() {
   return ffi::Ffi::Bind()
       .Ctx<ffi::ThreadPool>()
-      .Arg<ffi::Buffer<ffi::F64, 1>>()
-      .Arg<ffi::Buffer<ffi::S64, 1>>()
+      .Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+      .Arg<ffi::Buffer<ffi::F64, 1>>()  // ls
+      .Arg<ffi::Buffer<ffi::F64, 1>>()  // lc
+      .Arg<ffi::Buffer<ffi::S64, 1>>()  // ms
       .Arg<ffi::Buffer<ffi::F64, 1>>()
       .Arg<ffi::Buffer<ffi::F64, 1>>()
       .Arg<ffi::Buffer<ffi::S64, 1>>()
@@ -258,11 +257,9 @@ auto lambda_binding() {
 // Per order m the rings go in blocks; a block runs silent (no value in range), checked (some
 // lanes below range) and ready (all in range) phases. The silent and checked phases write the
 // recursion values into a buffer of 32 l, then contract it. In the ready phase, which carries
-// most of the work, one map (B = 1) can run fused: the rest of the l range with the recursion
-// and the contraction together in registers (the recursion's step latency hides the
-// contraction's multiply-adds), M4 nside 512, one thread: 1.25-1.35x faster at spin 0, ~1.1x
-// at spin 2. Where it runs by default (per ISA and case): kFusedByDefault below. A batch stays
-// buffered there, its members sharing one recursion.
+// most of the work, the rest of the l range can run fused: the recursion and the contraction
+// together in registers, the recursion's step latency hiding the contraction's multiply-adds.
+// When it does: use_fused / kFusedByDefault below.
 // --------------------------------------------------------------------------- //
 struct Shape {
   int64_t B, nch, M, L1, T, spin, lmax;
@@ -280,9 +277,9 @@ inline bool sorted_polar_first(const double* x, int64_t T) {
 
 // Vector widths of the kernels: doubles per vector, 2 on arm64 NEON and 4 with AVX2 for every
 // spin; with AVX-512, 8 (JHT_LEG_VWS) for spin s != 0 and for the fused spin-0 synthesis, 4
-// (JHT_LEG_VW0) for the rest of spin 0 (on Zen 5, one thread: at 8 the fused spin-0 adjoint is
-// 2.2x slower and the buffered forms 1.0-1.17x; the fused synthesis 0.89-0.98x). -DJHT_LEG_VW
-// forces one width for all; -DJHT_LEG_VW0=a -DJHT_LEG_VWS=b sets the two (tuning, tests).
+// (JHT_LEG_VW0) for the rest of spin 0, the faster width per kernel as measured (see
+// docs/performance.md). -DJHT_LEG_VW forces one width for all; -DJHT_LEG_VW0=a
+// -DJHT_LEG_VWS=b sets the two (tuning, tests).
 #if defined(JHT_LEG_VW)
 #define JHT_LEG_VW0 JHT_LEG_VW
 #define JHT_LEG_VWS JHT_LEG_VW
@@ -326,12 +323,9 @@ inline Kernel kernel_choice() {
   return Kernel::kAuto;
 }
 
-// By default fused for one map, where measured faster than buffered (one process, nside 512,
-// 1 and 32 threads): every case on arm64 (M4); with AVX-512 (Zen 5) all but the spin-s
-// adjoint (1.14-1.64x slower fused); with AVX2 (Zen 5) only the spin-0 adjoint (the fused
-// register groups exceed AVX2's 16 vector registers: spin-s synthesis 1.24-1.31x slower). A
-// batch shares one recursion in the buffered form, which is faster from two maps on (M4:
-// 1.1-1.6x at 2-16 maps). Indexed [adjoint][spin != 0].
+// Whether a single map runs fused, per ISA, where measured faster than buffered (see
+// docs/performance.md); AVX2's 16 vector registers are too few for the fused spin-s groups.
+// By default a batch runs buffered: its maps share one recursion. Indexed [adjoint][spin != 0].
 #if defined(__AVX512F__)
 constexpr bool kFusedByDefault[2][2] = {{true, true}, {true, false}};
 #elif defined(__AVX__)
@@ -357,9 +351,10 @@ ffi::Error check_seeds(int64_t M, const SeedArg& a, const SeedArg& b, const PowA
 }
 
 ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
-                     ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
-                     PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                     ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
+                     SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                      ffi::ResultBuffer<ffi::C128, 5> out, int64_t spin, int64_t lmax) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto cd = coef.dimensions();
   const Shape sh{cd[0], cd[1], cd[2], cd[3], x.dimensions()[0], spin, lmax,
                  sorted_polar_first(x.typed_data(), x.dimensions()[0])};
@@ -369,6 +364,8 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != sh.nch || od[2] != 2 || od[3] != sh.M || od[4] != sh.T)
     return ffi::Error::InvalidArgument("output must be (B, nch, 2, lmax + 1, len(x))");
+  if (ls.dimensions()[0] != sh.T || lc.dimensions()[0] != sh.T)
+    return ffi::Error::InvalidArgument("ring logarithms must have len(x) entries");
   if (auto e = check_seeds(sh.M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
   if (auto e = check_seeds(sh.M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
   const Seeds sd[2] = {{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
@@ -376,19 +373,21 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 4> coef,
   const auto* c = reinterpret_cast<const double*>(coef.typed_data());
   auto* o = reinterpret_cast<double*>(out->typed_data());
   const double* xv = x.typed_data();
-  const RingLogs rl(xv, sh.T);
+  const RingLogs rl{ls.typed_data(), lc.typed_data()};
   const bool fused = use_fused(sh.B, spin, false);
   // spin 0 at the spin-s width when fused (see the vector widths above); bitwise the same
   // output, as each ring's sums take the same steps in the same order at either width
   auto* synth_m_fn = spin == 0 && !fused ? &spin0::synth_m : &spins::synth_m;
   parallel_for(pool, sh.M, [&](int64_t m) { synth_m_fn(sd, sh, m, xv, rl, c, o, fused); });
   return ffi::Error::Success();
+  });
 }
 
 ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
-                       ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
-                       PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                       ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
+                       SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                        ffi::ResultBuffer<ffi::C128, 4> out, int64_t spin, int64_t lmax) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto vd = V.dimensions();
   const Shape sh{vd[0], vd[1], vd[3], lmax + 1, x.dimensions()[0], spin, lmax,
                  sorted_polar_first(x.typed_data(), x.dimensions()[0])};
@@ -398,6 +397,8 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != sh.nch || od[2] != sh.M || od[3] != sh.L1)
     return ffi::Error::InvalidArgument("output must be (B, nch, lmax + 1, lmax + 1)");
+  if (ls.dimensions()[0] != sh.T || lc.dimensions()[0] != sh.T)
+    return ffi::Error::InvalidArgument("ring logarithms must have len(x) entries");
   if (auto e = check_seeds(sh.M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
   if (auto e = check_seeds(sh.M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
   const Seeds sd[2] = {{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
@@ -405,11 +406,12 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> V,
   const auto* v = reinterpret_cast<const double*>(V.typed_data());
   auto* o = reinterpret_cast<double*>(out->typed_data());
   const double* xv = x.typed_data();
-  const RingLogs rl(xv, sh.T);
+  const RingLogs rl{ls.typed_data(), lc.typed_data()};
   auto* adjoint_m_fn = spin == 0 ? &spin0::adjoint_m : &spins::adjoint_m;
   const bool fused = use_fused(sh.B, spin, true);
   parallel_for(pool, sh.M, [&](int64_t m) { adjoint_m_fn(sd, sh, m, xv, rl, v, o, fused); });
   return ffi::Error::Success();
+  });
 }
 
 template <int RankIn, int RankOut>
@@ -417,7 +419,9 @@ auto contract_binding() {
   return ffi::Ffi::Bind()
       .Ctx<ffi::ThreadPool>()
       .template Arg<ffi::Buffer<ffi::C128, RankIn>>()
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()
+      .template Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+      .template Arg<SeedArg>()                   // ls
+      .template Arg<SeedArg>()                   // lc
       .template Arg<SeedArg>()
       .template Arg<SeedArg>()
       .template Arg<PowArg>()

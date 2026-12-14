@@ -3,17 +3,17 @@
 The half-grid contraction of the on-grid transforms and of the off-grid harmonic stage:
 :func:`synth_eo` / :func:`adjoint_eo` (spin 0) and :func:`synth_ns` / :func:`adjoint_ns`
 (a +s / -s pair) take the arguments and return the values of their counterparts in
-:mod:`jht._recursion` (``synth_contract_eo`` etc.). With ``native=True`` they run the
-native kernels on CPU, and on a CUDA GPU where the CUDA kernels (:mod:`jht._native_cuda`)
-cover the call (elsewhere the JAX contraction, chosen when the program is lowered); otherwise
-the JAX contraction. The native path ignores ``ell_block`` and stored
-tables (``lam``).
+:mod:`jht._recursion` (``synth_contract_eo`` etc.). With ``native=True`` each platform
+runs its native kernels where they are loaded and cover the call (CPU; CUDA per
+:func:`jht._native_cuda.covers`), chosen when the program is lowered, and the JAX contraction
+elsewhere; with ``native=False``, the JAX contraction. The native path ignores ``ell_block``
+and stored tables (``lam``).
 
 Two primitives carry the native kernels, ``synth_p`` (coefficients ``(*batch, nch, M,
 L1)`` -> ``(*batch, nch, 2, M, T)``) and ``adj_p`` (its exact transpose); both are linear,
-with JVP, transpose and batching rules (one map may run the kernels' fused path; a batch is one
-kernel call, the recursion shared by all its members). :func:`lambda_table` evaluates the
-recursion alone, for tests. The library is loaded and registered by :mod:`jht._native`.
+with JVP, transpose and batching rules (a batch is one kernel call, the recursion shared by
+all its members). :func:`lambda_table` evaluates the recursion alone, for tests. The library
+is loaded and registered by :mod:`jht._native`.
 """
 
 from __future__ import annotations
@@ -33,26 +33,28 @@ from ._recursion import (
     _seed_vectors_np,
     adjoint_contract_eo,
     adjoint_contract_ns,
-    build_recursion_plan,
+    ring_logs,
     synth_contract_eo,
     synth_contract_ns,
 )
 
 
 def _seed_args(spin: int, lmax: int):
-    sign, log_const, pow_cos, pow_sin = _seed_vectors_np(int(spin), int(lmax))
-    return (jnp.asarray(sign), jnp.asarray(log_const),
+    """The seed constants ``(sign, c, pow_cos, pow_sin)`` of one spin as kernel arguments."""
+    sign, c, pow_cos, pow_sin = _seed_vectors_np(int(spin), int(lmax))
+    return (jnp.asarray(sign), jnp.asarray(c),
             jnp.asarray(pow_cos, jnp.int64), jnp.asarray(pow_sin, jnp.int64))
 
 
-def lambda_table(x, ms, spin: int, lmax: int) -> jax.Array:
+def lambda_table(x, ms, spin: int, lmax: int, versine=None) -> jax.Array:
     """``{}_s lambda_{l,m}(theta)`` for the orders ``ms`` at ``x = cos(theta)``: ``(len(ms),
     lmax + 1, len(x))``, zero for ``l < max(m, |s|)``.
 
     The functions of :func:`jht._recursion.spin_weighted_lambda` (``spin = 0``:
     :func:`jht._recursion.normalized_legendre`), indexed by ``l`` from 0. Values below
-    ~5e-91 are returned as zero. Needs float64 (``jax_enable_x64``). Runs on the default
-    device: the CPU or the CUDA kernels.
+    ~5e-91 are returned as zero. ``versine``: ``(1 - cos theta, 1 + cos theta)`` from the
+    geometry, for the seeds (:func:`jht._recursion.ring_logs`). Needs float64
+    (``jax_enable_x64``). Runs on the default device: the CPU or the CUDA kernels.
     """
     if _backend.default_platform() == "gpu":
         _native_cuda.require()
@@ -60,27 +62,45 @@ def lambda_table(x, ms, spin: int, lmax: int) -> jax.Array:
             raise ValueError("orders must be in [0, lmax]")
     else:
         _native._require()
-    x = jnp.asarray(x, jnp.float64)
+    colat = _Colat(x, versine)
+    x = jnp.asarray(colat.x)
     ms = jnp.asarray(ms, jnp.int64)
     if x.ndim != 1 or ms.ndim != 1:
         raise ValueError("x and ms must be 1-d")
     if abs(int(spin)) > 3:
         raise ValueError(f"|spin| must be <= 3, got {spin}")
+    if lmax < abs(int(spin)):
+        raise ValueError(f"lmax must be >= |spin|, got lmax={lmax}, spin={spin}")
     out = jax.ShapeDtypeStruct((ms.shape[0], lmax + 1, x.shape[0]), jnp.float64)
     return jax.ffi.ffi_call("jht_legendre_lambda", out)(
-        x, ms, *_seed_args(spin, lmax), spin=np.int64(spin), lmax=np.int64(lmax))
+        x, jnp.asarray(colat.ls), jnp.asarray(colat.lc), ms, *_seed_args(spin, lmax),
+        spin=np.int64(spin), lmax=np.int64(lmax))
 
 
 # --------------------------------------------------------------------------- #
 # contraction primitives
 # --------------------------------------------------------------------------- #
 class _Colat:
-    """Hashable wrapper of the static north-half colatitudes ``x`` (a primitive parameter)."""
+    """Hashable wrapper of the static colatitudes (a primitive parameter): ``x = cos(theta)``
+    and the seeds' ring logarithms ``ls``, ``lc`` (:func:`jht._recursion.ring_logs`; from
+    ``versine`` = ``(1 - cos theta, 1 + cos theta)`` if given, else from ``x``)."""
 
-    def __init__(self, x):
-        self.x = np.ascontiguousarray(np.asarray(x, dtype=np.float64))
-        self.x.setflags(write=False)
-        self._key = self.x.tobytes()
+    def __init__(self, x, versine=None, *, logs=None):
+        self.x = self._frozen(x)
+        ls, lc = ring_logs(self.x, versine) if logs is None else logs
+        self.ls, self.lc = self._frozen(ls), self._frozen(lc)
+        self._key = self.x.tobytes() + self.ls.tobytes() + self.lc.tobytes()
+
+    @staticmethod
+    def _frozen(a):
+        a = np.array(a, dtype=np.float64, order="C")  # a private copy
+        a.setflags(write=False)
+        return a
+
+    @classmethod
+    def of(cls, plan: RecursionPlan) -> _Colat:
+        """The colatitudes of a recursion plan."""
+        return cls(plan.x, logs=(plan.ls, plan.lc))
 
     def __hash__(self):
         return hash(self._key)
@@ -92,7 +112,8 @@ class _Colat:
 def _ffi_contract(name: str, data, out_shape, *, spin: int, lmax: int, x: _Colat):
     seeds = _seed_args(spin, lmax) + _seed_args(-spin, lmax)
     return jax.ffi.ffi_call(name, jax.ShapeDtypeStruct(out_shape, jnp.complex128))(
-        data, jnp.asarray(x.x), *seeds, spin=np.int64(spin), lmax=np.int64(lmax))
+        data, jnp.asarray(x.x), jnp.asarray(x.ls), jnp.asarray(x.lc), *seeds,
+        spin=np.int64(spin), lmax=np.int64(lmax))
 
 
 def _nch(spin: int) -> int:
@@ -117,8 +138,8 @@ def _adj_impl(V, *, spin, lmax, x):
 
 
 def _plans(spin: int, lmax: int, x: _Colat) -> tuple[RecursionPlan, RecursionPlan]:
-    pos = build_recursion_plan(x.x, spin, lmax)
-    return pos, (pos if spin == 0 else build_recursion_plan(x.x, -spin, lmax))
+    pos = RecursionPlan(x.x, spin, lmax, x.ls, x.lc)
+    return pos, (pos if spin == 0 else RecursionPlan(x.x, -spin, lmax, x.ls, x.lc))
 
 
 def _synth_jax(c, *, spin, lmax, x):
@@ -242,10 +263,10 @@ def _on_native(native_fn, jax_fn, *args, kind: str, spin: int):
 
 
 def synth_eo(plan, x, alm_dense, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.synth_contract_eo`, native on CPU when ``native``."""
+    """:func:`jht._recursion.synth_contract_eo`, on the native kernels when ``native``."""
     if not native:
         return synth_contract_eo(plan, x, alm_dense, ell_block, lam)
-    kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
+    kw = dict(spin=0, lmax=plan.lmax, x=_Colat.of(plan))
     out = _on_native(lambda c: synth_p.bind(c[None], **kw)[0],
                      lambda c: jnp.stack(synth_contract_eo(plan, x, c, ell_block, lam)),
                      _complex(alm_dense), kind="legendre_synth", spin=0)
@@ -253,20 +274,20 @@ def synth_eo(plan, x, alm_dense, ell_block="auto", lam=None, *, native=False):
 
 
 def adjoint_eo(plan, x, Vn, Vs, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.adjoint_contract_eo`, native on CPU when ``native``."""
+    """:func:`jht._recursion.adjoint_contract_eo`, on the native kernels when ``native``."""
     if not native:
         return adjoint_contract_eo(plan, x, Vn, Vs, ell_block, lam)
-    kw = dict(spin=0, lmax=plan.lmax, x=_Colat(plan.x))
+    kw = dict(spin=0, lmax=plan.lmax, x=_Colat.of(plan))
     return _on_native(lambda a, b: adj_p.bind(jnp.stack([a, b])[None], **kw)[0],
                       lambda a, b: adjoint_contract_eo(plan, x, a, b, ell_block, lam),
                       _complex(Vn), _complex(Vs), kind="legendre_adjoint", spin=0)
 
 
 def synth_ns(plan_p, plan_m, x, bp, bm, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.synth_contract_ns`, native on CPU when ``native``."""
+    """:func:`jht._recursion.synth_contract_ns`, on the native kernels when ``native``."""
     if not native:
         return synth_contract_ns(plan_p, plan_m, x, bp, bm, ell_block, lam)
-    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat.of(plan_p))
     if plan_p.spin < 0:  # the kernel's first channel is +|s|
         raise ValueError("synth_ns: plan_p must be the +s plan")
 
@@ -283,10 +304,10 @@ def synth_ns(plan_p, plan_m, x, bp, bm, ell_block="auto", lam=None, *, native=Fa
 
 
 def adjoint_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block="auto", lam=None, *, native=False):
-    """:func:`jht._recursion.adjoint_contract_ns`, native on CPU when ``native``."""
+    """:func:`jht._recursion.adjoint_contract_ns`, on the native kernels when ``native``."""
     if not native:
         return adjoint_contract_ns(plan_p, plan_m, x, Vpn, Sp, Vmn, Sm, ell_block, lam)
-    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat.of(plan_p))
     if plan_p.spin < 0:
         raise ValueError("adjoint_ns: plan_p must be the +s plan")
 
@@ -317,7 +338,7 @@ def synth_legs(plan_p, plan_m, x, bp, bm, ell_block="auto", *, native=False):
         return jax_fn(bp, bm)
     if plan_p.spin < 0:
         raise ValueError("synth_legs: plan_p must be the +s plan")
-    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat.of(plan_p))
     return _on_native(lambda cp, cm: synth_p.bind(cp[None] if spin0 else jnp.stack([cp, cm]),
                                                   **kw),
                       jax_fn, _complex(bp), _complex(bm), kind="legendre_synth", spin=kw["spin"])
@@ -338,6 +359,6 @@ def adjoint_legs(plan_p, plan_m, x, V, ell_block="auto", *, native=False):
         return jax_fn(V)
     if plan_p.spin < 0:
         raise ValueError("adjoint_legs: plan_p must be the +s plan")
-    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat(plan_p.x))
+    kw = dict(spin=abs(plan_p.spin), lmax=plan_p.lmax, x=_Colat.of(plan_p))
     return _on_native(lambda V: adj_p.bind(V, **kw), jax_fn, _complex(V),
                       kind="legendre_adjoint", spin=kw["spin"])

@@ -1,23 +1,20 @@
-"""Partial-sky / masked-analysis characterisation sweep for jht.
+"""Masked (partial-sky) analysis sweep, CPU, float64.
 
-For a ladder of polar-cap masks (shrinking ``fsky``) reports, per
-``(nside, lmax, spin, mask)``:
+For a ladder of polar-cap masks (binary, and one apodized), prints per ``(spin, mask)``
+the sky fraction and the max-abs a_lm error against the input of:
 
-* ``pseudo`` -- the masked pseudo-a_lm bias ``max|pseudo_alm(M m) - a_true|``
-  (weighted, niter=3): the mode-coupling bias the cut imprints; it does *not*
-  shrink with iteration (the cut is real).
-* ``deconv`` -- the cut-sky CG deconvolution error ``max|deconvolve(M m) - a_true|``:
-  it recovers the truth (-> machine precision) wherever the cut leaves the modes
-  constrained, and *degrades* once the active band develops near-null modes
-  (aggressive cuts / heavy apodization).
+* ``pseudo``: ``pseudo_alm`` of the masked map (weighted, ``niter=3``), i.e. the
+  mode-coupling bias of the cut;
+* ``deconv``: the cut-sky CG ``deconvolve`` of the masked map.
 
-This is the masked analogue of ``accuracy_sweep.py``; the table lands in
-``docs/masked.md``.  Recovery is a property of the cut (information loss), not of
-the quadrature -- so it is characterised here, not gated tight (the tight,
-oracle-backed gates live in ``tests/test_masked.py``).  Run::
+``--wiener`` instead adds white noise (``--noise``) and compares ``wiener`` (matched Cl
+prior, inverse noise ``mask / sigma^2``) with the unregularized ``deconvolve``.
+Characterisation, not a gate (gates: ``tests/test_masked.py``); source of the tables in
+``docs/masked.md``. Run::
 
     pixi run python scripts/masked_sweep.py
     pixi run python scripts/masked_sweep.py --nside 64 --lmax 48
+    pixi run python scripts/masked_sweep.py --wiener [--noise 0.1]
 """
 
 from __future__ import annotations
@@ -99,13 +96,9 @@ def sweep_one(nside: int, lmax: int, spin: int, th_cut: float, width: float, max
 
 
 def sweep_wiener_one(nside: int, lmax: int, spin: int, th_cut: float, width: float, noise: float, max_iter: int) -> dict:
-    """Noisy MSE comparison: the Wiener mean vs the unregularized deconvolution.
-
-    Injects white noise ``sigma=noise`` on the observed sky, gives the Wiener solve a
-    matched ``Cl`` prior and the inverse-noise ``N^-1 = mask/sigma^2``, and reports
-    the max-abs a_lm error of each.  The prior bounds the near-null / ambiguous modes
-    that the reg=0 deconvolution amplifies on aggressive / apodized cuts.
-    """
+    """Max-abs a_lm error of the Wiener mean and of the unregularized deconvolution on a
+    noisy masked sky: white noise ``sigma=noise``, a matched ``Cl`` prior and inverse
+    noise ``N^-1 = mask/sigma^2`` for the Wiener solve."""
     mask = _mask(nside, th_cut, width)
     a = _rand_alm(lmax, spin, seed=spin)
     sky = np.asarray(synthesis(np.asarray(a), nside, lmax, spin=spin))

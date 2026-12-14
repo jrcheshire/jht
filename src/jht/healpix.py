@@ -1,27 +1,24 @@
-"""HEALPix (RING) geometry and the on-grid spherical-harmonic transforms.
+"""HEALPix RING geometry, the a_lm layout, and the on-grid transforms.
 
-Conventions (verified vs healpy / ducc0; see ``docs/design.md``):
+Conventions (checked against healpy / ducc0; pinned in ``docs/conventions.md``):
 
 * a_lm: healpy m-major triangular packing, ``idx(l,m) = m*(2*lmax+1-m)//2 + l``,
   only ``m >= 0`` stored, size ``(lmax+1)(lmax+2)/2``.
 * orthonormal Y_lm with the Condon-Shortley phase (``map = sum a_lm Y_lm``).
-* polarization is HEALPix-internal (COSMO) Q/U; no pixel window is applied
-  (matches healpy ``pixwin=False``).
+* polarization is HEALPix-internal (COSMO) Q/U; no pixel window (healpy
+  ``pixwin=False``).
 
-``synthesis`` is ``S: a_lm -> map``.  ``adjoint_synthesis`` is the *exact*
-transpose ``S^T = Y^T`` (unweighted; **not** the weighted analysis), which is the
-operator a linear solve needs and, up to the ``(2 - delta_m0)`` metric, the
-cotangent of synthesis.
+:func:`synthesis` is ``S: a_lm -> map``. :func:`adjoint_synthesis` is its exact transpose
+``S^T`` (unweighted, not the weighted analysis): the operator a linear solve needs and,
+up to the ``(2 - delta_m0)`` metric, the cotangent of synthesis.
 
-The transforms are vectorized over m (one fused
-``lax.scan`` per spin via :mod:`jht._recursion`), batch the per-ring phi-FFTs by
-ring length (the equatorial belt in one FFT; the polar cap by length-group), and
-are ``jit``-compiled.  Geometry, recursion plans, and index maps are built once
-per ``(nside, lmax, spin)`` and cached (``lru_cache`` on :func:`_prepare`), so the
-Jacobi iteration in :func:`jht.analysis` reuses one compiled kernel.
-Numerics are identical to the eager reference (:mod:`jht._reference`), kept as a
-validation oracle.  Library code does not enable x64;
-callers opt in per entry point.
+Each transform is a Legendre contraction over the north half-grid (:mod:`jht._recursion`,
+or the native kernels) and a ring stage: per-ring phases, the m-fold, and the azimuthal
+FFTs batched by ring length. Kernels are ``jit``-compiled and cached per
+``(nside, lmax, spin)`` and global setting (:func:`_prepare`), so repeated calls (e.g.
+the iteration in :func:`jht.analysis`) reuse one compiled kernel. :mod:`jht._reference`
+is an eager oracle for the same transforms. Library code does not enable x64; callers
+opt in per entry point.
 """
 
 from __future__ import annotations
@@ -60,6 +57,7 @@ from ._recursion import (
 # a_lm layout (healpy)
 # --------------------------------------------------------------------------- #
 def alm_size(lmax: int) -> int:
+    """Number of healpy-packed a_lm for band limit ``lmax``: ``(lmax+1)(lmax+2)/2``."""
     return (lmax + 1) * (lmax + 2) // 2
 
 
@@ -70,21 +68,22 @@ def alm_column_base(m: int, lmax: int) -> int:
 
 @lru_cache(maxsize=None)
 def alm_metric_weight(lmax: int) -> np.ndarray:
-    """Per-mode inner-product weight ``2 - delta_{m0}`` for the healpy ``m >= 0`` packing.
+    """Per-mode inner-product weight ``G = 2 - delta_{m0}``, shape ``(alm_size(lmax),)``.
 
-    Only ``m >= 0`` is stored; a real field's ``m < 0`` half is implied by conjugate
-    symmetry, so the alm inner product / power carries weight 1 at ``m=0`` and 2 at
-    ``m>0``.  This is the metric ``G`` in which :func:`adjoint_synthesis` is the strict
-    transpose of :func:`synthesis` (``<S a, v>_map == <a, S^T v>_alm`` with this weight),
-    and it is the **differentiability convention bridge**: JAX's native VJP returns
+    Only ``m >= 0`` is stored; a real field's ``m < 0`` half follows by conjugate
+    symmetry, so the a_lm inner product (and power) weighs ``m=0`` by 1 and ``m>0`` by 2.
+    :func:`adjoint_synthesis` is the transpose of :func:`synthesis` in this metric
+    (``<S a, v>_map == <a, S^T v>_alm``), and it relates JAX's native VJP to the adjoint:
 
         ``jax.vjp(synthesis)(v) == G * conj(adjoint_synthesis(v))``
 
-    (exact for spin 0; for spin 2 also exact at ``m>0`` -- the ``m=0`` modes carry an
-    extra E/B-mixing phantom term, see ``docs/design.md``).  Shape ``(alm_size(lmax),)``.
+    exactly for spin 0; for spin 2 exactly at ``m>0``, the ``m=0`` modes carrying an
+    extra E/B-mixing term (``docs/conventions.md``).
     """
     ms = np.concatenate([np.full(lmax + 1 - m, m) for m in range(lmax + 1)])
-    return np.where(ms == 0, 1.0, 2.0)
+    w = np.where(ms == 0, 1.0, 2.0)
+    w.setflags(write=False)  # cached: an in-place change would reach every later caller
+    return w
 
 
 def _tri_dense_maps(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -95,10 +94,8 @@ def _tri_dense_maps(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
       ``tri_to_dense`` (alm -> dense, a gather);
     * ``valid_mask[m,l]`` -> True where ``l >= m``;
     * ``pack_idx[k]`` -> flat dense index ``m*M + l`` of triangular entry ``k``, for
-      ``dense_to_tri`` (dense -> alm) as a **gather** ``dense.ravel()[pack_idx]``.
-      A scatter (``at[...].set(mode='drop')``) here is catastrophically slow in fp64
-      on GPU -- ~38000x the gather, profiled; see ``docs/gpu.md`` -- so the adjoint
-      packs via this gather, mirroring the forward.
+      ``dense_to_tri`` (dense -> alm) as the gather ``dense.ravel()[pack_idx]``; a
+      scatter there is far slower in fp64 on GPU (``docs/architecture.md``).
     """
     M = lmax + 1
     gather = np.zeros((M, M), dtype=np.int64)
@@ -118,7 +115,13 @@ def _tri_dense_maps(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 # RING geometry
 # --------------------------------------------------------------------------- #
 class RingInfo:
-    """Per-ring HEALPix RING geometry (numpy; static for a given nside)."""
+    """Per-ring HEALPix RING geometry for one ``nside`` (NumPy, static).
+
+    Rings are indexed ``0 .. nrings-1`` north to south (``nrings = 4*nside - 1``). Per ring:
+    ``z`` (``cos theta``), ``versine`` ``(2, nrings)`` = ``(1 - z, 1 + z)`` (in the polar
+    caps formed from the ring index, not from ``z``), ``npix_ring``, ``phi0``
+    (azimuth of the first pixel) and ``startpix``. Also ``nside`` and ``npix``.
+    """
 
     def __init__(self, nside: int):
         i = np.arange(1, 4 * nside, dtype=np.int64)  # 1-based ring index
@@ -130,23 +133,34 @@ class RingInfo:
         south = i > 3 * nside
         equ = ~north & ~south
 
+        # versine (1 - z, 1 + z): in a polar cap the small one is t = i^2 / (3 nside^2), which
+        # 1 - z from a float64 z holds only to ~1e-16 nside^2 / i^2 relative; the recursion
+        # seeds take it from here (_recursion.ring_logs).
+        versine = np.empty((2,) + i.shape, dtype=np.float64)
+
         npr[north] = 4 * i[north]
-        z[north] = 1.0 - i[north] ** 2 / (3.0 * nside**2)
+        t = i[north] ** 2 / (3.0 * nside**2)
+        z[north] = 1.0 - t
+        versine[:, north] = t, 2.0 - t
         phi0[north] = np.pi / (4.0 * i[north])
 
         ii = 4 * nside - i[south]
         npr[south] = 4 * ii
-        z[south] = -(1.0 - ii**2 / (3.0 * nside**2))
+        t = ii**2 / (3.0 * nside**2)
+        z[south] = -(1.0 - t)
+        versine[:, south] = 2.0 - t, t
         phi0[south] = np.pi / (4.0 * ii)
 
         ieq = i[equ]
         npr[equ] = 4 * nside
         z[equ] = 4.0 / 3.0 - 2.0 * ieq / (3.0 * nside)
+        versine[:, equ] = 1.0 - z[equ], 1.0 + z[equ]
         phi0[equ] = np.where((ieq - nside) % 2 == 0, np.pi / (4.0 * nside), 0.0)
 
         self.nside = nside
         self.npix = 12 * nside**2
         self.z = z
+        self.versine = versine  # (2, nrings): 1 - z, 1 + z
         self.npix_ring = npr
         self.phi0 = phi0
         self.startpix = np.concatenate([[0], np.cumsum(npr)[:-1]])
@@ -217,17 +231,16 @@ def _prepare(
     cap_chunk: int | str = "auto",
     native: bool = False,
 ) -> _Prepared:
-    # ``fft_mode``, ``ell_block``, ``cap_chunk`` and ``native`` are part of the cache key:
-    # :func:`synthesis` / :func:`adjoint_synthesis` read the process-global azimuth mode / l-block /
-    # cap chunk / backend and forward them here, so flipping one compiles a fresh kernel (both
-    # variants coexist) rather than silently returning a stale one.  Do NOT read the global inside
-    # this cached body -- that is the ``jax_enable_x64`` hazard below (a global read here is
-    # invisible to the key).  ``native``: the Legendre contraction and the ring stage run the native
-    # CPU kernels on CPU (``jht._native_legendre``, ``jht._native_ring``; other platforms keep the
-    # JAX implementation).
+    # ``fft_mode``, ``ell_block``, ``cap_chunk`` and ``native`` are cache-key arguments:
+    # synthesis / adjoint_synthesis read the process-global settings and pass them in, so
+    # changing one compiles a fresh kernel instead of returning a stale one. Never read a
+    # global setting inside this cached body: the key would not see it. ``native``: the
+    # Legendre contraction and the ring stage run the platform's native kernels (CPU or
+    # CUDA) where loaded (``jht._native_legendre``, ``jht._native_ring``); other platforms
+    # keep the JAX implementation.
     if spin not in (0, 2):
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
-    # lru_cache => each warning fires once per (nside, lmax, spin), not per call.
+    # cached, so each warning fires once per key, not per call
     if not getattr(jax.config, "jax_enable_x64", True):  # getattr: the attr is dynamic (mypy)
         warnings.warn(
             "jht: jax_enable_x64 is OFF -- transforms will silently run in float32 "
@@ -239,21 +252,23 @@ def _prepare(
         warnings.warn(
             f"jht: lmax={lmax} exceeds the HEALPix band-limit ceiling 1.5*nside "
             f"(= {1.5 * nside:g} for nside={nside}); the transform is validated up to "
-            "the ceiling (to nside=4096), accuracy above it is not (see docs/accuracy.md).",
+            "the ceiling (to nside=4096), accuracy above it is not (see docs/validation.md).",
             stacklevel=2,
         )
     geo = RingInfo(nside)
-    # Static tables below stay NumPy, not jnp: _prepare is lru_cached, and a device array
-    # first built under a jit / grad / lax.scan trace would be a tracer that leaks
-    # (UnexpectedTracerError) when the returned closures run under a later trace. Same
-    # cold-cache-under-trace hazard as in _ring_stage and _recursion._wigner_seed_np.
+    # Static tables stay NumPy, not jnp: _prepare is cached, and a device array first built
+    # under a jit / grad / lax.scan trace is a tracer that leaks (UnexpectedTracerError)
+    # when the returned closures run under a later trace.
     gather, valid, pack = _tri_dense_maps(lmax)
-    # ring stage: native on CPU when ``native`` (fft_mode / cap_chunk then apply off CPU only)
-    ring = _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
+    # ring stage: with ``native``, the ``jht._native_ring`` primitives build the JAX ring
+    # stage (and its npix-sized index tables) only when lowered for a platform without
+    # kernels; fft_mode / cap_chunk apply to the JAX ring stage only
+    ring = None if native else _ring_stage(nside, lmax, spin, fft_mode, cap_chunk)
     rkw = dict(nside=nside, lmax=lmax, spin=spin, native=native, fft_mode=fft_mode,
                cap_chunk=cap_chunk)
     # the recursion runs on the north half + equator: rings 0..2*nside-1
     x_half = geo.z[: 2 * nside]
+    vers = geo.versine[:, : 2 * nside]
 
     def tri_to_dense(alm):  # (K,) -> (M, lmax+1)
         return jnp.where(valid, alm[gather], 0.0 + 0.0j)
@@ -262,7 +277,7 @@ def _prepare(
         return b_dense.ravel()[pack]
 
     if spin == 0:
-        plan = build_recursion_plan(x_half, 0, lmax)
+        plan = build_recursion_plan(x_half, 0, lmax, vers)
 
         @jax.jit
         def synth(alm, lam):
@@ -277,8 +292,8 @@ def _prepare(
 
         return _Prepared(_opaque(synth), _opaque(adj))
 
-    plan_p = build_recursion_plan(x_half, 2, lmax)
-    plan_m = build_recursion_plan(x_half, -2, lmax)
+    plan_p = build_recursion_plan(x_half, 2, lmax, vers)
+    plan_m = build_recursion_plan(x_half, -2, lmax, vers)
 
     @jax.jit
     def synth2(alm2d, lam):  # (2, K) -> (2, npix)
@@ -345,13 +360,10 @@ def _ring_stage(
         z = 1j * jnp.asarray(m_pos, dtype=jnp.float64)[:, None] * jnp.asarray(geo.phi0)[None, :]
         return jax.lax.optimization_barrier(jnp.exp(z))
 
-    # Combined-gather assembly indices.  The per-group output writes are hoisted out of the
-    # ring loop into one static-permutation GATHER: the ~nside-way fp64/complex *scatter*
-    # unroll is what tips the full synth over the ptxas / compile-RAM limit at nside=2048
-    # (the per-length FFTs stay -- a HEALPix ring of length N needs an exact length-N FFT,
-    # so they cannot be batched to a common length).  ``buf`` is each group's ring values
-    # concatenated in group order; ``pix_to_buf`` / ``ring_to_col`` are the inverse perms
-    # back to map-pixel / ring-column order.
+    # Assembly: the groups' ring values are concatenated in group order (``buf``) and put in
+    # map-pixel / ring-column order by one static permutation gather (``pix_to_buf`` /
+    # ``ring_to_col``), not ~nside per-group fp64 complex scatters, which exceed the GPU
+    # compiler's (ptxas) limits at nside=2048. Each ring keeps its exact length-N FFT.
     buf_pix = np.concatenate([g.pix_idx.ravel() for g in groups])  # (npix,) permutation
     pix_to_buf = np.empty(npix, dtype=np.int64)
     pix_to_buf[buf_pix] = np.arange(npix)
@@ -359,8 +371,8 @@ def _ring_stage(
     ring_to_col = np.empty(geo.nrings, dtype=np.int64)
     ring_to_col[ring_order] = np.arange(geo.nrings)
 
-    # North/South symmetry: rings 0..2*nside-1 are north cap + equator; ring (4*nside-2-r)
-    # is the south reflection of north ring r (r = 0..2*nside-2); the equator is self.
+    # Rings 0..2*nside-1 are the north half and equator; ring 4*nside-2-r is the south
+    # reflection of north ring r (r = 0..2*nside-2); the equator is its own reflection.
     t_half = 2 * nside
     south_src = np.arange(t_half - 1)  # north non-equator half indices
     south_tgt = 4 * nside - 2 - south_src  # their south full-ring indices
@@ -376,10 +388,9 @@ def _ring_stage(
         Vs = Vs.at[:, south_src].set(V[:, south_tgt], unique_indices=True)
         return V[:, :t_half], sign_m * Vs
 
-    # Looped (chirp-z) mode reroutes the polar-cap azimuth FFTs through one common-length
-    # ``lax.scan`` (O(1) compiled kernels) and keeps the belt on its native single FFT; the
-    # ``azimuth_groups`` the per-length loop still handles are then just the belt.  Requires
-    # >1 group (nside=1 is belt-only and already O(1), so it stays unrolled).
+    # Looped mode: the polar-cap FFTs run as one common-length chirp-z ``lax.scan``
+    # (jht._azimuth) and the per-length loop keeps only the belt. nside=1 has no caps (one
+    # group) and stays unrolled.
     looped = fft_mode == "looped" and len(groups) > 1
     if looped:
         cap_plan = build_cap_plan(geo, groups[:-1], lmax, cap_chunk)
@@ -502,7 +513,7 @@ def legendre_tables_nbytes(
     ``R = ceil((lmax+1)/2)`` folded rows, ``T = 2*nside`` half-grid colatitudes,
     ``K`` the l-block (``ell_block``, default the current :func:`jht.set_ell_block`
     setting) and ``nb = ceil(S/K)`` blocks over the ``S ~ lmax+2`` folded steps.
-    About 2.4 GB per table at ``nside=512, lmax=768``.
+    About 2.5 GB per table at ``nside=512, lmax=768``.
     """
     if spin not in (0, 2):
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
@@ -514,12 +525,13 @@ def legendre_tables_nbytes(
 
 @lru_cache(maxsize=None)
 def _table_builder(nside: int, lmax: int, spin: int, K: int) -> Callable[[], tuple]:
-    x_half = RingInfo(nside).z[: 2 * nside]
+    geo = RingInfo(nside)
+    x_half, vers = geo.z[: 2 * nside], geo.versine[:, : 2 * nside]
     if spin == 0:
-        plan = build_recursion_plan(x_half, 0, lmax)
+        plan = build_recursion_plan(x_half, 0, lmax, vers)
         return jax.jit(lambda: (lambda_blocks_one(plan, x_half, K),))
-    plan_p = build_recursion_plan(x_half, 2, lmax)
-    plan_m = build_recursion_plan(x_half, -2, lmax)
+    plan_p = build_recursion_plan(x_half, 2, lmax, vers)
+    plan_m = build_recursion_plan(x_half, -2, lmax, vers)
     return jax.jit(lambda: tuple(lambda_blocks_two(plan_p, plan_m, x_half, K)))
 
 
@@ -531,15 +543,16 @@ def legendre_tables(
     With ``tables=`` the on-grid transforms (:func:`synthesis`,
     :func:`adjoint_synthesis`, :func:`jht.analysis`) read lambda from these tables
     instead of running the l-recursion on every call: the table holds the values the
-    recursion produces, and the contraction is unchanged.  Worth it when one
-    ``(nside, lmax, spin)`` is transformed many times and the memory is available;
-    see :func:`legendre_tables_nbytes` for the size (about 2.4 GB per table at
-    ``nside=512, lmax=768``; spin 2 holds two).
+    recursion produces, and the contraction is unchanged. Use it when one
+    ``(nside, lmax, spin)`` is transformed many times and the memory is available; the
+    size is :func:`legendre_tables_nbytes` (gigabytes from nside 512; spin 2 holds two
+    tables). Only the JAX contraction reads them: the native kernels recompute the
+    recursion and warn once that the tables go unused.
 
     ``ell_block`` fixes the table's l-block ``K`` (default: the current
     :func:`jht.set_ell_block` setting); the transforms then contract in blocks of that
-    ``K``.  Called eagerly the result is a concrete device array; called inside a
-    ``jit`` it is built in-trace.  Pass it into jitted code as an argument.
+    ``K``. Called eagerly the result is a concrete device array; called inside a ``jit``
+    it is built in-trace. Pass it into jitted code as an argument.
     """
     if spin not in (0, 2):
         raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
@@ -568,9 +581,10 @@ _warned_tables_unused: list[bool] = []
 
 
 def _native_for(what: str, tables: Any) -> bool:
-    """Whether the transform's Legendre contraction runs natively (:mod:`jht._backend`); warns
-    once per process when stored ``tables`` go unused (the default device's native kernels run
-    the contraction: CPU, or CUDA)."""
+    """Whether the transform's Legendre contraction runs natively (:mod:`jht._backend`).
+
+    Warns once per process when stored ``tables`` would go unused because the default
+    device's native kernels (CPU or CUDA) run the contraction."""
     native = _backend.use_native_legendre(what)
     if native and tables is not None and not _warned_tables_unused:
         platform = _backend.default_platform()
@@ -611,14 +625,17 @@ def _lam_arg(tables: Any, nside: int, lmax: int, spin: int):
 # public transforms
 # --------------------------------------------------------------------------- #
 def synthesis(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> jax.Array:
-    """``S: a_lm -> map`` on the HEALPix RING grid.
+    """Synthesis ``S: a_lm -> map`` on the HEALPix RING grid.
 
     Parameters
     ----------
     alm : complex array
-        healpy-packed coefficients: shape ``(alm_size(lmax),)`` for ``spin=0``,
-        ``(2, alm_size(lmax))`` (E, B) for ``spin=2``.
+        healpy-packed coefficients (conventions in the module docstring): shape
+        ``(alm_size(lmax),)`` for ``spin=0``, ``(2, alm_size(lmax))`` (E, B) for
+        ``spin=2``. Any other shape raises ``ValueError``.
     nside, lmax : int
+        HEALPix resolution and band limit; validated up to ``lmax = 1.5*nside`` (warns
+        above it).
     spin : int
         ``0`` (temperature) or ``2`` (polarization Q/U).
     tables : LegendreTables, optional
@@ -646,19 +663,22 @@ def synthesis(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> jax.
 
 
 def adjoint_synthesis(m, nside: int, lmax: int, spin: int = 0, *, tables=None) -> jax.Array:
-    """``S^T = Y^H : map -> a_lm`` -- the *exact* transpose of :func:`synthesis`.
+    """Exact transpose ``S^T = Y^H : map -> a_lm`` of :func:`synthesis`.
 
-    ``b_{l,m} = sum_p conj(Y_{l,m}(p)) m_p``.  This is **not** the weighted
-    analysis (the approximate inverse); it is the operator a linear solve needs,
-    satisfying
+    ``b_{l,m} = sum_p conj(Y_{l,m}(p)) m_p``, with no quadrature weights: not the
+    approximate inverse (:func:`jht.analysis`) but the operator a linear solve needs. It
+    satisfies
 
         adjoint_synthesis(v) == (Npix / 4pi) * healpy.map2alm(v, iter=0)   (no weights)
 
-    and the inner-product identity ``<S a, v>_map == <a, S^T v>_alm`` in the
-    ``(2 - delta_{m0})``-weighted a_lm inner product.  For ``spin=2`` the spin-2
-    adjoint carries the factor-1/2 (m>0 conjugate-symmetry weight) so it is the
-    strict transpose; the input is ``(2, npix)`` (Q, U) and the output ``(2, K)``.
-    ``tables``: as in :func:`synthesis`.
+    and ``<S a, v>_map == <a, S^T v>_alm`` in the ``(2 - delta_{m0})``-weighted a_lm inner
+    product (:func:`alm_metric_weight`); the spin-2 adjoint carries the factor 1/2 that
+    makes this hold.
+
+    ``m``: real map, ``(npix,)`` for ``spin=0`` or ``(2, npix)`` (Q, U) for ``spin=2``,
+    RING order, ``npix = 12 nside**2``; any other shape raises ``ValueError``. ``nside``,
+    ``lmax``, ``spin``, ``tables``: as in :func:`synthesis`. Returns complex healpy-packed
+    a_lm, ``(alm_size(lmax),)`` or ``(2, alm_size(lmax))`` (E, B).
     """
     m = jnp.asarray(m)
     npix = 12 * nside * nside

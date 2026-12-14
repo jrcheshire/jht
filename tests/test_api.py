@@ -1,9 +1,9 @@
 """Public-API contract: ``jht.__all__`` is the supported dependency surface.
 
-This guards the surface a downstream project pins against (``docs/consumers.md``):
-every advertised name is importable and
-callable, the re-exports point at the real implementations, and the top-level
-round-trip works -- so accidental shadowing or a broken re-export is caught.
+This guards the surface a downstream project pins against (``docs/conventions.md``): every
+advertised name is importable and callable, the re-exports point at the real
+implementations, and the top-level round trip works. Also: the version pins of the native
+packages and the native libraries' load checks (version, interface, CUDA capability).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ EXPECTED = {
     "set_ell_block", "get_ell_block",
     "legendre_tables", "legendre_tables_nbytes", "LegendreTables",
     "set_cap_chunk", "get_cap_chunk",
-    "set_backend", "get_backend",
+    "set_backend", "get_backend", "clear_plan_cache",
 }
 
 
@@ -116,6 +116,14 @@ def test_reexports_are_the_real_objects():
     assert jht.get_backend is _backend.get_backend
 
 
+def test_alm_metric_weight_is_read_only():
+    """The cached metric cannot be modified in place by a caller."""
+    w = jht.alm_metric_weight(4)
+    assert not w.flags.writeable
+    np.testing.assert_array_equal(w[:5], 1.0)
+    np.testing.assert_array_equal(w[5:], 2.0)
+
+
 def test_enable_compilation_cache_sets_config(tmp_path):
     """The opt-in helper flips the JAX persistent-cache config (keys can move across
     jax versions, so pin them); save/restore so it does not leak to other tests."""
@@ -157,3 +165,66 @@ def test_native_refuses_other_jaxht_native_version(monkeypatch):
     monkeypatch.delenv("JHT_NATIVE_LIB", raising=False)
     with pytest.raises(RuntimeError, match="does not match"):
         _native._library_path()
+
+
+def test_native_unloadable_library_falls_back(monkeypatch):
+    """A native library that cannot be loaded is reported and not used; it does not raise."""
+    import pytest
+
+    from jht import _native
+
+    monkeypatch.setenv("JHT_NATIVE_LIB", "/nonexistent/libjht_native.so")
+    monkeypatch.setattr(_native, "why_unavailable", _native.why_unavailable)  # restored after
+    with pytest.warns(UserWarning, match="failed to load"):
+        assert _native._load() is None
+    assert "failed to load" in _native.why_unavailable
+
+
+def test_native_backend_on_a_cuda_only_install(monkeypatch):
+    """With the CUDA kernels alone, under "native" the off-grid stencil (no CUDA kernels) runs
+    the JAX implementation on a GPU and raises on CPU."""
+    import pytest
+
+    from jht import _backend, _native, offgrid
+
+    monkeypatch.setattr(_native, "available", lambda: False)
+    monkeypatch.setattr(_native, "why_unavailable", "not installed")
+    monkeypatch.setattr(_backend, "_cuda_available", lambda: True)
+    monkeypatch.setattr(_backend, "_BACKEND", "native")
+    plan = offgrid._prepare(8, 0, 1e-10).nplan
+    g, x = jnp.zeros((plan.nr, plan.nm)), jnp.zeros(3)
+    monkeypatch.setattr(_backend, "default_platform", lambda: "gpu")
+    assert _backend.use_native("the off-grid read", plan, g, x, x) is False
+    monkeypatch.setattr(_backend, "default_platform", lambda: "cpu")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _backend.use_native("the off-grid read", plan, g, x, x)
+
+
+def test_native_refuses_a_library_of_another_interface(monkeypatch):
+    """A library whose kernel interface version is not this jht's is reported and not used."""
+    import ctypes
+
+    import pytest
+
+    from jht import _native
+
+    if not _native.available():
+        pytest.skip("native kernels not built")
+    path = _native._library_path()
+    monkeypatch.setattr(_native, "_library_path", lambda: path)
+    monkeypatch.setattr(_native, "_ABI", _native._ABI + 1)
+    monkeypatch.setattr(_native, "why_unavailable", _native.why_unavailable)  # restored after
+    assert ctypes.cdll.LoadLibrary(str(path)).jht_native_abi() == _native._ABI - 1
+    with pytest.warns(UserWarning, match="kernel interface"):
+        assert _native._load() is None
+
+
+def test_cuda_capability_check():
+    """The CUDA loader's device check: a library that records the compute capability it needs
+    is used only on devices that have it."""
+    from jht._native_cuda import _capability_problem
+
+    assert _capability_problem(0, -1) is None  # a development build: no requirement
+    assert _capability_problem(80, 80) is None and _capability_problem(80, 90) is None
+    assert "8.0 or newer (found 7.5)" in _capability_problem(80, 75)
+    assert "could not be queried" in _capability_problem(80, -1)

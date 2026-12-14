@@ -1,8 +1,11 @@
-"""Measured errors of the CUDA kernels, for docs/accuracy.md: the worst relative error of the
-CUDA contraction (synthesis, adjoint; spin 0 .. 3) and ring stage (spin 0, 2) against the JAX
-implementation on the GPU and against the CPU kernels, and the transpose residuals, over the
-geometries of tests/test_cuda_legendre.py and tests/test_cuda_ring.py. Needs a CUDA device,
-the CUDA kernels and (for the CPU columns) the CPU kernels.
+"""Measure the errors of the CUDA kernels reported in docs/validation.md.
+
+Over the geometries of tests/test_cuda_legendre.py and tests/test_cuda_ring.py (plus three
+larger ring-stage cases), computes the worst relative error of the CUDA contraction
+(synthesis, adjoint; spin 0 .. 3) and ring stage (spin 0, 2) against the JAX implementation
+on the GPU and against the CPU kernels, and the transpose residuals. Needs a CUDA device,
+the CUDA kernels and (for the CPU columns) the CPU kernels. Prints the synthesis error per
+contraction case, then the worst value of each quantity::
 
     pixi run -e gpu python scripts/cuda_gate_errors.py
 """

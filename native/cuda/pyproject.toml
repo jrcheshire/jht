@@ -5,7 +5,7 @@ requires = ["scikit-build-core>=0.10", "jax==0.12.1", "jaxlib==0.12.1"]
 build-backend = "scikit_build_core.build"
 
 [project]
-# jaxht-native-cuda12; the release workflow builds the CUDA 13 wheel as jaxht-native-cuda13
+# jaxht-native-cuda12; native-wheels.yml renames it jaxht-native-cuda13 for the CUDA 13 wheel
 # (same sources, built with nvcc 13). Install one of them, matching your JAX's CUDA.
 name = "jaxht-native-cuda12"
 dynamic = ["version"]
@@ -14,8 +14,10 @@ authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 requires-python = ">=3.12"
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
+# MIT: this package's own code. The wheels' library also holds NVIDIA's CUDA Runtime, statically
+# linked and redistributed under the CUDA Toolkit EULA (NOTICE).
+license = "MIT AND LicenseRef-NVIDIA-CUDA-EULA"
+license-files = ["LICENSE", "NOTICE"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",

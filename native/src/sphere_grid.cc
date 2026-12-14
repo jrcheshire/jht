@@ -60,21 +60,23 @@ constexpr int64_t kRowBlock = 8;
 // FFT plans, cached for the process (immutable once built, shared by all threads)
 // --------------------------------------------------------------------------- //
 std::mutex g_plan_mutex;
-std::map<int64_t, std::unique_ptr<pocketfft_c<double>>> g_cplans;
-std::map<int64_t, std::unique_ptr<pocketfft_r<double>>> g_rplans;
+std::map<int64_t, std::shared_ptr<const pocketfft_c<double>>> g_cplans;
+std::map<int64_t, std::shared_ptr<const pocketfft_r<double>>> g_rplans;
 
-const pocketfft_c<double>& cplan(int64_t n) {
+// A plan, shared with the cache: the caller holds it for its call, so it outlives a
+// clear_grid_plans() meanwhile.
+std::shared_ptr<const pocketfft_c<double>> cplan(int64_t n) {
   std::lock_guard<std::mutex> lock(g_plan_mutex);
   auto& p = g_cplans[n];
-  if (!p) p = std::make_unique<pocketfft_c<double>>(n);
-  return *p;
+  if (!p) p = std::make_shared<const pocketfft_c<double>>(n);
+  return p;
 }
 
-const pocketfft_r<double>& rplan(int64_t n) {
+std::shared_ptr<const pocketfft_r<double>> rplan(int64_t n) {
   std::lock_guard<std::mutex> lock(g_plan_mutex);
   auto& p = g_rplans[n];
-  if (!p) p = std::make_unique<pocketfft_r<double>>(n);
-  return *p;
+  if (!p) p = std::make_shared<const pocketfft_r<double>>(n);
+  return p;
 }
 
 inline void cfft(const pocketfft_c<double>& p, cplx* a, bool forward) {
@@ -198,8 +200,8 @@ void theta_rows(const Geom& g, const cplx* L, const double* ts, const double* rs
 template <bool REAL>
 void synth(ffi::ThreadPool& pool, const Geom& g, const cplx* L, const double* ts,
            const double* rs, double* grid) {
-  const auto& pd = cplan(g.nd);
-  const auto& pk = cplan(g.nk);
+  const auto pd_held = cplan(g.nd), pk_held = cplan(g.nk);
+  const auto &pd = *pd_held, &pk = *pk_held;
   const int64_t nrb = (g.R + kRowBlock - 1) / kRowBlock;
   parallel_for(pool, g.B * nrb, [&](int64_t task) {
     const int64_t b = task / nrb, r0 = (task % nrb) * kRowBlock;
@@ -208,8 +210,10 @@ void synth(ffi::ThreadPool& pool, const Geom& g, const cplx* L, const double* ts
     theta_rows<REAL>(g, L, ts, rs, b, r0, r1, grid, U, D, pd, pk);
   });
   // phi pass: per grid row, the gap zeroed and the inverse FFT in place
-  const auto* pr = REAL ? &rplan(g.nm) : nullptr;
-  const auto* pc = REAL ? nullptr : &cplan(g.nm);
+  const auto pr_held = REAL ? rplan(g.nm) : nullptr;
+  const auto pc_held = REAL ? nullptr : cplan(g.nm);
+  const auto* pr = pr_held.get();
+  const auto* pc = pc_held.get();
   const int64_t nb = (g.nr + kRowBlock - 1) / kRowBlock;
   parallel_for(pool, g.B * nb, [&](int64_t task) {
     const int64_t b = task / nb, j0 = (task % nb) * kRowBlock;
@@ -236,10 +240,12 @@ void adjoint(ffi::ThreadPool& pool, const Geom& g, const double* grid, const dou
              const double* rs, cplx* V) {
   // phi pass: per grid row, the forward FFT; the m values staged as Z (B, R, nr)
   std::vector<cplx> Z(static_cast<size_t>(g.B * g.R * g.nr));
-  const auto* pr = REAL ? &rplan(g.nm) : nullptr;
-  const auto* pc = REAL ? nullptr : &cplan(g.nm);
-  const auto& pk = cplan(g.nk);
-  const auto& pd = cplan(g.nd);
+  const auto pr_held = REAL ? rplan(g.nm) : nullptr;
+  const auto pc_held = REAL ? nullptr : cplan(g.nm);
+  const auto* pr = pr_held.get();
+  const auto* pc = pc_held.get();
+  const auto pk_held = cplan(g.nk), pd_held = cplan(g.nd);
+  const auto &pk = *pk_held, &pd = *pd_held;
   const int64_t nb = (g.nr + kRowBlock - 1) / kRowBlock;
   parallel_for(pool, g.B * nb, [&](int64_t task) {
     const int64_t b = task / nb, j0 = (task % nb) * kRowBlock;
@@ -296,6 +302,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> legs,
                      ffi::Buffer<ffi::F64, 1> ts, ffi::Buffer<ffi::F64, 1> rs,
                      ffi::ResultBuffer<DT, 3> grid, int64_t spin, int64_t ns, int64_t nk,
                      int64_t k0, int64_t nm) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto ld = legs.dimensions(), gd = grid->dimensions();
   Geom g;
   if (auto e = make_geom(ld[0], ld[1], ld[3], ld[4], spin, ns, nk, k0, gd[1], nm,
@@ -310,6 +317,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> legs,
   auto* out = reinterpret_cast<double*>(grid->typed_data());
   synth<DT == ffi::F64>(pool, g, L, ts.typed_data(), rs.typed_data(), out);
   return ffi::Error::Success();
+  });
 }
 
 template <ffi::DataType DT>
@@ -317,6 +325,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<DT, 3> grid,
                        ffi::Buffer<ffi::F64, 1> ts, ffi::Buffer<ffi::F64, 1> rs,
                        ffi::ResultBuffer<ffi::C128, 5> legs, int64_t spin, int64_t ns,
                        int64_t nk, int64_t k0, int64_t nm) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const auto ld = legs->dimensions(), gd = grid.dimensions();
   Geom g;
   if (auto e = make_geom(ld[0], ld[1], ld[3], ld[4], spin, ns, nk, k0, gd[1], nm,
@@ -331,6 +340,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<DT, 3> grid,
   auto* V = reinterpret_cast<cplx*>(legs->typed_data());
   adjoint<DT == ffi::F64>(pool, g, G, ts.typed_data(), rs.typed_data(), V);
   return ffi::Error::Success();
+  });
 }
 
 template <ffi::DataType DT>
@@ -364,6 +374,16 @@ auto adjoint_binding() {
 }
 
 }  // namespace
+
+namespace jht_native {
+int64_t clear_grid_plans() {
+  std::lock_guard<std::mutex> lock(g_plan_mutex);
+  const int64_t n = static_cast<int64_t>(g_cplans.size() + g_rplans.size());
+  g_cplans.clear();
+  g_rplans.clear();
+  return n;
+}
+}  // namespace jht_native
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_sgrid_synth_f64, SynthImpl<ffi::F64>, synth_binding<ffi::F64>());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_sgrid_synth_c128, SynthImpl<ffi::C128>,

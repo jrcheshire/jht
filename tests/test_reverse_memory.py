@@ -30,7 +30,8 @@ from jht.healpix import adjoint_synthesis, alm_size, synthesis  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _jax_backend():
-    """These tests measure the JAX contraction's reverse-mode tape: pinned to the JAX implementation (the native one has its own tests)."""
+    """Pin the JAX implementation: these tests measure the JAX contraction's reverse-mode
+    tape (the native kernels have their own tests)."""
     old = jht.get_backend()
     jht.set_backend("jax")
     yield
@@ -167,18 +168,17 @@ def test_synthesis_vjp_in_sim_scan_hoists_no_recursion_table():
 def test_native_grad_in_sim_scan_hoists_no_recursion_table():
     """The default checkpoint stops a scanned body hoisting the recursion out of the loop.
 
-    Measured at this fixture: 0 with the checkpoint, 16 with ``healpix._opaque`` removed
-    (the wrapper scan gate above also reads 16 without it)."""
+    Without the checkpoint (``healpix._opaque``) this fixture counts 16 tables, as does
+    the wrapper scan gate above."""
     A = _rand_alm(np.random.default_rng(143), 2, NSIM)
     loss = _scan_loss(synthesis)
     assert _table_count(lambda s, X: jax.grad(loss)(s, X), 1.0, A) == 0
 
 
 def test_native_grad_wrt_alm_keeps_recursion_tape():
-    """Native AD w.r.t. the alm does keep tables: the zero counts above come from a live
-    pattern, and the wrappers' zero is the custom_vjp's doing.
-
-    Measured at this fixture: 18, with or without the per-kernel checkpoint."""
+    """Native AD w.r.t. the alm does keep tables (18 at this fixture, with or without the
+    per-kernel checkpoint): the pattern behind the zero counts above is live, and the
+    wrappers' zero comes from their custom_vjp."""
     a = _rand_alm(np.random.default_rng(144), 2)
     loss = _synth_loss(synthesis)
     assert _table_count(lambda z: jax.grad(loss)(z), a) > 0

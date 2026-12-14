@@ -1,34 +1,25 @@
-"""Characterize and decompose the nside>=1024 on-grid compile time.
+"""Decompose the on-grid synthesis compile time by nside (spin 0).
 
-The default `synth` compiles one ifft kernel per distinct HEALPix ring length (caps
-4, 8, ..., 4*nside; the equatorial belt is one batched group), so ~nside FFT kernels;
-a length-N ring needs an exact length-N FFT, so they cannot be padded to a common
-length.  This probe measures how the compile scales with nside and which half -- the
-Legendre recursion or the FFT-unroll assembly -- dominates (see
-``docs/performance.md`` "Compile time").
+In the unrolled azimuth FFT mode, synthesis compiles one inverse FFT per distinct HEALPix
+ring length (caps 4, 8, ..., 4*nside; the equatorial belt is one batched group), so
+~nside FFT kernels; the looped mode (``jht.set_azimuth_fft_mode("looped")``,
+:mod:`jht._azimuth`) runs the cap rings through one common-length chirp-z ``lax.scan``.
+Source of the compile-time tables in ``docs/performance.md``.
 
-Per nside it reports:
-  * structure : n_groups (= distinct ring lengths = the FFT-kernel/unroll count),
-    short (N<=--short-thresh, the DFT-matmul-fallback candidates), belt (N x n_rings).
-  * synth_c/synth_r : compile(+first run) / steady run of the REAL jht.synthesis.
-  * asm_c /asm_r    : the FFT-unroll assembly alone (synth's `for g` loop on a
-    precomputed G).
-  * rec_c /rec_r    : the Legendre recursion alone (synth_contract_eo on a precomputed
-    dense alm) -- a single scan, not unrolled.
+Per nside it prints the ring structure (``n_groups`` = distinct ring lengths; the count of
+cap rings with ``N <= --short-thresh``; the belt length x ring count), then, in ms:
 
-`synth_c ~= rec_c + asm_c` attributes the compile (XLA fuses, so approximate).  In-band
-ptxas/OOM reporting.  spin-0 (`synth`); spin-2 (`synth2`) is the same unroll, two
-channels.  Run on a SLURM GPU cluster (a 20 GB MIG holds nside=2048):
+  * ``synthU_c`` / ``synthU_r``, ``synthL_c`` / ``synthL_r``: compile(+first run) and
+    steady run of ``jht.synthesis`` in the unrolled (U) and looped (L) modes;
+  * ``asm_c``: compile of a standalone copy of the unrolled ring assembly (one length-N
+    inverse FFT per ring-length group, one gather to map order) on a precomputed input;
+  * ``rec_c``: compile of the Legendre contraction alone (``synth_contract_eo``, a scan).
+
+``synthU_c ~= rec_c + asm_c`` (approximate: XLA fuses). OOM and ptxas failures are
+reported in the row. On a GPU (nside 2048 fits a 20 GB device) or the CPU (slower; use
+``--skip-synth`` and small nsides for a quick check)::
+
     pixi run -e gpu python scripts/profile_compile_time.py [--nsides 256,512,1024,2048]
-CPU compiles too (slower) -- fine for the scaling shape without a GPU slot; use
-`--skip-synth` and small nsides for a quick local check.
-
-The suspected fix is now SHIPPED as the opt-in looped/chirp-z azimuth mode
-(`jht.set_azimuth_fft_mode("looped")`, :mod:`jht._azimuth`): it reroutes the ~nside
-per-length cap FFTs through one common-length Bluestein `lax.scan` (belt kept native),
-so the compiled FFT-kernel count drops from ~nside to O(1).  This probe now reports
-`synth` compile+steady under BOTH modes (`(U)` unrolled default, `(L)` looped) so the
-compile-size win and the per-run FLOP tax show side by side.
 """
 
 from __future__ import annotations
@@ -97,6 +88,7 @@ def main() -> None:
     from jht._recursion import build_recursion_plan, synth_contract_eo  # noqa: E402
     from jht.healpix import RingInfo, _ring_groups, alm_size  # noqa: E402
 
+    jht.set_backend("jax")  # the JAX ring stage is what this profiles
     dev = next((d for d in jax.devices() if d.platform == "gpu"), jax.devices("cpu")[0])
     print(f"profile_compile_time  dtype={args.dtype}  device={dev}  jax={jax.__version__}")
     hdr = (
@@ -115,7 +107,7 @@ def main() -> None:
         M, nrings, npix = lmax + 1, geo.nrings, geo.npix
         t_half = 2 * nside
         groups = _ring_groups(geo, lmax)
-        plan = build_recursion_plan(geo.z[:t_half], 0, lmax)
+        plan = build_recursion_plan(geo.z[:t_half], 0, lmax, geo.versine[:, :t_half])
         x_half = jnp.asarray(geo.z[:t_half])
 
         Gp = [
@@ -134,7 +126,7 @@ def main() -> None:
         alm = jax.device_put(a.astype(np.complex128))
 
         @jax.jit
-        def asm(G):  # synth's FFT-unroll assembly: one length-N ifft per ring-length group
+        def asm(G):  # unrolled ring assembly: one length-N ifft per ring-length group
             cols = []
             for N, ring_idx, k_plus, k_minus in Gp:
                 Cp = G[:, ring_idx]  # (M, n_g)
@@ -142,7 +134,7 @@ def main() -> None:
                 D = D.at[:, k_plus].add(Cp.T)
                 D = D.at[:, k_minus].add(jnp.conj(Cp[1:].T))
                 cols.append(jnp.real(jnp.fft.ifft(D, axis=1) * N).ravel())  # (n_g*N,)
-            return jnp.concatenate(cols)[pix_to_buf_j]  # one gather (the shipped de-unroll)
+            return jnp.concatenate(cols)[pix_to_buf_j]  # one gather to map order
 
         rec = jax.jit(lambda d: synth_contract_eo(plan, x_half, d))
 

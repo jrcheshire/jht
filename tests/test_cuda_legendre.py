@@ -38,6 +38,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 import test_native_legendre as TNL  # noqa: E402
+import test_seeds as TS  # noqa: E402
 
 import jht  # noqa: E402
 from jht import _native, _native_cuda  # noqa: E402
@@ -94,6 +95,23 @@ def test_lambda_matches_jax_at_lmax_4000(spin):
 def test_lambda_at_the_poles(spin):
     x = np.array([1.0, -1.0])
     assert _worst(x, [0, 1, 2, 3, 50], spin, 64) <= TNL.LAMBDA_TOL
+
+
+@pytest.mark.parametrize("nside", [1024, 4096, 8192])
+def test_seeds_at_true_colatitude(nside):
+    """The CUDA recursion's first row at the HEALPix rings against exact seeds, the ring
+    logarithms from the geometry (``tests/test_seeds.py``)."""
+    TS.check_kernel_seeds(nside)
+
+
+def test_device_capability_is_reported():
+    """The loaded library reports this machine's lowest GPU compute capability (the loader
+    compares it with what the build needs)."""
+    import ctypes
+
+    lib = ctypes.cdll.LoadLibrary(str(_native_cuda._library_path()))
+    assert lib.jht_cuda_lowest_device_capability() >= 80
+    assert lib.jht_cuda_required_capability() in (0, 80)
 
 
 def test_lambda_rejects_bad_orders():

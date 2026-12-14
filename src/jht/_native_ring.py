@@ -273,22 +273,28 @@ batching.primitive_batchers[adj_p] = _batch(adj_p)
 
 
 # --------------------------------------------------------------------------- #
-# dispatch: native on CPU, JAX elsewhere (chosen by the primitives' lowerings)
+# dispatch: the native kernels of the platform, JAX elsewhere (chosen by the primitives' lowerings)
 # --------------------------------------------------------------------------- #
 def ring_synth(ring, F, *, nside: int, lmax: int, spin: int, native: bool,
                fft_mode: str = "unrolled", cap_chunk: int | str = "auto"):
     """``ring.synth(F)`` (``ring`` = :func:`jht.healpix._ring_stage` at ``fft_mode`` /
-    ``cap_chunk``); with ``native`` the primitive, native on CPU."""
+    ``cap_chunk``); with ``native`` the primitive (``ring`` is then unused and may be None),
+    which lowers to the CPU or CUDA kernels where loaded."""
     if not native:
         return ring.synth(F)
+    F = jnp.asarray(F).astype(jnp.complex128)  # the kernels take complex128
     return synth_p.bind(F, nside=int(nside), lmax=int(lmax), spin=int(spin), minus_m0=False,
                         fft_mode=fft_mode, cap_chunk=cap_chunk)
 
 
 def ring_adjoint(ring, m, *, nside: int, lmax: int, spin: int, native: bool,
                  fft_mode: str = "unrolled", cap_chunk: int | str = "auto"):
-    """``ring.adj(m)``; with ``native`` the primitive, native on CPU."""
+    """``ring.adj(m)``; with ``native`` the primitive (``ring`` unused, as in
+    :func:`ring_synth`). Real maps of any dtype are taken as float64."""
     if not native:
         return ring.adj(m)
+    m = jnp.asarray(m)
+    if not jnp.iscomplexobj(m):  # the kernels take float64 maps (float32, integer, bool: cast)
+        m = m.astype(jnp.float64)
     return adj_p.bind(m, nside=int(nside), lmax=int(lmax), spin=int(spin), fft_mode=fft_mode,
                       cap_chunk=cap_chunk)

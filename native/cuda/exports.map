@@ -1,0 +1,9 @@
+/* The CUDA library's dynamic symbols: jht's own entry points only. Everything else stays
+   local, in particular the statically linked C++ and CUDA runtimes, which must not meet the
+   libstdc++ of the process that loads the library. */
+{
+  global:
+    jht_cuda_*;
+  local:
+    *;
+};

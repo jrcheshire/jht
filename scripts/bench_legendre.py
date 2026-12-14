@@ -92,16 +92,17 @@ def random_alm(rng, lmax, ncomp):
 def contraction_fns(nside, lmax, spin):
     """Jitted bare half-grid contractions (synthesis, adjoint), on the backend the transforms
     use (JAX: at the transform's ell block)."""
-    x = healpix.RingInfo(nside).z[: 2 * nside]
+    geo = healpix.RingInfo(nside)
+    x, vers = geo.z[: 2 * nside], geo.versine[:, : 2 * nside]
     kb = jht.get_ell_block()
     xj = jnp.asarray(x)
     nat = _backend.use_native_legendre("bench_legendre")
     if spin == 0:
-        plan = build_recursion_plan(x, 0, lmax)
+        plan = build_recursion_plan(x, 0, lmax, vers)
         syn = jax.jit(lambda c: synth_eo(plan, xj, c, kb, native=nat))
         adj = jax.jit(lambda vn, vs: adjoint_eo(plan, xj, vn, vs, kb, native=nat))
         return syn, adj, 1
-    pp, pm = build_recursion_plan(x, 2, lmax), build_recursion_plan(x, -2, lmax)
+    pp, pm = build_recursion_plan(x, 2, lmax, vers), build_recursion_plan(x, -2, lmax, vers)
     syn = jax.jit(lambda cp, cm: synth_ns(pp, pm, xj, cp, cm, kb, native=nat))
     adj = jax.jit(lambda a, b, c, d: adjoint_ns(pp, pm, xj, a, b, c, d, kb, native=nat))
     return syn, adj, 2
@@ -187,12 +188,12 @@ def run_offgrid(lmax, spin, rng):
     xj = jnp.asarray(x)
     nat = _backend.use_native_legendre("bench_legendre")
     kb = jht.get_ell_block()
-    pp = build_recursion_plan(x, spin, lmax)
+    pp = p.plan_pos  # the transform's own plans (CC-ring versine)
     if spin == 0:
         syn = jax.jit(lambda c: jnp.stack(synth_eo(pp, xj, c[0], kb, native=nat)))
         adj = jax.jit(lambda V: adjoint_eo(pp, xj, V[0, 0], V[0, 1], kb, native=nat))
     else:
-        pm = build_recursion_plan(x, -spin, lmax)
+        pm = p.plan_neg
         syn = jax.jit(lambda c: jnp.stack(synth_ns(pp, pm, xj, c[0], c[1], kb, native=nat)))
         adj = jax.jit(lambda V: jnp.stack(adjoint_ns(pp, pm, xj, V[0, 0], V[0, 1], V[1, 0],
                                                      V[1, 1], kb, native=nat)))

@@ -1,24 +1,18 @@
-"""Arbitrary-precision reference for the normalized (spin-weighted) Legendre/Wigner
-recursion, used to measure jht's fp64 roundoff growth at high l.
+"""Arbitrary-precision reference for the normalized (spin-weighted) Legendre / Wigner
+recursion, against which ``highL_recursion_growth.py`` measures jht's float64 roundoff.
 
-The reference runs jht's *same* three-term recursion but in mpmath at ``DPS=50``
-digits, with the recurrence coefficients recomputed at full precision.  mpmath's
-``mpf`` has an effectively unbounded exponent, so the increasing-l recursion needs
-**no** log-renorm here -- the sectoral seed ``sin(theta)**m`` underflows gracefully
-to a tiny-but-exact ``mpf`` instead of 0.  So this isolates exactly the quantity in
-question: the roundoff the *fp64* implementation accumulates relative to the
-roundoff-free value of the recursion.  (Independent-*implementation* correctness of
-the full transform at high l is the separate ducc gate, ``tests/test_highL.py``;
-the mpmath recursion's correctness is anchored here at low l against the exact
-explicit Wigner sum.)
+Runs the same three-term recursions as jht in mpmath at ``DPS`` digits, coefficients at
+full precision. ``mpf`` has an effectively unbounded exponent, so no log-renormalization
+is needed (the seed ``sin(theta)**m`` stays a tiny exact value instead of underflowing),
+and the result is the roundoff-free value of the recursion. Before use, the recursions
+are checked at low l against closed forms and the explicit Wigner sum.
 
-Run in an ephemeral env that has mpmath (does NOT touch the project pixi env):
+Run in an ephemeral env with mpmath (the project env is untouched)::
 
     pixi exec --spec mpmath --spec numpy -- \
         python scripts/exploratory/highL_mpmath_ref.py
 
-It writes ``scripts/exploratory/_mpmath_ref.npz`` for ``highL_recursion_growth.py``
-(run in the project env) to compare against.
+Writes ``scripts/exploratory/_mpmath_ref.npz`` on the grid of ``_highL_grid.py``.
 """
 
 from __future__ import annotations
@@ -109,8 +103,8 @@ def mp_swsh_column(theta, m: int, spin: int, lmax: int) -> list:
 
 
 def mp_wigner_d_explicit(ell: int, M: int, Mp: int, theta) -> "mpf":
-    """Exact explicit alternating Wigner sum (the independent low-l anchor for the
-    recursion above; brutal cancellation, but fine at low l even in mpf)."""
+    """Explicit alternating Wigner sum: the independent low-l check of the recursion
+    above (it cancels heavily, which is harmless at low l in mpf)."""
     th = mpf(theta)
     c, s = mp.cos(th / 2), mp.sin(th / 2)
     kmin, kmax = max(0, M - Mp), min(ell + M, ell - Mp)

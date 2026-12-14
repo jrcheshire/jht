@@ -1,15 +1,17 @@
-"""Gate R (spin-0): the normalized associated-Legendre recursion.
+"""The normalized associated-Legendre recursion (spin 0) and the Wigner-d recursion (spin 2).
 
-Validation strategy (the recursion is the project's crux, so it is checked
-against an *independent* oracle, not just self-consistency):
+Spin 0, against independent oracles:
 
-* analytic closed-form ``Y_{l,m}`` for ``l <= 2`` pins the convention
-  (orthonormal, Condon-Shortley, no 4 pi factor) and the seed/sign;
-* ``scipy.special.sph_harm_y`` is anchored to those analytics, then used as the
-  elementwise oracle across ``m`` and ``l`` (Gate R: rel err <= 1e-12);
-* a plain-numpy mirror of the same algorithm extends the check to l = 1000
-  (catches JAX/scan/dtype bugs the oracle range can't reach);
-* explicit stability + near-pole checks guard the underflow corner.
+* analytic closed-form ``Y_{l,m}`` for ``l <= 2`` pins the convention (orthonormal,
+  Condon-Shortley, no 4 pi factor) and the seed sign;
+* ``scipy.special.sph_harm_y``, anchored to those analytics, is the elementwise oracle
+  across ``m`` and ``l <= 512`` (rel err <= 1e-12);
+* a plain-NumPy mirror of the same algorithm extends the check to l = 1000 (catches JAX,
+  scan or dtype errors beyond the oracle's range);
+* stability and near-pole checks cover the underflow corner.
+
+Spin 2: the explicit Wigner-d sum at low l, the spin-0 values through the Wigner path to
+l = 512, and the Wigner-d bound to l = 1000.
 """
 
 from __future__ import annotations
@@ -101,12 +103,11 @@ def test_jht_matches_analytic_low_ell():
 
 @pytest.mark.parametrize("m", [0, 1, 2, 5, 10, 50, 100])
 def test_gate_r_spin0_vs_scipy(m):
-    """Gate R: elementwise rel error vs scipy across l, up to l = 512.
+    """Elementwise relative error vs scipy across l, up to l = 512.
 
-    (scipy.special.sph_harm_y is the independent oracle here; it stays accurate
-    to ~1e-13 through l=512 but NaNs at l=1000 for m<l -- the very underflow
-    regime jht's log-renorm survives.  High-l correctness is carried by the
-    numpy mirror below and the L1 synthesis-vs-ducc gate.)
+    scipy stays accurate to ~1e-13 through l=512 but returns NaN at l=1000 for m < l (the
+    underflow regime the log-renormalization handles); high l is covered by the NumPy
+    mirror below and the synthesis gates against ducc0.
     """
     lmax = 512
     theta = np.linspace(0.03, np.pi - 0.03, 23)  # off-pole; scipy is reliable here
@@ -156,7 +157,7 @@ def test_near_pole_no_nan():
 
 
 # --------------------------------------------------------------------------- #
-# Gate R (spin-2): the shared Wigner-d recursion
+# spin 2: the shared Wigner-d recursion
 # --------------------------------------------------------------------------- #
 def wigner_d_explicit(ell: int, M: int, Mp: int, beta: np.ndarray) -> np.ndarray:
     """Exact Wigner small-d via the explicit alternating sum (reliable to l ~ 15;
@@ -182,7 +183,7 @@ def wigner_d_explicit(ell: int, M: int, Mp: int, beta: np.ndarray) -> np.ndarray
 
 @pytest.mark.parametrize("m", [0, 1, 2, 5, 10])
 def test_gate_r_spin2_vs_explicit_low_ell(m):
-    """spin-2-specific correctness: d^l_{-m,2} vs the exact explicit Wigner sum."""
+    """d^l_{-m,2} vs the explicit Wigner sum."""
     theta = np.linspace(0.1, np.pi - 0.1, 15)
     lmin = max(m, 2)
     d = np.asarray(wigner_d_column(np.cos(theta), -m, 2, 12))

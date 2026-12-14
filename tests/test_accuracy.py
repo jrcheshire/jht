@@ -6,10 +6,10 @@ committed a-priori contract is
 
     weighted + niter=3 round-trip error <= 1e-4
 
-across the nside x lmax x spin matrix (measured ~1e-13, ~9 orders of headroom;
-see ``docs/accuracy.md``).  Also gated: ring weights beat the unweighted bare
-estimator, spin-2 reaches the same deep floor as spin-0 (no s2fft-style defect),
-and jht's weighted recovery is no worse than ``healpy.map2alm(use_weights=True)``.
+across the nside x lmax x spin matrix (measured ~1e-13; see ``docs/validation.md``).
+Also gated: ring weights beat the unweighted bare estimator, spin 2 reaches the same
+deep floor as spin 0, and jht's weighted recovery is no worse than
+``healpy.map2alm(use_weights=True)``.
 """
 
 from __future__ import annotations
@@ -25,10 +25,10 @@ from jht import map2alm  # noqa: E402  (alias of jht.analysis -- back-compat cov
 from jht.healpix import alm_size, synthesis  # noqa: E402
 
 GATE_A = 1e-4  # a-priori committed contract (weighted + niter=3)
-DEEP_FLOOR = 1e-9  # weighted+iter actually converges far below the contract
+DEEP_FLOOR = 1e-9  # weighted + niter=3 converges far below the contract at lmax <= nside
 # lmax = nside rows sit at the deep ~1e-13 floor; the (64, 96) band-ceiling row
 # measures ~5e-7 (quadrature products exceed the weights' exactness degree above
-# lmax = nside -- see docs/accuracy.md) and gates the contract there too.
+# lmax = nside -- see docs/validation.md) and gates the contract there too.
 MATRIX = [(32, 32), (64, 64), (128, 128), (256, 256), (64, 96)]
 
 

@@ -1,4 +1,4 @@
-"""Gate S-synth and Gate adj (L1): HEALPix synthesis + exact adjoint.
+"""HEALPix synthesis and its exact adjoint, against healpy and ducc0.
 
 * geometry vs ``healpy.pix2ang``;
 * ``synthesis`` vs ``healpy`` AND ``ducc0`` (spin-0 and spin-2), <= 1e-10;
@@ -6,7 +6,8 @@
   ``<S a, v>_map == <a, S^T v>_alm`` (with the ``2 - delta_{m0}`` weight), <= 1e-10.
 
 All comparisons use band-limited input with ``lmax <= 1.5 nside`` (below the
-HEALPix reliability ceiling) so the operator pair is tested, not the quadrature.
+HEALPix band-limit ceiling), so the operator pair is tested, not the quadrature.
+The input-validation and band-ceiling-warning checks are at the end.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from jht.healpix import (  # noqa: E402
     synthesis,
 )
 
-S_SYNTH_TOL = 1e-10  # a-priori
+S_SYNTH_TOL = 1e-10  # a-priori (measured <= 1e-13; docs/validation.md)
 ADJ_TOL = 1e-10
 
 
@@ -133,7 +134,8 @@ def test_gate_adj_spin2(nside, lmax):
 
 
 # --------------------------------------------------------------------------- #
-# input validation + band-ceiling warning (regressions: silent gather-clamp)
+# input validation (wrong sizes raise instead of being clamped by the gather) and the
+# band-ceiling warning
 # --------------------------------------------------------------------------- #
 def test_input_validation():
     """Wrong-size alm / map raise instead of being silently clamped by the gather."""

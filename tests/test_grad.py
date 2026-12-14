@@ -1,16 +1,15 @@
 """Differentiability of the on-grid transforms.
 
-jht uses JAX's **native** autodiff (no custom VJP/JVP rule); ``adjoint_synthesis``
-stays the strict transpose for operator-form linear algebra (e.g. CG).
-This gate pins the convention and proves AD is correct, in both modes:
+The transforms use JAX's native autodiff (no custom VJP/JVP rule); ``adjoint_synthesis``
+is the strict transpose for operator-form linear algebra (e.g. CG). Gated, in both modes:
 
 * ``jacfwd == jacrev`` on the real-DOF layer (``R^n -> R^m``, unambiguous);
 * the inner-product adjoint identity ``<S a, v> == <a, S^T v>`` (the strict adjoint);
-* native reverse-mode AD == the validated ``adjoint_synthesis`` kernel via the
-  documented ``(2 - delta_m0)`` bridge (``vjp(S)(v) == G * conj(S^T v)``), spin 0 & 2;
+* native reverse-mode AD == ``adjoint_synthesis`` through the ``(2 - delta_m0)`` bridge
+  (``vjp(S)(v) == G * conj(S^T v)``), spin 0 and 2;
 * finite-difference agreement of ``jax.grad`` on the real-DOF layer;
 * ``jit`` / ``vmap`` cleanliness;
-* an end-to-end ``map -> a_lm -> C_ell`` ``jax.grad`` chain.
+* an end-to-end ``map -> a_lm -> C_ell`` ``jax.grad`` chain, and ``bandpower`` vs healpy.
 
 All inputs are band-limited (``lmax <= 1.5 nside``) so the differentiation, not the
 HEALPix quadrature, is under test.
@@ -42,7 +41,7 @@ from jht.healpix import (  # noqa: E402
     synthesis,
 )
 
-ALG_TOL = 1e-12  # algebraic identities (a-priori; achieves ~1e-15)
+ALG_TOL = 1e-12  # algebraic identities (a-priori; measured ~1e-15)
 FD_TOL = 1e-6  # finite-difference agreement (step-limited)
 
 
@@ -74,7 +73,7 @@ def test_metric_weight():
 
 
 # --------------------------------------------------------------------------- #
-# jacfwd == jacrev on the real-DOF layer (the headline gate)
+# jacfwd == jacrev on the real-DOF layer
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("spin", [0, 2])
 def test_jacfwd_eq_jacrev_synthesis_real(spin):
@@ -129,7 +128,7 @@ def test_adjoint_identity_spin2():
 
 
 # --------------------------------------------------------------------------- #
-# native reverse-mode AD == validated adjoint kernel via the (2-d_m0) bridge
+# native reverse-mode AD == the adjoint kernel via the (2 - delta_m0) bridge
 # --------------------------------------------------------------------------- #
 def _bridge_spin0(v, nside, lmax):
     G = jnp.asarray(alm_metric_weight(lmax))

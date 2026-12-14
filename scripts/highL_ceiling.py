@@ -1,21 +1,17 @@
-"""Empirical compute ceiling of the on-grid forward transform at high nside / high l.
+"""Compute ceiling of the on-grid synthesis at high nside / high l (CPU).
 
-The recursion's fp64 accuracy is separately measured flat (~eps*sqrt(l)) to l=32000
-(``scripts/exploratory/highL_recursion_growth.py`` vs mpmath), so the practical
-ceiling is NOT the math -- it is the HEALPix geometry + the XLA compile (the per-ring
-FFT-length unroll, ~nside distinct kernels) + memory.  This sweep finds where that
-wall is: per (nside, lmax, spin) it measures, IN A CLEAN SUBPROCESS (clean peak RSS,
-OOM/timeout survival), the compile(+first-run) time, steady run time, peak memory, the
-ring-FFT-group count (the compile driver), and the correctness vs ducc0 AND healpy.
+Per (nside, lmax, spin), in a fresh subprocess (its own peak RSS; an OOM or timeout ends
+only that point): the compile(+first-run) time, the steady run time, the peak RSS, the
+number of ring-length groups (which drives compile time in the unrolled FFT mode), and
+the relative difference from ducc0 and healpy. Synthesis only: it has no quadrature, so
+this checks the recursion and ring assembly alone.
 
     pixi run python scripts/highL_ceiling.py                       # default ladder
     pixi run python scripts/highL_ceiling.py --points 4096:4000,8192:8000 --spins 0
     pixi run python scripts/highL_ceiling.py --timeout 2400        # per-point wall clock
 
-Forward operator only (quadrature-free -> a clean recursion+assembly check vs an
-independent C++ implementation); the weighted inverse / quadrature tier is separate.
-Results -> runs/highL-ceiling/*.jsonl (gitignored).  Heavy: nside=8192 is ~6 GB/map
-and a multi-minute compile.
+Prints one row per point and appends it to ``runs/highL-ceiling/sweep-<time>.jsonl``.
+Heavy: nside 8192 is ~6 GB per map and a multi-minute compile.
 """
 
 from __future__ import annotations
@@ -27,8 +23,8 @@ import sys
 import time
 from pathlib import Path
 
-# Default (nside, lmax) ladder: lmax at ~nside (deep band) and near the 1.5*nside
-# ceiling, climbing nside until the compile/memory wall.
+# Default (nside, lmax) ladder: lmax ~ nside and near the 1.5*nside band-limit ceiling,
+# for increasing nside.
 DEFAULT_POINTS = "2048:2000,2048:3000,4096:4000,4096:6000,8192:8000,8192:12000"
 
 
@@ -146,7 +142,7 @@ def main() -> None:
     print(f"highL_ceiling  per-point timeout={args.timeout}s  -> {jsonl}\n")
     print(hdr + "\n" + "-" * len(hdr))
 
-    # spin-0 full ladder first (cheaper -> finds the wall), then spin-2.
+    # the whole ladder for each spin in turn (spin 0 first by default: cheaper)
     for spin in spins:
         for nside, lmax in points:
             t0 = time.perf_counter()

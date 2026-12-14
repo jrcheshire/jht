@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #define POCKETFFT_NO_MULTITHREADING
@@ -82,29 +83,40 @@ struct LengthPlan {
 };
 
 std::mutex g_plans_mutex;
-std::map<int64_t, std::unique_ptr<LengthPlan>> g_plans;
+std::map<int64_t, std::shared_ptr<LengthPlan>> g_plans;
 
-// Plans for ring lengths 4 i, i = 1 .. nside, indexed by i (entry 0 unused). Built under the
-// lock on first use; the returned plans are immutable and shared by all threads.
-std::vector<const LengthPlan*> plans_for(int64_t nside, bool real) {
-  std::vector<const LengthPlan*> out(nside + 1, nullptr);
+// The plans of one call: ring lengths 4 i, i = 1 .. nside, indexed by i (entry 0 unused). The
+// call shares their ownership with the cache, so they outlive a clear_ring_plans() meanwhile.
+struct Plans {
+  std::vector<std::shared_ptr<LengthPlan>> keep;
+  std::vector<const LengthPlan*> at;
+};
+
+// Built under the lock on first use; the plans are immutable and shared by all threads.
+Plans plans_for(int64_t nside, bool real) {
+  Plans plans;
+  plans.keep.resize(nside + 1);
+  std::vector<const LengthPlan*>& out = plans.at;
+  out.assign(nside + 1, nullptr);
   std::lock_guard<std::mutex> lock(g_plans_mutex);
   for (int64_t i = 1; i <= nside; ++i) {
     const int64_t N = 4 * i;
     auto& p = g_plans[N];
-    if (!p) {
-      p = std::make_unique<LengthPlan>();
-      p->tw.resize(N);
+    if (!p) {  // published only once complete: an allocation failure leaves no partial entry
+      auto fresh = std::make_shared<LengthPlan>();
+      fresh->tw.resize(N);
       for (int64_t k = 0; k < N; ++k) {
         const double a = kPi * static_cast<double>(k) / static_cast<double>(N);
-        p->tw[k] = cplx(std::cos(a), std::sin(a));
+        fresh->tw[k] = cplx(std::cos(a), std::sin(a));
       }
+      p = std::move(fresh);
     }
     if (real && !p->r) p->r = std::make_unique<pocketfft_r<double>>(N);
     if (!real && !p->c) p->c = std::make_unique<pocketfft_c<double>>(N);
     out[i] = p.get();
+    plans.keep[i] = p;
   }
-  return out;
+  return plans;
 }
 
 // e^{i m phi0} for m = q N + r.
@@ -300,6 +312,7 @@ ffi::Error check_common(int64_t nside, int64_t lmax, int64_t spin) {
 ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> F,
                      ffi::ResultBuffer<ffi::F64, 3> out, int64_t nside, int64_t lmax, int64_t spin,
                      int64_t minus_m0) {
+  return jht_native::guarded([&]() -> ffi::Error {
   if (auto e = check_common(nside, lmax, spin); e.failure()) return e;
   const auto fd = F.dimensions();
   const Shape sh{fd[0], fd[1], lmax + 1, 2 * nside, nside, 12 * nside * nside, spin};
@@ -308,12 +321,13 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> F,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != (spin == 0 ? 1 : 2) || od[2] != sh.npix)
     return ffi::Error::InvalidArgument("map must be (B, 1 or 2, 12 nside^2)");
-  std::vector<const LengthPlan*> plans;
+  Plans held;
   try {
-    plans = plans_for(nside, spin == 0);
+    held = plans_for(nside, spin == 0);
   } catch (const std::exception& e) {
     return ffi::Error::Internal(e.what());
   }
+  const std::vector<const LengthPlan*>& plans = held.at;
   const auto* f = reinterpret_cast<const cplx*>(F.typed_data());
   double* o = out->typed_data();
   parallel_for(pool, n_blocks(sh.T), [&](int64_t k) {
@@ -322,11 +336,13 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> F,
       synth_block(sh, f, o, block_rings(sh, plans, k, ns), ns, minus_m0 != 0, s);
   });
   return ffi::Error::Success();
+  });
 }
 
 ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
                        ffi::ResultBuffer<ffi::C128, 5> out, int64_t nside, int64_t lmax,
                        int64_t spin) {
+  return jht_native::guarded([&]() -> ffi::Error {
   if (auto e = check_common(nside, lmax, spin); e.failure()) return e;
   const auto md = map.dimensions();
   const Shape sh{md[0], spin == 0 ? 1 : 2, lmax + 1, 2 * nside, nside, 12 * nside * nside, spin};
@@ -335,12 +351,13 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
   const auto od = out->dimensions();
   if (od[0] != sh.B || od[1] != sh.nch || od[2] != 2 || od[3] != sh.M || od[4] != sh.T)
     return ffi::Error::InvalidArgument("output must be (B, nch, 2, lmax + 1, 2 nside)");
-  std::vector<const LengthPlan*> plans;
+  Plans held;
   try {
-    plans = plans_for(nside, spin == 0);
+    held = plans_for(nside, spin == 0);
   } catch (const std::exception& e) {
     return ffi::Error::Internal(e.what());
   }
+  const std::vector<const LengthPlan*>& plans = held.at;
   const double* in = map.typed_data();
   auto* v = reinterpret_cast<cplx*>(out->typed_data());
   const int64_t nb = n_blocks(sh.T);
@@ -353,10 +370,12 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
           for (int64_t m = 0; m < sh.M; ++m) v[sh.f(b, c, 1, m, sh.T - 1)] = cplx(0.0, 0.0);
   });
   return ffi::Error::Success();
+  });
 }
 
 // (nrings, 3): N, first pixel, shift, for each 1-based ring 1 .. 4 nside - 1 (test target).
 ffi::Error GeometryImpl(ffi::ResultBuffer<ffi::S64, 2> out, int64_t nside) {
+  return jht_native::guarded([&]() -> ffi::Error {
   if (nside < 1) return ffi::Error::InvalidArgument("nside must be >= 1");
   const auto od = out->dimensions();
   if (od[0] != 4 * nside - 1 || od[1] != 3)
@@ -369,6 +388,7 @@ ffi::Error GeometryImpl(ffi::ResultBuffer<ffi::S64, 2> out, int64_t nside) {
     o[3 * (i - 1) + 2] = g.shift ? 1 : 0;
   }
   return ffi::Error::Success();
+  });
 }
 
 auto synth_binding() {
@@ -397,6 +417,20 @@ auto geometry_binding() {
 }
 
 }  // namespace
+
+namespace jht_native {
+int64_t clear_ring_plans() {
+  std::lock_guard<std::mutex> lock(g_plans_mutex);
+  const int64_t n = static_cast<int64_t>(g_plans.size());
+  g_plans.clear();
+  return n;
+}
+}  // namespace jht_native
+
+// Drop every cached FFT plan (jht.clear_plan_cache); returns how many were held.
+extern "C" int64_t jht_native_clear_plans() {
+  return jht_native::clear_ring_plans() + jht_native::clear_grid_plans();
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_ring_synth, SynthImpl, synth_binding());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_ring_adjoint, AdjointImpl, adjoint_binding());

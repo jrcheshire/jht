@@ -37,9 +37,10 @@ def set_backend(backend: str) -> None:
       On a GPU, stages without CUDA kernels (the off-grid grid stage and stencil) run the
       JAX implementation.
 
-    The two agree to rounding (~1e-14 relative). Process-global, like
-    :func:`jht.set_azimuth_fft_mode`, and read when a transform is traced: set it before
-    compiling.
+    The two agree to rounding (gated at <= 1e-12 relative, ``docs/validation.md``).
+    Process-global, like :func:`jht.set_azimuth_fft_mode`, and read when a transform is
+    traced: set it before compiling. Raises ``ValueError`` for an unknown name and
+    ``RuntimeError`` for ``"native"`` when neither the CPU nor the CUDA kernels load.
     """
     if backend not in _LEGAL:
         raise ValueError(f"unknown backend {backend!r}; expected one of {_LEGAL}")
@@ -52,8 +53,7 @@ def set_backend(backend: str) -> None:
 
 
 def _native_module():
-    """``jht._native``, or None when this JAX lacks what it needs (the FFI and primitive
-    APIs; JAX >= 0.9 is tested)."""
+    """``jht._native``, or None when this JAX lacks the FFI and primitive APIs it uses."""
     try:
         from . import _native
     except (ImportError, AttributeError):
@@ -62,16 +62,39 @@ def _native_module():
 
 
 def _why() -> str:
+    """Why the native kernels are unavailable: the CPU loader's reason and the CUDA loader's."""
     native = _native_module()
-    return "this JAX is too old for them" if native is None else native.why_unavailable
+    if native is None:
+        return "this JAX is too old for them"
+    try:
+        from . import _native_cuda
+    except (ImportError, AttributeError):
+        return native.why_unavailable
+    _native_cuda.available()
+    return f"CPU: {native.why_unavailable}; CUDA: {_native_cuda.why_unavailable}"
 
 
 def _cuda_available() -> bool:
+    """Whether the native CUDA kernels are loaded and usable."""
     try:
         from . import _native_cuda
     except (ImportError, AttributeError):
         return False
     return _native_cuda.available()
+
+
+def clear_plan_cache() -> int:
+    """Release the FFT plans the native CPU kernels cache; returns how many were held.
+
+    The on-grid ring stage keeps one plan per ring length for the life of the process: at
+    the largest nside used, ~5.5 nside^2 complex values once spin 0 has run and ~10.5
+    nside^2 once both spins have. The off-grid grid stage keeps a few small ones. The next
+    transform rebuilds the plans it needs (a one-time cost per ring length); a transform
+    running in another thread keeps the ones it holds, so this is safe to call at any time.
+    Returns 0 when the native kernels are not in use.
+    """
+    native = _native_module()
+    return 0 if native is None else native.clear_plan_cache()
 
 
 def get_backend() -> str:
@@ -82,12 +105,16 @@ def get_backend() -> str:
 def use_native(what: str, plan, data, *coords) -> bool:
     """Whether a kernel for ``plan`` (a NUFFT plan) on ``data`` at points ``coords`` takes
     the native CPU branch: a plan the kernels cover, float64 / complex128 data, float64
-    coordinates. Under ``"native"``, raises where it cannot (``what`` names the call)."""
+    coordinates. Under ``"native"``, raises where it cannot (``what`` names the call),
+    except on a GPU without the CPU kernels: the stencil has no CUDA kernels and runs the JAX
+    implementation there."""
     if _BACKEND == "jax":
         return False
     _native = _native_module()
     reason = None
     if _native is None or not _native.available():
+        if _cuda_available() and default_platform() == "gpu":
+            return False
         reason = f"are unavailable ({_why()})"
     elif not _native.supports(plan):
         reason = f"do not cover stencil width {plan.W} on a {plan.nk} x {plan.nm} grid"

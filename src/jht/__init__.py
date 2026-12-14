@@ -1,19 +1,16 @@
-"""jht -- JAX-native spherical harmonic transforms.
+"""jht -- JAX spherical harmonic transforms on the HEALPix RING grid.
 
-A clean-room, pure-JAX implementation of the forward and inverse spherical
-harmonic transform (map <-> a_lm) for **spin-0 and spin-2** fields on the
-**HEALPix RING** pixelization, validated to nside <= 4096 / l_max <~ 6000 (the
-recursion is numerically exact far beyond -- ~eps*sqrt(l) to l=32000; nside <=
-2048 is the routine-gated regime; nside=8192 is the compile ceiling).
-GPU-capable, fully differentiable under JAX's native autodiff, and
-dependency-controlled (runtime deps = jax + numpy only).
+Forward and inverse transforms (map <-> a_lm) for spin-0 and spin-2 fields on HEALPix RING
+maps, and synthesis / adjoint at arbitrary points for spin 0-3. GPU-capable and
+differentiable under JAX's native autodiff; runtime dependencies are jax and numpy, with
+optional native CPU and CUDA kernels (:func:`set_backend`). Validated to nside <= 4096 /
+l_max <~ 6000.
 
-Conventions (verified vs healpy 1.19.0 / ducc0 0.41.0; see ``docs/design.md``):
-healpy m-major triangular a_lm packing, orthonormal Y_lm with the
-Condon-Shortley phase, HEALPix-internal (COSMO) polarization.
+Conventions (``docs/conventions.md``): healpy m-major triangular a_lm packing, orthonormal Y_lm
+with the Condon-Shortley phase, HEALPix-internal (COSMO) polarization.
 
-float64 is **opt-in per entry point** -- library code never touches the global
-config.  Enable it (before creating any array, on CPU or GPU) with::
+float64 is opt-in per entry point; library code never touches the global JAX config.
+Enable it before creating any array::
 
     import jax
     jax.config.update("jax_enable_x64", True)
@@ -25,14 +22,14 @@ Quick start::
     m = jht.synthesis(alm, nside, lmax, spin=0)        # a_lm -> map
     a = jht.analysis(m, nside, lmax, spin=0, niter=3)  # map -> a_lm (weighted)
 
-See ``README.md`` for an overview, ``docs/consumers.md`` for the API a downstream
-project depends on, and ``docs/gpu.md`` for GPU use.
+See ``README.md`` for an overview and ``docs/`` for the documentation; the supported API is
+``__all__`` (``docs/conventions.md``).
 """
 
 from __future__ import annotations
 
 from ._analysis import analysis, bare_analysis, map2alm
-from ._backend import get_backend, set_backend
+from ._backend import clear_plan_cache, get_backend, set_backend
 from ._azimuth import (
     enable_looped_fft,
     get_azimuth_fft_mode,
@@ -87,7 +84,7 @@ from .offgrid import (
 )
 from .weights import pixel_weights, ring_weights
 
-__version__ = "0.6.0"  # single source of truth; pyproject reads this via hatch
+__version__ = "0.6.0"  # the single source; hatch reads it for pyproject
 __author__ = "James Cheshire"
 __email__ = "cheshire@caltech.edu"
 
@@ -95,15 +92,15 @@ __all__ = [
     "__version__",
     # core on-grid transforms
     "synthesis",  # S:  a_lm -> map
-    "adjoint_synthesis",  # S^T: map -> a_lm (exact unweighted transpose / VJP)
+    "adjoint_synthesis",  # S^T: map -> a_lm, exact transpose (no quadrature weights)
     "legendre_tables",  # stored lambda tables (tables= on the on-grid transforms)
     "legendre_tables_nbytes",
     "LegendreTables",
-    # off-grid (arbitrary points / NUFFT) -- spin 0-3, alm- AND pointing-differentiable
+    # off-grid (arbitrary points, NUFFT), spin 0-3
     "synthesis_general",  # a_lm -> field at arbitrary (theta, phi)
     "adjoint_synthesis_general",  # its exact transpose
-    # off-grid in two stages, split at the NUFFT's oversampled grid (point sets prepared once)
-    "prepare_points",  # host-side: fix stencil cells, group points by cell
+    # off-grid in two stages, split at the NUFFT's oversampled grid
+    "prepare_points",  # host side: fix stencil cells, group points by cell
     "PreparedPoints",
     "sky_to_grid",  # a_lm -> NUFFT grid (the point-independent half)
     "grid_to_points",  # NUFFT grid -> field at a prepared point set
@@ -120,8 +117,8 @@ __all__ = [
     # partial-sky / masked
     "pseudo_alm",  # masked pseudo-a_lm (zero-fill)
     "deconvolve",  # cut-sky CG deconvolution
-    "wiener",  # Wiener filter / MUSE inner solve (Cl prior + N^-1)
-    "constrained_realization",  # posterior draw (constrained realization)
+    "wiener",  # Wiener filter (Cl prior + N^-1)
+    "constrained_realization",  # posterior draw
     "wiener_preconditioner",  # l-diagonal + exact low-l block M^-1 for wiener / CR
     "WienerPreconditioner",
     "SolveInfo",  # CG diagnostics (iterations, final relative residual)
@@ -133,7 +130,7 @@ __all__ = [
     "sky_to_grid_real",  # sky_to_grid o T^-1 : R^n -> NUFFT grid
     "grid_to_sky_real",  # T o grid_to_sky : its exact transpose
     "bandpower",  # angular auto-power C_ell
-    # reverse-only transforms: native AD's gradients without the recursion tape (no jvp)
+    # reverse-only transforms: native AD's cotangents without the recursion tape (no jvp)
     "synthesis_vjp",
     "adjoint_synthesis_vjp",
     # real-DOF isometry T
@@ -142,11 +139,11 @@ __all__ = [
     "n_dof",
     # a_lm layout / inner-product helpers
     "alm_size",
-    "alm_metric_weight",  # the (2 - delta_m0) metric G (the 2*conj VJP bridge)
-    # compile-latency: opt in to JAX's persistent on-disk compilation cache
+    "alm_metric_weight",  # the (2 - delta_m0) metric G
+    # caches: release the native kernels' FFT plans; opt in to JAX's persistent compilation cache
+    "clear_plan_cache",
     "enable_compilation_cache",
-    # azimuth-FFT strategy: opt in to the looped/chirp-z cap path (O(1) compiled
-    # kernels for SHT-heavy / high-nside differentiable graphs)
+    # azimuth-FFT strategy: the looped / chirp-z polar-cap mode compiles O(1) kernels
     "set_azimuth_fft_mode",
     "get_azimuth_fft_mode",
     "enable_looped_fft",
@@ -155,7 +152,7 @@ __all__ = [
     # l-block size of the Legendre contraction (memory vs passes over the accumulators)
     "set_ell_block",
     "get_ell_block",
-    # implementation of kernels with a native CPU version (off-grid read / spread)
+    # JAX implementation or native kernels (CPU, CUDA)
     "set_backend",
     "get_backend",
 ]

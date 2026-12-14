@@ -30,29 +30,26 @@ constexpr double kInv4Pi = 0.0795774715459476678844418816862571882;  // 1 / (4 p
 constexpr int kLC = 32;                 // l per coefficient chunk: one warp, one l per lane
 constexpr unsigned kFull = 0xffffffffu;  // all lanes of a warp
 
-// Seed constants of one spin for every order m (from jht._recursion._seed_vectors_np), device
-// pointers.
+// Seed constants of one spin for every order m (from jht._recursion._seed_vectors_np) and the
+// rings' logarithms (jht._recursion.ring_logs), device pointers.
 struct Seeds {
   const double* sign;       // (M,) sign of d^lmin (s != 0) or of lambda_mm (s == 0)
-  const double* log_const;  // (M,) theta-independent log-magnitude
-  const int64_t* pow_cos;   // (M,) exponent of cos(theta/2) (s != 0)
-  const int64_t* pow_sin;   // (M,) exponent of sin(theta/2) (s != 0)
+  const double* log_const;  // (M,) c: the log-magnitude's constant, less lmin log 2
+  const int64_t* pow_cos;   // (M,) exponent of sqrt(2) cos(theta/2)
+  const int64_t* pow_sin;   // (M,) exponent of sqrt(2) sin(theta/2)
+  const double* ls;         // (T,) log(1 - cos theta) / 2 = log(sqrt(2) sin(theta/2))
+  const double* lc;         // (T,) log(1 + cos theta) / 2 = log(sqrt(2) cos(theta/2))
 };
 
-// The seed (value at l = lmin) of order m, spin s at x, as a mantissa and a scale; legendre.cc's
-// seed() with the ring logarithms evaluated in place.
-__device__ inline void seed(const Seeds& sd, int m, int s, double x, double* mant, int* scale) {
+// The seed (value at l = lmin) of order m at ring t, sign exp(c + pow_cos lc + pow_sin ls), as
+// a mantissa and a scale: legendre.cc's seed(). A zero power skips its term (no 0 * -inf at a
+// pole). The multiply-adds are explicit, so every kernel instantiation rounds alike.
+__device__ inline void seed(const Seeds& sd, int m, int t, double* mant, int* scale) {
   double log_abs = sd.log_const[m];
   const double sign = sd.sign[m];
-  if (s == 0) {
-    if (m > 0) log_abs += static_cast<double>(m) * log(sqrt(fmax(0.0, 1.0 - x * x)));
-  } else {
-    const int64_t pc = sd.pow_cos[m], ps = sd.pow_sin[m];
-    if (pc > 0)
-      log_abs += static_cast<double>(pc) * log(sqrt(fmin(1.0, fmax(0.0, (1.0 + x) / 2.0))));
-    if (ps > 0)
-      log_abs += static_cast<double>(ps) * log(sqrt(fmin(1.0, fmax(0.0, (1.0 - x) / 2.0))));
-  }
+  const int64_t pc = sd.pow_cos[m], ps = sd.pow_sin[m];
+  if (pc > 0) log_abs = fma(static_cast<double>(pc), sd.lc[t], log_abs);
+  if (ps > 0) log_abs = fma(static_cast<double>(ps), sd.ls[t], log_abs);
   if (!(log_abs > -INFINITY)) {  // -inf: a pole where this order vanishes
     *mant = 0.0;
     *scale = 0;

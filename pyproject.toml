@@ -1,6 +1,5 @@
 [project]
-# Distribution (PyPI) name is `jaxht` -- the import name stays `jht` (PyPI blocks `jht`
-# as too-short/too-similar). Like `pip install beautifulsoup4` -> `import bs4`.
+# Distribution (PyPI) name `jaxht`; the import name is `jht` (PyPI does not accept `jht`).
 name = "jaxht"
 description = "JAX-native spherical harmonic transforms (spin-0/2 on-grid + off-grid NUFFT): GPU-capable, differentiable, and minimal-dependency (pure JAX + numpy)."
 authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
@@ -33,11 +32,9 @@ classifiers = [
 ]
 dynamic = ["version"]   # single-sourced from src/jht/__init__.py (see [tool.hatch.version])
 
-# RUNTIME dependencies are deliberately minimal — this is the dependency-control
-# point of the project. jht itself needs only JAX + numpy. ducc0 / healpy are
-# VALIDATION ORACLES (compared against in tests), never runtime dependencies.
-# Floors: jax>=0.12.1 (the jaxht-native wheels are built against it: a native library built
-# with newer FFI headers does not register under an older jaxlib); numpy>=1.24.
+# Runtime dependencies: JAX + numpy only. ducc0 / healpy are test oracles, never runtime
+# dependencies. jax>=0.12.1: the native wheels are built against it, and a native library built
+# with newer FFI headers does not register under an older jaxlib.
 dependencies = [
   "jax>=0.12.1",
   "numpy>=1.24",
@@ -86,7 +83,7 @@ jaxht = { path = ".", editable = true }   # the editable self-install (== [proje
 
 [tool.pixi.dependencies]
 python = ">=3.12"
-jax = ">=0.12.1"    # conda-forge jaxlib is CPU here; the GPU/CUDA build lives in the `gpu` env (below, see docs/gpu.md).
+jax = ">=0.12.1"    # conda-forge jaxlib is CPU here; the GPU/CUDA build lives in the `gpu` env (below, see docs/configuration.md).
 numpy = "*"
 # --- validation oracles (dev/test env only; NOT jht runtime deps) ---
 ducc0 = "*"
@@ -98,11 +95,10 @@ mypy = "*"
 pytest-xdist = ">=3.8.0,<4"
 
 [tool.pixi.tasks]
-# `-n auto` (pytest-xdist) parallelizes across cores; `OMP_NUM_THREADS=1` pins one thread
-# per worker -- JAX-CPU otherwise grabs every core per process and oversubscribes. Measured
-# ~5x on the fast subset locally (~180s -> ~37s). env is per-task (does not leak).
-# JHT_NATIVE_THREADS=2 bounds the native kernels' threads per worker (they use XLA's pool,
-# which OMP_NUM_THREADS does not limit) while still running their multi-threaded path.
+# `-n auto` (pytest-xdist): one worker per core. OMP_NUM_THREADS=1: one thread per worker
+# (JAX-CPU otherwise takes every core in each process). JHT_NATIVE_THREADS=2 bounds the native
+# kernels' threads per worker (they use XLA's pool, which OMP_NUM_THREADS does not limit) while
+# still running their multi-threaded path. env applies to that task only.
 test = { cmd = "pytest -n auto", env = { OMP_NUM_THREADS = "1", JHT_NATIVE_THREADS = "2" } }                      # full suite
 test-fast = { cmd = "pytest -m 'not slow' -n auto", env = { OMP_NUM_THREADS = "1", JHT_NATIVE_THREADS = "2" } }   # fast subset (no slow sweeps)
 # the fast subset on the JAX implementation only (JHT_TEST_BACKEND, tests/conftest.py)
@@ -114,16 +110,14 @@ format = "ruff format"
 typecheck = "mypy src/jht"
 
 # --- GPU environment (CUDA build of jaxlib for an NVIDIA machine) ---
-# linux-64 and linux-aarch64 (e.g. Grace Hopper / Grace Blackwell); no CUDA on osx-arm64.
-# conda-forge ships the CUDA jaxlib for py312/py313 but NOT py314, so this env pins
-# python 3.13 (the default CPU env stays py314 -- numerics are identical, it is pure
-# JAX). Solve it from anywhere (`pixi install` re-solves all platforms); RUN it on the
-# GPU box:
+# linux-64 and linux-aarch64; no CUDA on osx-arm64. conda-forge ships the CUDA jaxlib for
+# py312 / py313 but not py314, so this env pins python 3.13. It locks from any machine and runs
+# on an NVIDIA host:
 #   pixi run -e gpu python scripts/gpu_check.py
-# See docs/gpu.md. x64 is caller-opt-in (set jax_enable_x64 before any array).
+# See docs/configuration.md. x64 is caller-opt-in (set jax_enable_x64 before any array).
 [tool.pixi.feature.gpu]
-# CUDA 12 driver, compute capability >= 8.0 (A100; the RTX 3050 is 8.6, GH200 9.0):
-# conda-forge's cuDNN for jaxlib >= 0.12 requires a declared __cuda_arch
+# CUDA 12 driver, compute capability >= 8.0: conda-forge's cuDNN for jaxlib >= 0.12 requires a
+# declared __cuda_arch
 platforms = ["osx-arm64", "linux-64-cuda", "linux-aarch64-cuda"]
 
 # the default (CPU) env's platforms: without this feature it would also take the CUDA ones
@@ -185,10 +179,9 @@ python_version = "3.12"
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-# Heavy oracle/sweep tests are marked `slow` and excluded from the fast per-push CI
-# gate (`pixi run test-fast`); the full suite (`pixi run test`) + the nightly workflow
-# still run them, so no coverage is lost -- only rescheduled.
+# `slow`: oracle / sweep tests excluded from the fast CI gate (`pixi run test-fast`), run by the
+# full suite (`pixi run test`, full-suite.yml). `heavy`: excluded from CI, run locally.
 markers = [
-  "slow: heavy oracle / sweep test; run by the full suite + nightly, not the fast gate",
+  "slow: heavy oracle / sweep test; run by the full suite, not the fast gate",
   "heavy: peak memory beyond a GitHub-hosted runner (>3 GB); run locally (`pixi run test`), never in CI",
 ]

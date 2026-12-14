@@ -1,8 +1,9 @@
 """Native CUDA kernels (``native/cuda/``) through the XLA FFI: loader and coverage.
 
-The library registers its handlers under the CPU library's target names
-(``jht_legendre_synth`` etc.) for the CUDA platform, so the native primitives' implementations
-are shared and the platform being compiled for picks the handler. It is found as
+The library registers its Legendre handlers under the CPU library's target names
+(``jht_legendre_synth`` etc.) for the CUDA platform, so those primitives' implementations are
+shared and the platform being compiled for picks the handler; the ring stage's pre / post
+kernels have targets of their own (``jht_ring_pre_synth`` etc.). It is found as
 ``$JHT_NATIVE_CUDA_LIB``, the installed ``jht_native_cuda`` package (pinned to jht's version),
 or ``native/build/libjht_native_cuda.so`` of a source checkout (``native/cuda/build.sh``), and
 loaded only when JAX has a CUDA backend.
@@ -32,6 +33,7 @@ _TARGETS = (("jht_cuda_legendre_lambda", "jht_legendre_lambda"),
 _COVERED = frozenset({(k, s) for k in ("legendre_synth", "legendre_adjoint") for s in range(4)}
                      | {(k, s) for k in ("ring_synth", "ring_adjoint") for s in (0, 2)})
 
+_ABI = 2  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
 _state: dict[str, bool] = {}
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
 
@@ -62,6 +64,15 @@ def _has_cuda_backend() -> bool:
         return False
 
 
+def _capability_problem(need: int, have: int) -> str | None:
+    """Why devices of lowest compute capability ``have`` (10 major + minor; negative: unknown)
+    cannot run a library that needs ``need`` (0: no requirement recorded); None if they can."""
+    if need <= 0 or have >= need:
+        return None
+    found = "the devices could not be queried" if have < 0 else f"found {have // 10}.{have % 10}"
+    return f"needs GPUs of compute capability {need // 10}.{need % 10} or newer ({found})"
+
+
 def _load() -> bool:
     global why_unavailable
     try:
@@ -82,11 +93,29 @@ def _load() -> bool:
         why_unavailable = f"failed to load {path}: {e}"
         warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
         return False
+    abi = getattr(lib, "jht_cuda_abi", None)
+    if abi is None or abi() != _ABI:  # a library of another jht version (a stale build)
+        why_unavailable = (f"{path} has kernel interface {abi() if abi else 1}, this jht needs "
+                           f"{_ABI}: rebuild it (native/cuda/build.sh)")
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
     check = getattr(lib, "jht_cuda_driver_supported", None)
     if check is not None and not check():
         rt = lib.jht_cuda_runtime_version()
         why_unavailable = (f"built for CUDA {rt // 1000}.{rt % 1000 // 10}, newer than this "
                            "NVIDIA driver supports")
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
+    need = getattr(lib, "jht_cuda_required_capability", None)
+    problem = _capability_problem(need() if need else 0,
+                                  lib.jht_cuda_lowest_device_capability() if need else -1)
+    if problem is not None:
+        why_unavailable = problem
+        warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
+        return False
+    missing = [symbol for symbol, _ in _TARGETS if not hasattr(lib, symbol)]
+    if missing:  # a library of another jht version (a stale development build)
+        why_unavailable = f"{path} lacks {', '.join(missing)}: rebuild it (native/cuda/build.sh)"
         warnings.warn(f"jht: native CUDA kernels not used: {why_unavailable}", stacklevel=3)
         return False
     for symbol, target in _TARGETS:

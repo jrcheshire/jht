@@ -115,9 +115,17 @@ struct Kernel {
 // the edge taps' distances from the support ends, W/2 - t for t = xi - base and
 // t = xi - (base + W - 1) rounded as jht rounds them, so that a tap jht finds on the
 // support edge (and excludes) has distance 0 here too.
+// A coordinate is usable when its grid position c * scale is finite and below 2^52 in
+// magnitude (jht refuses more than 2^30 cells from 0, and NaN / inf, before calling). For
+// any other, base_of takes position 0, so that every conversion and index stays defined;
+// the read then writes NaN for the point and the spread skips it (valid_coord).
+constexpr double kMaxCoord = 4503599627370496.0;  // 2^52
+
+inline bool valid_coord(double c, double scale) { return std::fabs(c * scale) < kMaxCoord; }
+
 template <int W>
 inline int64_t base_of(double c, double scale, double* u, double* delta0, double* delta1) {
-  const double xi = c * scale;
+  const double xi = valid_coord(c, scale) ? c * scale : 0.0;
   const double up = std::ceil(xi);
   const int64_t base = static_cast<int64_t>(up) - W / 2;
   *u = 2.0 * (xi - up) + 1.0;
@@ -261,7 +269,8 @@ bool tile_order(ffi::ThreadPool& pool, const double* x, const double* y, int64_t
 }
 
 // out[b, i] = sum_ab wk_a(x_i) wm_b(y_i) grid[b, ...], for B grids of shape (nk, nm). In a
-// windowed k axis a point whose stencil leaves the grid reads NaN.
+// windowed k axis a point whose stencil leaves the grid reads NaN, as does a point with an
+// unusable coordinate (valid_coord).
 template <int C, int W, bool DX, bool DY>
 void read(ffi::ThreadPool& pool, const double* grid, const double* x, const double* y,
           double* out, int64_t B, int64_t npts, const Axis& ak, const Axis& am,
@@ -279,7 +288,7 @@ void read(ffi::ThreadPool& pool, const double* grid, const double* x, const doub
       const int64_t bm = axis_weights<W, DY>(ys[i], am.scale, k, wm);
       const int64_t dst = sorted ? order.perm[i] : i;
       const int64_t ks = row_start(ak, bk);
-      if (!in_grid(ak, ks, W)) {
+      if (!in_grid(ak, ks, W) || !valid_coord(xs[i], ak.scale) || !valid_coord(ys[i], am.scale)) {
         for (int64_t bb = 0; bb < B; ++bb)
           for (int c = 0; c < C; ++c) out[bb * C * npts + C * dst + c] = std::nan("");
         continue;
@@ -397,7 +406,8 @@ void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const do
     for (int64_t i = ch.lo; i < ch.hi; ++i) {
       const int64_t bk = axis_weights<W, DX>(x[i], ak.scale, k, wk);
       const int64_t s = row_start(ak, bk);
-      if (!in_grid(ak, s, W)) continue;
+      if (!in_grid(ak, s, W) || !valid_coord(x[i], ak.scale) || !valid_coord(y[i], am.scale))
+        continue;
       const int64_t bm = axis_weights<W, DY>(y[i], am.scale, k, wm);
       const int64_t src = sorted ? order.perm[i] : i;
       const int64_t m0 = wrap(bm, nm);
@@ -504,6 +514,7 @@ ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 3> grid, ffi::Buffer<ff
                     ffi::ResultBuffer<T, 2> out, int64_t W,
                     double scale_k, double scale_m, double beta, int64_t order, int64_t k0,
                     int64_t window) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const int64_t B = grid.dimensions()[0], nk = grid.dimensions()[1], nm = grid.dimensions()[2];
   if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
   const int64_t npts = x.dimensions()[0];
@@ -522,6 +533,7 @@ ffi::Error ReadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 3> grid, ffi::Buffer<ff
     });
   });
   return run.failure() ? run : err;
+  });
 }
 
 template <ffi::DataType T>
@@ -531,6 +543,7 @@ ffi::Error SpreadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 2> vals, ffi::Buffer<
                       ffi::ResultBuffer<T, 3> grid, int64_t W,
                       double scale_k, double scale_m, double beta, int64_t order, int64_t k0,
                       int64_t window) {
+  return jht_native::guarded([&]() -> ffi::Error {
   const int64_t B = grid->dimensions()[0], nk = grid->dimensions()[1],
                 nm = grid->dimensions()[2];
   if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
@@ -550,6 +563,7 @@ ffi::Error SpreadImpl(ffi::ThreadPool pool, ffi::Buffer<T, 2> vals, ffi::Buffer<
     });
   });
   return run.failure() ? run : err;
+  });
 }
 
 template <ffi::DataType T>

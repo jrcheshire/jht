@@ -1,14 +1,11 @@
-"""GPU parity gate: the transforms produce the same fp64 result on GPU and CPU.
+"""GPU against CPU: on-grid and off-grid transforms give the same fp64 result.
 
-jht is pure JAX (the static recursion plan is host-side numpy; the jitted
-contraction + ring FFTs are device-agnostic), so a CUDA GPU must reproduce the
-CPU result to ~machine precision -- it is the same XLA program. This module makes
-that a suite gate; it **skips cleanly when no GPU is visible** (osx-arm64 dev,
-CPU CI), and runs for real under ``pixi run -e gpu test`` on an NVIDIA box.
+Both devices run the same algorithm in fp64, so the results agree to near machine
+precision. Skipped when no GPU is visible; runs under ``pixi run -e gpu test`` on an
+NVIDIA host.
 
-Parity mechanism: ``jht.healpix._prepare`` is ``lru_cache``-d (its large tables are
-built inside each kernel's trace), so we clear the caches and rebuild under
-``jax.default_device(dev)`` to genuinely run on each device.
+``jht.healpix._prepare`` and ``jht._analysis._wvec`` are ``lru_cache``-d, so each run
+clears them and rebuilds under ``jax.default_device(dev)`` to run on that device.
 """
 
 from __future__ import annotations
@@ -34,7 +31,7 @@ def _gpu():
 
 pytestmark = pytest.mark.skipif(_gpu() is None, reason="no GPU visible (CPU-only host)")
 
-TOL = 1e-12  # a-priori: identical XLA program in fp64, only device differs
+TOL = 1e-12  # a-priori: the same fp64 algorithm on both devices
 
 
 def _clear():

@@ -1,15 +1,13 @@
-"""Looped (chirp-z) azimuth mode == the default unrolled path, to machine precision.
+"""Looped (chirp-z) azimuth mode against the default unrolled mode, to roundoff.
 
-The looped mode reroutes the polar-cap ring FFTs through a common-length Bluestein
-``lax.scan`` (see :mod:`jht._azimuth`).  It is an exact FFT-algebra identity, so its
-output must match the default per-length-FFT path to floating-point roundoff.  These
-gates check that identity (synth + adjoint, spin 0/2, incl. the cap-heavy N=4 fold at
-the band ceiling and the spin-2 +2/-2 channel asymmetry), that the looped numerics are
-independently correct vs healpy AND ducc0, that the transpose identity survives, and
-that the mode stays jit / grad / scan-safe.
+The looped mode runs the polar-cap ring FFTs as a common-length Bluestein ``lax.scan``
+(:mod:`jht._azimuth`), an exact FFT identity, so its output matches the per-length FFTs to
+roundoff. Gated: that identity (synthesis and adjoint, spin 0/2, including the cap-heavy
+N=4 fold at the band ceiling and the spin-2 +2/-2 channel asymmetry at m=0), agreement with
+healpy and ducc0, the transpose identity, jit / grad / scan safety, and cap chunking.
 
-Uses ``allclose(rtol=0, atol=1e-12)`` rather than ``==``: the two paths reduce the same
-sum in a different float op-order (and separately-compiled FFTs differ ~1e-13 ULP on GPU).
+``allclose(rtol=0, atol=1e-12)`` rather than ``==``: the two modes reduce the same sums in
+a different order, and separately compiled FFTs differ at roundoff level on GPU.
 """
 
 from __future__ import annotations
@@ -73,7 +71,7 @@ def _under(mode, fn):
 
 
 # --------------------------------------------------------------------------- #
-# (a) looped == unrolled identity
+# looped == unrolled
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("nside,lmax", [(8, 12), (16, 24), (32, 48)])
 @pytest.mark.parametrize("spin", [0, 2])
@@ -138,7 +136,7 @@ def test_looped_spin2_channel_independence():
 
 
 # --------------------------------------------------------------------------- #
-# (b) looped numerics are independently correct vs healpy AND ducc0
+# looped mode vs healpy and ducc0
 # --------------------------------------------------------------------------- #
 def test_looped_two_oracle_spin0():
     import healpy as hp
@@ -169,7 +167,7 @@ def test_looped_two_oracle_spin2():
 
 
 # --------------------------------------------------------------------------- #
-# (c) transpose identity survives in looped mode
+# transpose identity in looped mode
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("spin", [0, 2])
 def test_looped_adjoint_inner_product(spin):
@@ -196,7 +194,7 @@ def test_looped_adjoint_inner_product(spin):
 
 
 # --------------------------------------------------------------------------- #
-# (e) jit / grad / scan safety (the v0.1.4 trace-safety contract)
+# jit / grad / scan safety
 # --------------------------------------------------------------------------- #
 def test_looped_scan_and_grad_safe():
     nside, lmax = 16, 24

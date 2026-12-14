@@ -1,28 +1,23 @@
-"""Differentiable interface for the on-grid transforms.
+"""Real-DOF, power-spectrum and reverse-only wrappers of the transforms.
 
-jht's transforms are alm-linear and differentiate cleanly under JAX's **native**
-autodiff, which is the default (a ``custom_vjp`` on the plain transforms would block
-forward-mode AD; see ``docs/design.md``).  Reverse-mode (``grad``/``vjp``/``jacrev``)
-returns the JAX-native cotangent, which equals ``G * conj(S^T .)`` with the
-``(2 - delta_m0)`` metric ``G`` (:func:`jht.healpix.alm_metric_weight`) -- i.e.
-numerically identical to the validated :func:`jht.healpix.adjoint_synthesis` kernel,
-and finite-difference consistent.
+The transforms are a_lm-linear and differentiate under JAX's native autodiff (no
+``custom_vjp`` on the plain transforms, which would block forward mode; ``docs/transforms.md``).
+Reverse mode returns JAX's cotangent, ``G * conj(S^T v)`` with the ``(2 - delta_m0)``
+metric ``G`` (:func:`jht.healpix.alm_metric_weight`), i.e. the
+:func:`jht.healpix.adjoint_synthesis` kernel.
 
-This module adds, on top of the complex transforms:
+This module adds:
 
-* a **real-DOF** layer (:func:`synthesis_real` / :func:`analysis_real`) that maps
-  the complex healpy-packed a_lm onto the real isometry coordinates ``x`` of
-  :mod:`jht.masked` (the isometry ``T``, ``||x||_2 = ||a||_w``), giving plain
-  ``R^n -> R^m`` transforms with **no** complex-conjugate / ``2*conj`` convention
-  subtlety: ``jacfwd == jacrev`` exactly and finite differences are unambiguous.
-  This is the recommended differentiable interface for downstream optimisation /
-  field-level inference.
-* :func:`bandpower` -- the angular auto-power ``C_ell`` with the ``(2 - delta_m0)``
-  fold, the natural scalar-valued head for a ``map -> a_lm -> C_ell`` pipeline.
-* :func:`synthesis_vjp` / :func:`adjoint_synthesis_vjp` -- opt-in **reverse-only**
-  transforms with a transpose-pair ``custom_vjp``: native AD's values and cotangents
-  without its per-transform recursion tape, at the cost of forward mode. The
-  memory-safe choice for ``grad`` at high nside.
+* real-DOF transforms (:func:`synthesis_real`, :func:`analysis_real` and the off-grid
+  ones), which compose the complex transforms with the isometry ``T`` of
+  :mod:`jht.masked` (``||x||_2 = ||a||_w``). They are plain ``R^n -> R^m`` maps with no
+  complex-conjugate convention: ``jacfwd == jacrev`` and finite differences are
+  unambiguous. Use them for gradients and linear algebra.
+* :func:`bandpower`, the angular auto-power ``C_ell`` with the ``(2 - delta_m0)`` fold.
+* :func:`synthesis_vjp` / :func:`adjoint_synthesis_vjp`, reverse-only transforms with a
+  transpose-pair ``custom_vjp``: native AD's values and cotangents without its
+  per-transform recursion tape, so ``grad`` needs far less memory at high nside; forward
+  mode raises.
 
 Library code does not enable x64; callers opt in per entry point.
 """
@@ -62,8 +57,8 @@ __all__ = [
 def synthesis_real(x, nside: int, lmax: int, spin: int = 0) -> jax.Array:
     """``S o T^-1``: real-DOF vector ``x`` -> map.
 
-    Plain real-linear (``R^n -> R^m``); ``jacfwd == jacrev`` and finite differences
-    are unambiguous.  ``x`` has length :func:`n_dof(lmax, spin) <jht.masked.n_dof>`.
+    ``x`` has length :func:`n_dof(lmax, spin) <jht.masked.n_dof>`; returns the map as
+    :func:`jht.synthesis` (``(Npix,)`` for spin 0, ``(2, Npix)`` Q, U for spin 2).
     """
     return synthesis(real_to_alm(x, lmax, spin), nside, lmax, spin)
 
@@ -71,30 +66,27 @@ def synthesis_real(x, nside: int, lmax: int, spin: int = 0) -> jax.Array:
 def analysis_real(
     maps, nside: int, lmax: int, spin: int = 0, niter: int = 3, use_weights: bool = True
 ) -> jax.Array:
-    """``T o analysis``: map -> real-DOF vector ``x`` (iterated approximate inverse).
+    """``T o analysis``: map -> real-DOF vector ``x`` (the iterated approximate inverse).
 
-    The real-DOF dual of :func:`jht.analysis`; AD-clean in both modes.
+    Arguments as :func:`jht.analysis`; returns length :func:`n_dof(lmax, spin)
+    <jht.masked.n_dof>`. Differentiable in forward and reverse mode.
     """
     a = analysis(maps, nside, lmax, spin=spin, niter=niter, use_weights=use_weights)
     return alm_to_real(a, lmax, spin)
 
 
 # --------------------------------------------------------------------------- #
-# off-grid (NUFFT) real-DOF transforms -- the dual of synthesis_real for the
-# arbitrary-pointing path (spin 0-3, no on-grid inverse so the adjoint is exposed)
+# off-grid (NUFFT) real-DOF transforms, spin 0-3
 # --------------------------------------------------------------------------- #
 def synthesis_general_real(
     x, loc, *, spin: int = 0, lmax: int, epsilon: float = 1e-10
 ) -> jax.Array:
     """``S_g o T^-1``: real-DOF vector ``x`` -> field at arbitrary points ``loc``.
 
-    The off-grid (NUFFT) dual of :func:`synthesis_real`: composes the real-DOF
-    isometry ``T^-1`` (:func:`jht.masked.real_to_alm`) with
-    :func:`jht.offgrid.synthesis_general`, giving a plain real-linear map (no
-    complex-conjugate convention; ``jacfwd == jacrev``).  ``x`` has length
-    :func:`n_dof(lmax, spin) <jht.masked.n_dof>`; ``loc`` is ``(npts, 2)`` of
-    ``[theta, phi]``.  Returns ``(npts,)`` for ``spin=0`` or ``(2, npts)`` (Q, U)
-    for ``spin=1..3``, exactly as :func:`jht.offgrid.synthesis_general`.
+    :func:`jht.masked.real_to_alm` followed by :func:`jht.offgrid.synthesis_general`.
+    ``x`` has length :func:`n_dof(lmax, spin) <jht.masked.n_dof>`; ``loc`` is ``(npts, 2)``
+    ``[theta, phi]``. Returns ``(npts,)`` for ``spin=0`` or ``(2, npts)`` (Q, U) for
+    ``spin=1..3``, as :func:`jht.offgrid.synthesis_general`.
     """
     return synthesis_general(real_to_alm(x, lmax, spin), loc, spin=spin, lmax=lmax, epsilon=epsilon)
 
@@ -104,11 +96,10 @@ def adjoint_synthesis_general_real(
 ) -> jax.Array:
     """``T o S_g^T``: field at points ``loc`` -> real-DOF vector ``x``.
 
-    The exact transpose of :func:`synthesis_general_real` in the plain real inner
-    products (``<S_g_real x, v>_2 == <x, S_g_real^T v>_2``): ``T`` is an isometry in
-    the ``(2 - delta_m0)`` metric ``G``, so ``T o S_g^T`` is the Euclidean transpose
-    of ``S_g o T^-1``.  Equivalently the native reverse-mode cotangent of
-    :func:`synthesis_general_real` (real-linear, so VJP == transpose).
+    The exact transpose of :func:`synthesis_general_real` in the plain Euclidean inner
+    products (``T`` is an isometry in the ``(2 - delta_m0)`` metric ``G`` that
+    ``S_g^T`` is the transpose in), and so also its reverse-mode cotangent. ``field`` and
+    ``loc`` as in :func:`jht.offgrid.adjoint_synthesis_general`.
     """
     a = adjoint_synthesis_general(field, loc, spin=spin, lmax=lmax, epsilon=epsilon)
     return alm_to_real(a, lmax, spin)
@@ -117,10 +108,9 @@ def adjoint_synthesis_general_real(
 def sky_to_grid_real(x, *, spin: int = 0, lmax: int, epsilon: float = 1e-10) -> jax.Array:
     """``sky_to_grid o T^-1``: real-DOF vector ``x`` -> the off-grid NUFFT grid.
 
-    The real-DOF first stage of the two-stage off-grid transform
-    (:func:`jht.offgrid.sky_to_grid`); compose with :func:`jht.offgrid.grid_to_points`
-    for :func:`synthesis_general_real`.  The grid is real for ``spin=0`` and complex
-    otherwise.
+    The first stage of the two-stage off-grid transform (:func:`jht.offgrid.sky_to_grid`)
+    on a real-DOF input; :func:`jht.offgrid.grid_to_points` completes
+    :func:`synthesis_general_real`. The grid is real for ``spin=0`` and complex otherwise.
     """
     return sky_to_grid(real_to_alm(x, lmax, spin), spin=spin, lmax=lmax, epsilon=epsilon)
 
@@ -142,16 +132,17 @@ def grid_to_sky_real(grid, *, spin: int = 0, lmax: int, epsilon: float = 1e-10) 
 # --------------------------------------------------------------------------- #
 @lru_cache(maxsize=None)
 def _ell_of_idx(lmax: int) -> np.ndarray:
-    """ell for each healpy-packed a_lm index (m-major triangular order)."""
+    """ell of each healpy-packed a_lm index (m-major triangular order)."""
     return np.concatenate([np.arange(m, lmax + 1) for m in range(lmax + 1)])
 
 
 def bandpower(alm, lmax: int, spin: int = 0) -> jax.Array:
     """Angular auto-power ``C_ell = (1/(2l+1)) sum_m (2 - delta_m0) |a_lm|^2``.
 
-    The ``(2 - delta_m0)`` fold accounts for the implied ``m<0`` half of the
-    healpy ``m>=0`` packing, matching ``healpy.anafast``.  ``spin=0`` returns shape
-    ``(lmax+1,)``; ``spin=2`` returns ``(2, lmax+1)`` (``C_ell^EE``, ``C_ell^BB``).
+    The ``(2 - delta_m0)`` fold counts the implied ``m < 0`` half of the ``m >= 0``
+    packing, as ``healpy.alm2cl`` does. ``alm`` is ``(alm_size(lmax),)`` for ``spin=0``
+    (returns ``(lmax+1,)``) or ``(2, alm_size(lmax))`` E, B for ``spin=2`` (returns
+    ``(2, lmax+1)``: ``C_ell^EE``, ``C_ell^BB``).
     """
     ells = jnp.asarray(_ell_of_idx(lmax))
     weight = jnp.asarray(alm_metric_weight(lmax))
@@ -169,14 +160,14 @@ def bandpower(alm, lmax: int, spin: int = 0) -> jax.Array:
 
 
 # --------------------------------------------------------------------------- #
-# reverse-only transforms: native AD's gradients without the recursion tape
+# reverse-only transforms: native AD's cotangents without the recursion tape
 # --------------------------------------------------------------------------- #
 def synthesis_vjp(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> jax.Array:
     """:func:`jht.synthesis` with a transpose-pair ``custom_vjp`` (reverse mode only).
 
     Same values as :func:`jht.synthesis`. The VJP is one :func:`jht.adjoint_synthesis`
     call and equals native AD's cotangent, ``G * conj(S^T v)`` including the spin-2 m=0
-    E/B term (``docs/design.md``). Native AD through the Legendre recursion keeps one
+    E/B term (``docs/conventions.md``). Native AD through the Legendre recursion keeps one
     ``(lmax+1, lmax+1, 2 nside)`` table per transform for the backward; this keeps none.
     ``jax.jvp`` / ``jacfwd`` raise. A real ``alm`` is cast to complex. ``tables``:
     optional :func:`jht.legendre_tables`, used by both directions (no cotangent).
@@ -225,7 +216,7 @@ def _synthesis_vjp_bwd(nside, lmax, spin, tables, v):
     cot = jnp.where(m0, 1.0, 2.0) * jnp.conj(b)  # G * conj(S^T v)
     if spin == 0:
         return (cot, None)
-    # spin-2 m=0: the map depends on Im(a_l0) too, and native AD carries that direction
+    # spin-2 m=0: the map depends on Im(a_l0) too, and native AD's cotangent includes it
     bE, bB = jnp.real(b[0]), jnp.real(b[1])
     cot_E = jnp.where(m0, bE - 1j * bB, cot[0])
     cot_B = jnp.where(m0, bB + 1j * bE, cot[1])

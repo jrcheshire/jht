@@ -1,16 +1,13 @@
 """Opt-in to JAX's persistent on-disk compilation cache.
 
-The on-grid synthesis compile at nside>=1024 is multi-minute (the per-ring-length
-FFT unroll -- ~nside distinct static FFT kernels; ~7.6 min at nside=2048, of which
-the FFT-unroll assembly is ~93% and the recursion ~0.3%; see ``docs/performance.md``).
-The compile is *structural* (distinct static FFT lengths cannot be batched, and
-padding to a common length is numerically invalid) and *one-time per program*, so the
-lever is not to shrink it but to make it pay-once-*ever*: XLA's persistent cache
-writes each compiled executable to disk and reuses it across later processes (keyed by
-jaxlib version + accelerator + the program).  Numerics are untouched.
+An on-grid synthesis at nside >= 1024 takes minutes to compile, mostly the unrolled
+per-ring-length FFTs (see ``docs/performance.md``; :func:`jht.set_azimuth_fft_mode`
+reduces it). The persistent cache writes each compiled executable to disk and reuses it
+in later processes (keyed by jaxlib version, accelerator and program), so the compile is
+paid once. Numerics are unchanged.
 
-Like x64, this flips global JAX config, so the library never enables it itself -- the
-entry point opts in.
+Like x64, this sets global JAX config, so the library never enables it itself: the entry
+point opts in.
 """
 
 from __future__ import annotations
@@ -25,16 +22,15 @@ __all__ = ["enable_compilation_cache"]
 def enable_compilation_cache(directory: str, *, min_compile_time_secs: float = 1.0) -> None:
     """Enable JAX's persistent on-disk compilation cache at ``directory``.
 
-    Call once at program start (before the first transform compiles)::
+    Call once at program start, before the first transform compiles::
 
         import jht
         jht.enable_compilation_cache("~/.cache/jht-xla")
 
-    The first nside>=1024 synthesis compile (multi-minute -- see
-    ``docs/performance.md``) is then written to ``directory`` and reused by every later
-    process, so it is paid once rather than per run.  ``min_compile_time_secs`` caches
-    only compilations slower than this (default 1.0 s; the synthesis compile is far
-    above it).  Numerics are unaffected -- this is purely a compile-latency cache.
+    Every compilation slower than ``min_compile_time_secs`` (default 1.0 s) is written to
+    ``directory`` (``~`` expanded) and reused by later processes, so a large-nside
+    synthesis compile (minutes; ``docs/performance.md``) is paid once. Sets global JAX
+    config; numerics are unaffected.
     """
     jax.config.update("jax_compilation_cache_dir", os.path.expanduser(directory))
     jax.config.update("jax_persistent_cache_min_compile_time_secs", float(min_compile_time_secs))

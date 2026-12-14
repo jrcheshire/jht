@@ -1,12 +1,15 @@
 """Check and time the native CPU off-grid kernels (``jht._native``) against the JAX path.
 
-    pixi run bash native/build.sh
+    pixi run build-native
     pixi run python scripts/bench_native.py [--lmax 256] [--eps 1e-10]
 
 Per point set (uniform on the torus; random in a band in x, as a small patch; a
-time-ordered scan; points on grid nodes): native vs JAX read and spread (max |difference| / max |JAX|), the transpose
-identity <read(g), v> = <g, spread(v)>, bitwise repeatability of the spread, and best-of
-steady-state times. ducc0's whole off-grid transform at the same points is the reference.
+time-ordered scan; points on grid nodes), 2^20 and 2^22 points, real and complex grids:
+native vs JAX read and spread (max |difference| / max |JAX|; JAX at 2^20 only), the
+transpose identity <read(g), v> = <g, spread(v)>, bitwise repeatability of the spread, and
+best-of steady-state times, on the periodic grid. Then times ducc0's whole off-grid
+transform at 2^22 points as the reference, and prints ``all checks pass`` or the failures
+against the 1e-13 gate.
 """
 
 import argparse

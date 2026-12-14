@@ -1,13 +1,11 @@
-"""Conditioning + achieved exactness of the ring-weight lstsq at high nside.
+"""Conditioning and achieved exactness of the ring-weight solve at high nside.
 
-``docs/accuracy.md`` flags the weight solve at nside->2048 as a documented follow-up
-("the gated matrix tops out at 256 ... behavior at nside=2048 is a documented
-follow-up").  The solve is ``min ||w|| s.t. sum_i c_i n_i (1+w_i) P_l(z_i) = Npix
-delta_{l0}`` for even l up to ``Lw = 2*nside`` via ``np.linalg.lstsq`` -- pure numpy,
-off the JAX hot path.  This probe reports, per nside: the Vandermonde condition number,
-the lstsq residual, the max weight deviation, and the ACHIEVED m=0 quadrature exactness
-(max |Q_l| over even l<=Lw, relative to 4pi) -- the property that must stay < ~1e-9 for
-the deep inverse floor.
+``jht.weights`` solves ``min ||w|| s.t. sum_i c_i n_i (1+w_i) P_l(z_i) = Npix delta_{l0}``
+for even l up to ``Lw = 2*nside`` with ``np.linalg.lstsq`` (NumPy, outside JAX). For
+nside 256 .. 4096 this prints the condition number of that system, the largest weight
+``max|w|``, the monopole error, and the achieved m=0 quadrature exactness (max |Q_l| over
+even 0 < l <= Lw, relative to 4pi), which must stay below ``QUAD_TOL`` = 1e-9
+(``tests/test_weights.py``) for the deep inverse floor.
 
     pixi run python scripts/exploratory/weight_conditioning.py
 """

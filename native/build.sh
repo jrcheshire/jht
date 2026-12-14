@@ -2,11 +2,10 @@
 # Build the native CPU kernels into native/build/libjht_native.so (development build).
 # Run inside the pixi env so the FFI headers match the installed jaxlib:
 #   pixi run build-native
-# -ffp-contract=off: the stencil base must round as in jht (multiply-adds that may fuse
-# are std::fma). legendre.cc, ring.cc and sphere_grid.cc, which need not round as jht does,
-# contract freely. On x86-64,
-# -march=native for hardware FMA (std::fma is a slow library call without it); arm64 has it
-# in the baseline.
+# -ffp-contract=off: the stencil base (offgrid.cc) must round as in jht (fusable multiply-adds
+# are std::fma); legendre.cc, ring.cc and sphere_grid.cc contract freely. On x86-64,
+# -march=native for hardware FMA (std::fma is a library call without it); arm64 has it in the
+# baseline.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 inc="$(python -c 'import jax; print(jax.ffi.include_dir())')"

@@ -1,12 +1,12 @@
-// Native CUDA Legendre contraction for jht (the GPU counterpart of native/src/legendre.cc),
-// through the XLA FFI. Same targets, operands and layouts as the CPU library:
-//   jht_cuda_legendre_lambda  -> registered as "jht_legendre_lambda" (recursion alone, tests)
-//   jht_cuda_legendre_synth   -> registered as "jht_legendre_synth"
-//   jht_cuda_legendre_adjoint -> registered as "jht_legendre_adjoint" (its exact transpose)
-// spin 0 .. 3; the layouts of legendre.cc's half-grid contraction (see there). The recursion is
-// common.cuh's; one thread follows one ring through every l, its state and sums in registers,
-// so nothing per l goes through memory but the coefficients, which a block stages in shared
-// memory 32 l at a time. Spin s runs the +s and -s recursions in the same thread.
+// Native CUDA Legendre contraction for jht, spin 0 .. 3, through the XLA FFI: the GPU
+// counterpart of native/src/legendre.cc, with the same operands and half-grid layouts (see
+// there). The handlers are registered under the CPU targets' names for platform CUDA:
+//   jht_cuda_legendre_lambda  -> "jht_legendre_lambda" (the recursion alone, for tests)
+//   jht_cuda_legendre_synth   -> "jht_legendre_synth"
+//   jht_cuda_legendre_adjoint -> "jht_legendre_adjoint" (its exact transpose)
+// The recursion is common.cuh's; one thread follows one ring through every l, its state and
+// sums in registers, so nothing per l goes through memory but the coefficients, which a block
+// stages in shared memory 32 l at a time. Spin s runs the +s and -s recursions in one thread.
 //
 // Synthesis: a block is (128 rings, one m, a tile of BT = 1, 2 or 4 batch members sharing the
 // recursion); each output element is one thread's sum in a fixed order, the same for any batch:
@@ -60,7 +60,7 @@ __global__ void __launch_bounds__(kRings)
   const int M = lmax + 1;
   double p = 0.0, q = 0.0;
   int scale = 0;
-  if (live) jht_cuda::seed(sd, m, s, xt, &p, &scale);
+  if (live) jht_cuda::seed(sd, m, t, &p, &scale);
   double carry[2] = {1.0, 1.0};
   double* o = out + static_cast<size_t>(i) * M * T + t;
   for (int l0 = lmin; l0 <= lmax; l0 += kLC) {
@@ -163,8 +163,8 @@ __global__ void __launch_bounds__(kRings)
     sc[c] = 0;
   }
   if (live) {
-    jht_cuda::seed(sp, m, s, xt, &p[0], &sc[0]);
-    if (NCH == 2) jht_cuda::seed(sm, m, -s, xt, &p[NCH - 1], &sc[NCH - 1]);
+    jht_cuda::seed(sp, m, t, &p[0], &sc[0]);
+    if (NCH == 2) jht_cuda::seed(sm, m, t, &p[NCH - 1], &sc[NCH - 1]);
   }
   double2 acc[BT][NCH][2];
 #pragma unroll
@@ -328,8 +328,8 @@ __global__ void __launch_bounds__(kRings)
 #pragma unroll
         for (int i = 0; i < 2 * NCH; ++i) d[r][bb][i] = make_double2(0.0, 0.0);
       if (!live) continue;
-      jht_cuda::seed(sp, m, s, xt[r], &p[r][0], &sc[r][0]);
-      if (NCH == 2) jht_cuda::seed(sm, m, -s, xt[r], &p[r][NCH - 1], &sc[r][NCH - 1]);
+      jht_cuda::seed(sp, m, t, &p[r][0], &sc[r][0]);
+      if (NCH == 2) jht_cuda::seed(sm, m, t, &p[r][NCH - 1], &sc[r][NCH - 1]);
 #pragma unroll
       for (int bb = 0; bb < BT; ++bb) {
         if (b0 + bb >= B) break;
@@ -451,24 +451,32 @@ ffi::Error check_seeds(int64_t M, const SeedArg& a, const SeedArg& b, const PowA
   return ffi::Error::Success();
 }
 
+ffi::Error check_logs(int64_t T, const SeedArg& ls, const SeedArg& lc) {
+  if (ls.dimensions()[0] != T || lc.dimensions()[0] != T)
+    return ffi::Error::InvalidArgument("ring logarithms must have len(x) entries");
+  return ffi::Error::Success();
+}
+
 dim3 grid(int64_t T, int64_t ny, int64_t nz) {
   return dim3(static_cast<unsigned>((T + kRings - 1) / kRings), static_cast<unsigned>(ny),
               static_cast<unsigned>(nz));
 }
 
 // ms must lie in [0, lmax] (checked by the Python caller: the data is on the device).
-ffi::Error LambdaImpl(cudaStream_t stream, ffi::Buffer<ffi::F64, 1> x, ffi::Buffer<ffi::S64, 1> ms,
-                      SeedArg sign, SeedArg log_const, PowArg pow_cos, PowArg pow_sin,
+ffi::Error LambdaImpl(cudaStream_t stream, ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc,
+                      ffi::Buffer<ffi::S64, 1> ms, SeedArg sign, SeedArg log_const,
+                      PowArg pow_cos, PowArg pow_sin,
                       ffi::ResultBuffer<ffi::F64, 3> out, int64_t spin, int64_t lmax) {
   const int64_t T = x.dimensions()[0], nm = ms.dimensions()[0], M = lmax + 1;
   if (spin < -3 || spin > 3) return ffi::Error::InvalidArgument("|spin| must be <= 3");
   if (auto e = check_seeds(M, sign, log_const, pow_cos, pow_sin); e.failure()) return e;
+  if (auto e = check_logs(T, ls, lc); e.failure()) return e;
   if (out->dimensions()[0] != nm || out->dimensions()[1] != M || out->dimensions()[2] != T)
     return ffi::Error::InvalidArgument("output shape must be (len(ms), lmax + 1, len(x))");
-  cudaMemsetAsync(out->typed_data(), 0, sizeof(double) * nm * M * T, stream);
   if (nm > 0 && T > 0) {
+    cudaMemsetAsync(out->typed_data(), 0, sizeof(double) * nm * M * T, stream);
     const Seeds sd{sign.typed_data(), log_const.typed_data(), pow_cos.typed_data(),
-                   pow_sin.typed_data()};
+                   pow_sin.typed_data(), ls.typed_data(), lc.typed_data()};
     lambda_kernel<<<grid(T, nm, 1), kRings, 0, stream>>>(
         x.typed_data(), ms.typed_data(), sd, static_cast<int>(T), static_cast<int>(lmax),
         static_cast<int>(spin), out->typed_data());
@@ -495,8 +503,8 @@ void launch_synth_bt(cudaStream_t stream, const double2* coef, const double* x, 
 }
 
 ffi::Error SynthImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 4> coef,
-                     ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
-                     PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                     ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
+                     SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                      ffi::ResultBuffer<ffi::C128, 5> out, int64_t spin, int64_t lmax) {
   const auto cd = coef.dimensions();
   const int64_t B = cd[0], nch = cd[1], M = cd[2], L1 = cd[3], T = x.dimensions()[0];
@@ -508,10 +516,13 @@ ffi::Error SynthImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 4> coef,
     return ffi::Error::InvalidArgument("output must be (B, nch, 2, lmax + 1, len(x))");
   if (auto e = check_seeds(M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
   if (auto e = check_seeds(M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
+  if (auto e = check_logs(T, ls, lc); e.failure()) return e;
   if (B == 0 || T == 0) return ffi::Error::Success();
   if (M > 65535 || (B + 3) / 4 > 65535) return ffi::Error::InvalidArgument("lmax or batch too large");
-  const Seeds sp{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()};
-  const Seeds sm{sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data()};
+  const Seeds sp{sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data(),
+                 ls.typed_data(), lc.typed_data()};
+  const Seeds sm{sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data(),
+                 ls.typed_data(), lc.typed_data()};
   const auto* c = reinterpret_cast<const double2*>(coef.typed_data());
   auto* o = reinterpret_cast<double2*>(out->typed_data());
   if (spin == 0)
@@ -551,12 +562,14 @@ void launch_adjoint(cudaStream_t stream, const AdjArgs& a) {
       static_cast<int>(G), static_cast<int>(a.B), a.out);
 }
 
-// The adjoint variant (batch tile BT, rings per thread R): $JHT_CUDA_ADJOINT = "BT,R" (tuning,
-// tests; read per call), else the default: R = 4 and the widest tile the batch fills. Compiled
+// The adjoint variant (batch tile BT, rings per thread R): $JHT_CUDA_ADJOINT = "BT,R" if set
+// (tuning, tests), else R = 4 and the widest tile the batch fills, the fastest where measured
+// (scripts/tune_cuda_adjoint.py; more rings per thread amortize the cross-lane sums). The
+// variable is read when the handler runs, but the handlers are command-buffer compatible (XLA
+// may record a compiled program's launches and replay them), so a compiled program keeps the
+// variant it first ran with: set the variable before a jitted function's first call. Compiled
 // variants: spin 0 BT in {1, 2, 4} x R in {1, 2, 4}; spin s BT in {1, 2} x R in {1, 2, 4} (wider
-// ones spill registers). Measured on a GH200 (nside 256 .. 2048, scripts/tune_cuda_adjoint.py):
-// R = 4 fastest in every case, 1.2-1.6x R = 1 for one map (the cross-lane sums are the cost), and
-// the full tile 2.0-2.7x BT = 1 at 8 maps.
+// ones spill registers).
 void adjoint_variant(int spin, int64_t B, int* bt, int* r) {
   const int64_t widest = spin == 0 ? 4 : 2;
   *bt = static_cast<int>(B >= widest ? widest : (B >= 2 ? 2 : 1));
@@ -593,8 +606,8 @@ ffi::Error dispatch_adjoint(cudaStream_t stream, const AdjArgs& a, int bt, int r
 }
 
 ffi::Error AdjointImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 5> V,
-                       ffi::Buffer<ffi::F64, 1> x, SeedArg sgn_p, SeedArg log_p, PowArg pc_p,
-                       PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
+                       ffi::Buffer<ffi::F64, 1> x, SeedArg ls, SeedArg lc, SeedArg sgn_p,
+                       SeedArg log_p, PowArg pc_p, PowArg ps_p, SeedArg sgn_m, SeedArg log_m, PowArg pc_m, PowArg ps_m,
                        ffi::ResultBuffer<ffi::C128, 4> out, int64_t spin, int64_t lmax) {
   const auto vd = V.dimensions();
   const int64_t B = vd[0], nch = vd[1], M = vd[3], T = x.dimensions()[0];
@@ -606,13 +619,17 @@ ffi::Error AdjointImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 5> V,
     return ffi::Error::InvalidArgument("output must be (B, nch, lmax + 1, lmax + 1)");
   if (auto e = check_seeds(M, sgn_p, log_p, pc_p, ps_p); e.failure()) return e;
   if (auto e = check_seeds(M, sgn_m, log_m, pc_m, ps_m); e.failure()) return e;
+  if (auto e = check_logs(T, ls, lc); e.failure()) return e;
+  if (B == 0) return ffi::Error::Success();
   cudaMemsetAsync(out->typed_data(), 0, sizeof(double2) * B * nch * M * M, stream);
-  if (B == 0 || T == 0) return launch_status();
+  if (T == 0) return launch_status();
   if (B > 65535) return ffi::Error::InvalidArgument("batch larger than 65535");
   const AdjArgs a{reinterpret_cast<const double2*>(V.typed_data()),
                   x.typed_data(),
-                  {sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data()},
-                  {sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data()},
+                  {sgn_p.typed_data(), log_p.typed_data(), pc_p.typed_data(), ps_p.typed_data(),
+                   ls.typed_data(), lc.typed_data()},
+                  {sgn_m.typed_data(), log_m.typed_data(), pc_m.typed_data(), ps_m.typed_data(),
+                   ls.typed_data(), lc.typed_data()},
                   T,
                   lmax,
                   B,
@@ -626,12 +643,14 @@ ffi::Error AdjointImpl(cudaStream_t stream, ffi::Buffer<ffi::C128, 5> V,
 auto lambda_binding() {
   return ffi::Ffi::Bind()
       .Ctx<ffi::PlatformStream<cudaStream_t>>()
-      .Arg<ffi::Buffer<ffi::F64, 1>>()
-      .Arg<ffi::Buffer<ffi::S64, 1>>()
-      .Arg<SeedArg>()
-      .Arg<SeedArg>()
-      .Arg<PowArg>()
-      .Arg<PowArg>()
+      .Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+      .Arg<SeedArg>()                   // ls
+      .Arg<SeedArg>()                   // lc
+      .Arg<ffi::Buffer<ffi::S64, 1>>()  // ms
+      .Arg<SeedArg>()                   // sign
+      .Arg<SeedArg>()                   // log_const
+      .Arg<PowArg>()                    // pow_cos
+      .Arg<PowArg>()                    // pow_sin
       .Ret<ffi::Buffer<ffi::F64, 3>>()
       .Attr<int64_t>("spin")
       .Attr<int64_t>("lmax");
@@ -641,13 +660,15 @@ template <int RankIn, int RankOut>
 auto contract_binding() {
   return ffi::Ffi::Bind()
       .Ctx<ffi::PlatformStream<cudaStream_t>>()
-      .template Arg<ffi::Buffer<ffi::C128, RankIn>>()
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()
-      .template Arg<SeedArg>()
+      .template Arg<ffi::Buffer<ffi::C128, RankIn>>()  // coefficients (synth) or data (adjoint)
+      .template Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+      .template Arg<SeedArg>()                   // ls
+      .template Arg<SeedArg>()                   // lc
+      .template Arg<SeedArg>()                   // sign, log_const, pow_cos, pow_sin: spin +s
       .template Arg<SeedArg>()
       .template Arg<PowArg>()
       .template Arg<PowArg>()
-      .template Arg<SeedArg>()
+      .template Arg<SeedArg>()                   // the same for spin -s (unused for spin 0)
       .template Arg<SeedArg>()
       .template Arg<PowArg>()
       .template Arg<PowArg>()
@@ -667,6 +688,36 @@ extern "C" int jht_cuda_driver_supported() {
 }
 
 extern "C" int jht_cuda_runtime_version() { return CUDART_VERSION; }
+
+// The compute capability (10 major + minor) the library's GPU images need of a device; 0 when
+// the build does not say (a development build for the machine's own GPU). The wheels set it
+// (native/cuda/CMakeLists.txt).
+#ifndef JHT_CUDA_MIN_CAPABILITY
+#define JHT_CUDA_MIN_CAPABILITY 0
+#endif
+extern "C" int jht_cuda_required_capability() { return JHT_CUDA_MIN_CAPABILITY; }
+
+// The lowest compute capability (10 major + minor) among the visible devices; -1 if they
+// cannot be queried. jht compares it with jht_cuda_required_capability before registering the
+// handlers: a kernel launched on a device without an image fails at the launch.
+extern "C" int jht_cuda_lowest_device_capability() {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return -1;
+  int lowest = -1;
+  for (int d = 0; d < n; ++d) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess)
+      return -1;
+    const int cap = 10 * major + minor;
+    if (lowest < 0 || cap < lowest) lowest = cap;
+  }
+  return lowest;
+}
+
+// The kernels' interface version (FFI arguments and their meaning): jht loads a library only
+// if it matches jht._native_cuda._ABI. Bump both when a handler's signature or semantics change.
+extern "C" int jht_cuda_abi() { return 2; }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_legendre_lambda, LambdaImpl, lambda_binding(),
                               {ffi::Traits::kCmdBufferCompatible});

@@ -79,7 +79,7 @@ def _rel(a, b):
 
 
 # --------------------------------------------------------------------------- #
-# compositions == the existing transforms
+# compositions == the one-call transforms
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("spin", SPINS)
 @pytest.mark.parametrize("group_size", [1, 3, 16])
@@ -196,7 +196,7 @@ def test_stored_weights_match_recomputed(spin):
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("spin", SPINS)
 def test_loc_grad_matches_synthesis_general(spin):
-    """d/dloc through the prepared forward and transposed paths == through the existing
+    """d/dloc through the prepared forward and transposed paths == through the one-call
     transforms (themselves gated against the analytic derivative)."""
     lmax = 32
     loc = jnp.asarray(_mixed_loc(lmax, 200, 14))

@@ -1,8 +1,8 @@
-"""Wiener-solve preconditioning characterisation sweep for jht.
+"""Wiener-solve preconditioning sweep: CG iterations by preconditioner and mask.
 
 For a ladder of irregular Galactic-like masks (a two-sided band cut ``|b| < b_cut`` plus
-random holes -- deliberately not azimuthally symmetric), reports the CG iterations to a
-relative residual of ``--tol`` for the spin-2 :func:`jht.wiener` solve with
+random holes, so not azimuthally symmetric), reports the CG iterations to a relative
+residual of ``--tol`` for the spin-2 :func:`jht.wiener` solve with
 
 * no preconditioner (stock CG),
 * the diagonal ``1 + Cl * nbar`` alone (``ell_split=None``),
@@ -13,9 +13,8 @@ solution from the unpreconditioned one (tol-limited: up to ~cond * tol, since bo
 at the same relative residual).  The prior is a red spectrum with a
 beam-like damping, and the white noise puts S/N >> 1 at low l and ~1 near lmax.
 
-Iteration counts are a property of the mask, prior and noise, so they are
-characterised here, not gated (the deterministic gates live in
-``tests/test_wiener.py``); the table lands in ``docs/masked.md``.  Run::
+A ``*`` marks a solve stopped at ``--max-iter``. Characterisation, not a gate (gates:
+``tests/test_wiener.py``); source of the table in ``docs/masked.md``. Run::
 
     pixi run python scripts/wiener_precond_sweep.py
     pixi run python scripts/wiener_precond_sweep.py --nside 32 --lmax 48 --ell-splits 8 16

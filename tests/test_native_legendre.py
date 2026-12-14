@@ -145,6 +145,8 @@ def test_lambda_rejects_bad_arguments():
         _native_legendre.lambda_table(np.zeros(3), [0], 4, 8)
     with pytest.raises(Exception):
         _native_legendre.lambda_table(np.zeros(3), [9], 0, 8)  # m > lmax: the kernel refuses
+    with pytest.raises(ValueError, match="lmax must be >= .spin."):
+        _native_legendre.lambda_table(np.zeros(3), [0], 2, 1)  # the first row is l = |spin|
 
 
 # --------------------------------------------------------------------------- #
