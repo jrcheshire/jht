@@ -106,7 +106,7 @@ def main() -> None:
         M, nrings, npix = lmax + 1, geo.nrings, geo.npix
         t_half = 2 * nside
         groups = _ring_groups(geo, lmax)
-        plan = build_recursion_plan(geo.z[:t_half], 0, lmax)
+        plan = build_recursion_plan(geo.z[:t_half], 0, lmax, geo.versine[:, :t_half])
         x_half = jnp.asarray(geo.z[:t_half])
 
         Gp = [

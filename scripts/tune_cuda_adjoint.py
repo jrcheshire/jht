@@ -51,10 +51,11 @@ def main():
     rng = np.random.default_rng(0)
     for nside in args.nside:
         lmax = 3 * nside // 2 - 1
-        x = RingInfo(nside).z[: 2 * nside]
+        geo = RingInfo(nside)
+        x = geo.z[: 2 * nside]
         for spin in args.spins:
             nch = 1 if spin == 0 else 2
-            kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x))
+            kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x, geo.versine[:, : 2 * nside]))
             for B in args.batch:
                 shape = (B, nch, 2, lmax + 1, 2 * nside)
                 V = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))

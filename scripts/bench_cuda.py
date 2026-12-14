@@ -65,9 +65,10 @@ def cases(kind, nside, spin, batch, fft_mode, rng, npts=10**6):
     """(path, jitted fn, args) for one case."""
     lmax = 3 * nside // 2 - 1 if nside > 1 else 1
     if kind == "contraction":
-        x = RingInfo(nside).z[: 2 * nside]
+        geo = RingInfo(nside)
+        x = geo.z[: 2 * nside]
         nch = 1 if spin == 0 else 2
-        kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x))
+        kw = dict(spin=spin, lmax=lmax, x=NL._Colat(x, geo.versine[:, : 2 * nside]))
         c = _rand(rng, (batch, nch, lmax + 1, lmax + 1))
         yield "native", jax.jit(lambda c: NL.synth_p.bind(c, **kw)), (c,)
         yield "jax", jax.jit(lambda c: NL._synth_jax(c, **kw)), (c,)
