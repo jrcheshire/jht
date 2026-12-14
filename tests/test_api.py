@@ -116,6 +116,14 @@ def test_reexports_are_the_real_objects():
     assert jht.get_backend is _backend.get_backend
 
 
+def test_alm_metric_weight_is_read_only():
+    """The cached metric cannot be modified in place by a caller."""
+    w = jht.alm_metric_weight(4)
+    assert not w.flags.writeable
+    np.testing.assert_array_equal(w[:5], 1.0)
+    np.testing.assert_array_equal(w[5:], 2.0)
+
+
 def test_enable_compilation_cache_sets_config(tmp_path):
     """The opt-in helper flips the JAX persistent-cache config (keys can move across
     jax versions, so pin them); save/restore so it does not leak to other tests."""

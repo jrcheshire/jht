@@ -81,7 +81,9 @@ def alm_metric_weight(lmax: int) -> np.ndarray:
     extra E/B-mixing term (``docs/design.md``).
     """
     ms = np.concatenate([np.full(lmax + 1 - m, m) for m in range(lmax + 1)])
-    return np.where(ms == 0, 1.0, 2.0)
+    w = np.where(ms == 0, 1.0, 2.0)
+    w.setflags(write=False)  # cached: an in-place change would reach every later caller
+    return w
 
 
 def _tri_dense_maps(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
