@@ -15,7 +15,8 @@ name: native-wheels
 #     Repository name:   jht
 #     Workflow name:     native-wheels.yml
 #     Environment name:  pypi
-# and the same for PyPI projects jaxht-native-cuda12 and jaxht-native-cuda13.
+# and for PyPI projects jaxht-native-cuda12 / jaxht-native-cuda13 the same with environment
+# names pypi-cuda12 / pypi-cuda13 (pending publishers must differ per project).
 # native/jht_native/__init__.py's and native/cuda/jht_native_cuda/__init__.py's __version__
 # must equal jaxht's (tests/test_api.py).
 
@@ -98,9 +99,11 @@ jobs:
           name: native-sdist
           path: dist/
 
+  # One publish job per PyPI project, each in its own GitHub environment: PyPI's trusted
+  # publishers (and pending publishers, before a project's first upload) must differ per project.
   publish:
-    name: Publish to PyPI (Trusted Publishing)
-    needs: [wheels, cuda-wheels, sdist]
+    name: Publish jaxht-native to PyPI (Trusted Publishing)
+    needs: [wheels, sdist]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
@@ -111,7 +114,32 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
+          pattern: native-wheel-*
+          merge-multiple: true
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-sdist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-cuda:
+    name: Publish jaxht-native-cuda${{ matrix.cuda }} to PyPI (Trusted Publishing)
+    needs: [cuda-wheels]
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        cuda: ["12", "13"]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-cuda${{ matrix.cuda }}
+      url: https://pypi.org/project/jaxht-native-cuda${{ matrix.cuda }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-cuda${{ matrix.cuda }}-wheel-*
           merge-multiple: true
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
