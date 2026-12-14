@@ -21,7 +21,7 @@ nothing in `src/` should assume a particular downstream pipeline.
 | module | contents |
 |---|---|
 | `healpix.py` | on-grid `synthesis` and its exact transpose `adjoint_synthesis`; ring geometry, aₗₘ packing |
-| `_recursion.py` | normalized associated-Legendre ℓ-recursion with branch-free log-renormalization |
+| `_recursion.py` | normalized associated-Legendre ℓ-recursion with branch-free log-renormalization; seeds from per-order constants and per-ring logarithms (`ring_logs`) |
 | `_azimuth.py` | per-ring azimuthal FFTs (unrolled, or the looped/chirp-z mode for O(1) compiled kernels) |
 | `_analysis.py`, `weights.py` | `analysis` / `map2alm` (ring quadrature weights + Jacobi iteration), `bare_analysis` |
 | `diff.py` | real-DOF transforms (`synthesis_real`, `analysis_real`, …), `bandpower`, reverse-only `*_vjp` |
@@ -56,6 +56,13 @@ operator seam a downstream depends on).
   in tests and scripts). Library code never touches global JAX config.
 - Static per-(nside, lmax) tables are built in-trace or held as NumPy, never cached as
   jnp arrays: a cache first populated under a trace leaks tracers.
+- A recursion plan for a grid with rings near a pole takes the grid's `1 ∓ cos θ`
+  (`build_recursion_plan(x, spin, lmax, versine)`; `RingInfo.versine`): a float64 `cos θ`
+  does not hold it there, and the seeds need it.
+- The native kernels' FFI signatures are versioned: `_ABI` in `_native.py` /
+  `_native_cuda.py` against `jht_native_abi()` (`native/src/cpu_check.cc`) /
+  `jht_cuda_abi()` (`native/cuda/legendre.cu`). Bump both sides when a handler's arguments
+  or their meaning change.
 
 ## Validation contract
 

@@ -77,6 +77,17 @@ Associated-Legendre recursions underflow at high ℓ: the seed `P̄_mm` carries
   clean under `jit` / `vmap` / `grad`.
 - **One code path:** spin 0 is m′ = 0 and spin 2 is m′ = s = 2 (libsharp §5.1.2
   shows spin 2 reaches the same accuracy with this machinery).
+- **Seeds:** the recursion of order m and spin s starts at ℓ = max(m, |s|) from one term,
+  `sign · exp(c + p_cos·lc + p_sin·ls)`, with `lc = ½ log(1 + cos θ)` and
+  `ls = ½ log(1 − cos θ)` per ring and integer powers `p_cos + p_sin = 2·max(m, |s|)`
+  (spin 0: both m, the `(sin θ)^m` above). The constant `c` is an O(log m) number summed
+  from small terms; the seed's 2^max(m,|s|) sits in `lc` and `ls` (they are the logs of
+  √2·cos(θ/2) and √2·sin(θ/2)), so a seed that is O(1), at high m toward the equator, is
+  accurate to rounding, and one of size e^−X to ~ε·X. Near a pole a float64 `cos θ` does
+  not determine `1 − cos θ` (to ~1e-16·nside²/i² on HEALPix ring i), so each grid supplies
+  it: `i²/(3·nside²)` in the HEALPix caps, `2 sin²(θ/2)` on the off-grid Clenshaw–Curtis
+  rings (`jht._recursion.ring_logs`). The JAX tables and the native CPU and CUDA kernels
+  take the same host-computed constants and ring logarithms.
 - **Measured** exact to ℓ = 32000.
 - **Avoided:** the Risbo / Trapani–Navaza Δ(π/2)-matrix family (O(L²) memory per ℓ,
   double-precision instability near L ~ 2048), and threshold-gated rescaling (a
@@ -173,7 +184,8 @@ JAX implementation.
   harmonic stage (spins 0–3). The recursion is the rescaled three-term form
   μ_ℓ = (α'_ℓ x + β'_ℓ) μ_{ℓ−1} − μ_{ℓ−2} (two fused multiply-adds per step, as in
   libsharp); each value is a mantissa times an integer power of 2^600, and values below
-  ~5e-91 count as zero. Seed constants come from `jht._recursion`. Vectorized over
+  ~5e-91 count as zero. Seed constants and ring logarithms come from `jht._recursion`
+  ("Recursion stability" above). Vectorized over
   colatitudes, parallel over m. Stored Legendre tables (`tables=`) are not read.
 - **Ring stage** (`native/src/ring.cc`, `jht._native_ring`): north / south assembly,
   the azimuth phase, folding m into each ring's length, the per-ring FFTs and the pixel

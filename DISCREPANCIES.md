@@ -154,3 +154,40 @@ against ducc0 / healpy (to nside 4096) include the polar rings.
 - **Recursion detail:** folding the spin prefactor `(-1)^m sqrt((2l+1)/4pi)` into the
   recurrence coefficients (a coefficient ratio per step) roughly doubles this error for
   spin != 0; both recursions apply it outside the recursion.
+
+## First polar rings at large nside: differences from ducc0 (expected, not a defect)
+
+On the first rings of each polar cap, at large nside, jht and ducc0 differ by more than
+elsewhere, for two separate reasons. `jht.synthesis` (native CPU kernels) against
+`ducc0.sht.synthesis`, lmax = 1.5·nside − 1, largest difference on a ring relative to the
+ring's largest value:
+
+| nside, spin | ring 1 | 2 | 3 | 4 | 8 | 16 | 64 | last ring | whole map (max / rms) |
+|---|---|---|---|---|---|---|---|---|---|
+| 2048, 0 | 1.2e-11 | 3.2e-11 | 5.1e-11 | 1.7e-11 | 4.8e-11 | 8.4e-12 | 5.8e-13 | 2.3e-11 | 3.2e-11 / 3.2e-13 |
+| 4096, 0 | 6.8e-11 | 6.0e-11 | 5.4e-11 | 8.3e-11 | 1.7e-11 | 7.5e-11 | 1.9e-11 | 8.2e-11 | 9.9e-11 / 1.2e-12 |
+| 2048, 2 | 9.7e-11 | 1.2e-10 | 5.7e-12 | 3.7e-11 | 2.2e-11 | 1.2e-11 | 7.1e-13 | 1.7e-10 | 4.5e-11 / 2.9e-13 |
+| 4096, 2 | 7.0e-10 | 2.3e-10 | 1.6e-11 | 1.3e-10 | 6.5e-11 | 3.0e-11 | 3.2e-11 | 5.9e-10 | 1.9e-10 / 9.4e-13 |
+
+- **Recursion rounding (every spin).** The ~l³ growth of the entry above, in two independent
+  float64 recursions: it is there at m = 0, whose seed has no angular factor (Legendre stage
+  on ring 1 against ducc0, m = 0 alone: 1.2e-11 at nside 1024 and 2048, 1.4e-10 at nside
+  4096 with lmax 4096). ducc0's `cos θ` of these rings equals jht's bit for bit, so the
+  representation of `cos θ` is not what separates the two. This sets the spin-0 rows.
+- **Spin ≠ 0 seeds.** The seed of order m carries powers of `sin(θ/2)` and `cos(θ/2)`. jht
+  takes `1 ∓ cos θ` from the ring geometry (`i²/(3·nside²)` on cap ring i); ducc0 forms
+  `sqrt((1 ∓ cos θ)/2)` from the float64 `cos θ` (`sht_inner_loop.h`), which holds
+  `1 − cos θ` to ~1e-16·nside²/i² only. On the first rings its spin ≠ 0 seeds are therefore
+  off by ~(power) × 1e-9 at nside 4096, and the spin-2 rows above measure that. With the
+  half-angle factors formed from `cos θ` as ducc0 forms them, the same comparison gives
+  5.9e-12 (nside 2048) and 4.3e-11 (nside 4096) on ring 1. For spin 0 ducc0 uses the ring's
+  `sin θ`, which is accurate, and the two agree to the recursion rounding.
+
+- **Status:** expected. jht's seeds are gated against exact values instead of the oracle:
+  the per-order constants against integer arithmetic, the seeds at the true colatitude of
+  HEALPix rings (nside 1024–8192) against 60-digit values, and `synthesis` of seed-only
+  coefficients (spin 0 and 2) on the first and last ring (`tests/test_seeds.py`).
+- **Consequence:** against ducc0 the a-priori ≤1e-10 of synthesis holds for the whole map
+  to nside 4096 at spin 0 and to nside 2048 at spin 2; at nside 4096 spin 2 it is exceeded
+  on the first rings (1.9e-10 for the whole map), where ducc0 is the less accurate of the
+  two. healpy has not been measured at these sizes.

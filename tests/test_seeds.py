@@ -267,6 +267,46 @@ def test_synthesis_of_sectoral_coefficients_on_the_polar_rings(backend):
         assert np.max(np.abs(ring - want)) / np.max(np.abs(want)) <= tol
 
 
+@pytest.mark.parametrize("backend", ["jax", "native"])
+def test_spin2_synthesis_of_seed_coefficients_on_the_polar_rings(backend):
+    """Spin 2, as the spin-0 test above: E coefficients at ``l = max(m, 2)`` only, so that
+    ``Q + iU = sum_{m>=0} F+_m e^{i m phi} + sum_{m>=1} conj(F-_m) e^{-i m phi}`` on a ring
+    with ``F+-_m = -a_m (+-2)lambda_{lmin,m}``, the seeds times ``(-1)^m sqrt((2 lmin + 1) /
+    4 pi)``, exact at the ring's true colatitude. ducc0 forms the spin != 0 seeds from the
+    float64 ``cos theta`` and is not a reference on these rings (``DISCREPANCIES.md``); with
+    such seeds the first ring is off by ~m x 1e-12 here."""
+    if backend == "native" and not _native.available():
+        pytest.skip("native kernels not built")
+    nside, lmax, tol = 128, 4, 1e-13
+    phi = (np.arange(4) + 0.5) * np.pi / 2.0  # the 4 pixels of the first and of the last ring
+
+    def lam(ring, spin, m):
+        sign, ln_seed, j = _exact_ln_seed(nside, ring, spin, m)
+        return float(Decimal(sign) * _pref(spin, m, j) * ln_seed.exp())
+
+    old = jht.get_backend()
+    jht.set_backend(backend)
+    try:
+        for ring, pixels in ((1, slice(0, 4)), (4 * nside - 1, slice(-4, None))):
+            rng = np.random.default_rng(7 + ring)
+            lp = np.array([lam(ring, 2, m) for m in range(lmax + 1)])
+            lm = np.array([lam(ring, -2, m) for m in range(lmax + 1)])
+            # every order counts on this ring through its larger seed
+            a = (rng.standard_normal(lmax + 1) + 1j * rng.standard_normal(lmax + 1)) / np.maximum(
+                np.abs(lp), np.abs(lm))
+            a[0] = a[0].real
+            alm = np.zeros((2, alm_size(lmax)), complex)
+            for m in range(lmax + 1):
+                alm[0, alm_column_base(m, lmax) + max(m, 2) - m] = a[m]
+            got = np.asarray(jht.synthesis(jnp.asarray(alm), nside, lmax, spin=2))[:, pixels]
+            want = sum(-a[m] * lp[m] * np.exp(1j * m * phi) for m in range(lmax + 1)) + sum(
+                np.conj(-a[m] * lm[m]) * np.exp(-1j * m * phi) for m in range(1, lmax + 1))
+            err = np.max(np.abs(got[0] + 1j * got[1] - want)) / np.max(np.abs(want))
+            assert err <= tol, (ring, err)
+    finally:
+        jht.set_backend(old)
+
+
 def test_offgrid_plan_takes_the_ring_logs_from_theta():
     """The off-grid harmonic stage's Clenshaw-Curtis rings: ``ls`` from ``2 sin^2(theta/2)``,
     which the float64 ``cos theta`` of the rings next to the pole does not give."""

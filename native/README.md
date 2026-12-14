@@ -9,7 +9,8 @@ off-grid stencil read and spread behind `synthesis_general`, `adjoint_synthesis_
 
 Install with `pip install jaxht[native]`, which pins this package to jaxht's version. jht
 uses the kernels on CPU when they are installed (`jht.set_backend`, default `"auto"`) and
-its JAX implementation otherwise; results agree to ~1e-14. Wheels: Linux x86-64 (AVX2 +
+its JAX implementation otherwise; the two agree to rounding (gated at ≤1e-12 relative,
+`docs/accuracy.md`). Wheels: Linux x86-64 (AVX2 +
 FMA; on older CPUs jht falls back to JAX), Linux aarch64, macOS arm64.
 
 The CUDA kernels are a separate package built from `cuda/` (`jaxht-native-cuda12` /

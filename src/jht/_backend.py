@@ -37,7 +37,8 @@ def set_backend(backend: str) -> None:
       On a GPU, stages without CUDA kernels (the off-grid grid stage and stencil) run the
       JAX implementation.
 
-    The two agree to rounding (~1e-14 relative). Process-global, like
+    The two agree to rounding (gated at <= 1e-12 relative, ``docs/accuracy.md``).
+    Process-global, like
     :func:`jht.set_azimuth_fft_mode`, and read when a transform is traced: set it before
     compiling.
     """

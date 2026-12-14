@@ -100,6 +100,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The pixi `gpu` environment declares its CUDA platforms with a compute capability
   (`cuda = { driver = "12", arch = "8.0" }`), which conda-forge's cuDNN for jaxlib 0.12
   requires; it covers A100 (8.0) and newer, including the RTX 3050 (8.6) and GH200 (9.0).
+- The native libraries carry a kernel-interface version that jht checks when it loads them:
+  a library built for another jht (a stale `native/build/`) is reported and not used.
 - `set_azimuth_fft_mode` / `set_cap_chunk` apply to the JAX ring stage only (off CPU, or
   under `jht.set_backend("jax")`); the native CPU ring stage transforms each ring at its
   exact length.
@@ -111,6 +113,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   256).
 
 ### Fixed
+- **Recursion seeds on rings near a pole.** The seed of order m carries `sin^m θ` (spin 0)
+  or powers of `sin(θ/2)` and `cos(θ/2)` (spin ≠ 0), which were formed from the float64
+  `cos θ`; near a pole that loses ~1e-16·nside²/i² per power on HEALPix ring i (m × 1e-9 on
+  the first ring of nside 4096). The seeds now take `1 ∓ cos θ` from the ring geometry, on
+  the HEALPix grid and on the off-grid transforms' Clenshaw–Curtis rings. Spin 0 against
+  ducc0 on the first ring moves from 1.6e-10 / 8.1e-10 to 1.2e-11 / 6.8e-11 at nside 2048 /
+  4096; what remains there is rounding in the recursion. For spin ≠ 0, ducc0 forms these
+  factors from the float64 `cos θ` too, so jht and ducc0 now differ on the first rings (spin
+  2, ring 1: 1e-10 at nside 2048, 7e-10 at nside 4096); the seeds are gated against exact
+  values (`DISCREPANCIES.md`, `tests/test_seeds.py`). Other rings change at the rounding
+  level.
+- **Spin ≠ 0 seed constants.** They were a difference of large `lgamma` values, off by 4e-12
+  at m = 6000 and 1–2e-11 at m = 12000 (differently for +s and −s). They are now a short sum
+  of small terms, within 4e-16 of exact, and the seed's 2^m is carried by the ring terms, so
+  high-m seeds toward the equator are accurate to rounding.
 - Pointing derivatives of the off-grid transforms next to the ES kernel's support edge
   (points within ~1e-8 grid cells of a node of the NUFFT grid): the kernel's `1 - z^2` is
   now formed without cancellation, so the derivative, singular there, is accurate (it
