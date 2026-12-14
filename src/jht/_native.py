@@ -132,8 +132,19 @@ def _horner(coef: np.ndarray, x: np.ndarray) -> np.ndarray:
 
 
 def _chebfit_mono(nodes: np.ndarray, f: np.ndarray, D: int) -> np.ndarray:
-    """Degree-``D`` Chebyshev fit of ``f`` at ``nodes``, as ``D + 1`` monomial coefficients."""
-    mono = np.polynomial.chebyshev.cheb2poly(np.polynomial.chebyshev.chebfit(nodes, f, D))
+    """Degree-``D`` Chebyshev fit of ``f`` at ``nodes``, as ``D + 1`` monomial coefficients.
+
+    ``nodes`` must be the ``n`` first-kind Chebyshev nodes ``cos(pi (k + 1/2) / n)``; the fit
+    is their discrete cosine transform truncated to degree ``D``, which by discrete
+    orthogonality is the least-squares fit at those nodes, computed with elementwise products
+    and sums (no LAPACK) so that it is the same on every platform."""
+    n = nodes.shape[0]
+    k = np.arange(n) + 0.5
+    if not np.allclose(nodes, np.cos(np.pi * k / n), rtol=0.0, atol=1e-15):
+        raise ValueError("_chebfit_mono needs first-kind Chebyshev nodes")
+    c = (2.0 / n) * np.sum(np.cos(np.pi * np.outer(np.arange(D + 1), k) / n) * f[None, :], axis=1)
+    c[0] *= 0.5
+    mono = np.polynomial.chebyshev.cheb2poly(c)
     out = np.zeros(D + 1)
     out[: mono.size] = mono  # cheb2poly drops trailing zeros
     return out
