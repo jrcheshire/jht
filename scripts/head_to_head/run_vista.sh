@@ -41,6 +41,7 @@ S2FFT_VERSION=1.5.0
 TH_COMMIT=4a1c0165b      # torch-harmonics main, 2026-12-14 (HEALPix grids, unreleased v1.0.0)
 CUHPX_COMMIT=d354672     # cuHPX main, 2026-11-16
 CUNUSHT_COMMIT=7079a5e   # cunuSHT main, 2024-09-04
+SHTNS_COMMIT=b00890b     # SHTns master, 2026-12-02 (3.8.1; its CUDA Python wrapper is complete)
 PY=3.13
 
 mkdir -p "$ROOT/envs" "$OUT" "$INP"
@@ -54,7 +55,7 @@ echo "cores $(nproc), memory $(free -g | awk '/Mem/{print $2}') GB"
 # run a build step once, under a time limit: its output goes to envs/<name>.log; success leaves
 # envs/<name>.ok. The step runs in a fresh bash (set -e) holding this script's functions.
 STEP_TIMEOUT=${HTH_STEP_TIMEOUT:-2700}
-export ROOT PIXI PY TORCH_INDEX S2FFT_VERSION TH_COMMIT CUHPX_COMMIT CUNUSHT_COMMIT
+export ROOT PIXI PY TORCH_INDEX S2FFT_VERSION TH_COMMIT CUHPX_COMMIT CUNUSHT_COMMIT SHTNS_COMMIT
 step() {
   local name=$1; shift
   if [ -f "$ROOT/envs/$name.ok" ]; then echo "$name: built"; return 0; fi
@@ -194,10 +195,15 @@ build_cunusht() {
     "scikit-build-core>=0.5" line_profiler logdecorator setuptools wheel
   # cufinufft: the binary wheel where one exists, else built from source with the toolkit above
   pipi venv-cunusht cufinufft || pipi venv-cunusht --no-binary cufinufft cufinufft
-  # SHTns with GPU support: pip builds it with CUDA when CUDA_PATH points at a toolkit; its build
-  # backend is py-build-cmake, which --no-build-isolation needs installed
+  # SHTns with GPU support, built with CUDA when CUDA_PATH points at a toolkit; its build backend
+  # is py-build-cmake, which --no-build-isolation needs installed. From the repository: the PyPI
+  # 3.8 sdist ships a CUDA wrapper (shtns_cuda_wrap.c) generated without SHTNS_GPU, whose GPU
+  # calls only raise "shtns module not compiled for gpu"
   pipi venv-cunusht "py-build-cmake~=0.5.0"
-  pipi venv-cunusht --no-build-isolation shtns
+  local shtns_src=$ROOT/src/shtns
+  [ -d "$shtns_src" ] || git clone -q https://bitbucket.org/nschaeff/shtns.git "$shtns_src"
+  git -C "$shtns_src" checkout -q "$SHTNS_COMMIT"
+  pipi venv-cunusht --no-build-isolation "$shtns_src"
   pipi venv-cunusht pycuda || echo "pycuda failed (cunuSHT may still import without it)"
   local src=$ROOT/src/cunuSHT
   [ -d "$src" ] || git clone -q https://github.com/Sebastian-Belkner/cunuSHT "$src"
@@ -226,12 +232,15 @@ libargs() {  # the libraries that passed the smoke gate and the kinds it exclude
 # cufinufft and SHTns's CUDA module were built with the toolchain's gcc 13 and need its newer
 # libstdc++; in a Python process an earlier import loads the system's older one first, and
 # both then fail to load (cufinufft: "not in system path"; SHTns falls back to its CPU module).
-# This launcher puts the toolchain's lib/ first for the cunuSHT environment.
+# This launcher puts the toolchain's lib/ first for the cunuSHT environment, and its nvcc and
+# compilers for the kernels compiled at run time (Vista's default nvcc is the HPC SDK's).
 build_cunusht_launcher() {
   local tc=$ROOT/toolchain/.pixi/envs/default
   cat > "$ROOT/py-cunusht" <<EOF
 #!/bin/bash
 export LD_LIBRARY_PATH=$tc/lib:\${LD_LIBRARY_PATH:-}
+export PATH=$ROOT/cudaroot/bin:$tc/bin:\$PATH
+export CUDA_PATH=$ROOT/cudaroot CUDA_HOME=$ROOT/cudaroot
 exec $ROOT/venv-cunusht/bin/python "\$@"
 EOF
   chmod +x "$ROOT/py-cunusht"
@@ -258,6 +267,8 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 for phase in $PHASES; do
   case $phase in
     envs)
+      # HTH_REBUILD="step ...": build these again even if they finished before
+      for s in ${HTH_REBUILD:-}; do rm -f "$ROOT/envs/$s.ok"; done
       step jax build_jax
       step jaxcuda build_jax_cuda
       step torch build_torch

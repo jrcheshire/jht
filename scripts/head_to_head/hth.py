@@ -705,7 +705,7 @@ def cmd_run(args):
             p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.timeout)
             status = None if p.returncode == 0 else ("oom" if _looks_oom(p.stderr) else
                                                     "n/a" if "NotImplementedError" in p.stderr else "error")
-            tail = p.stderr.strip().splitlines()[-3:]
+            tail = p.stderr.strip().splitlines()[-15:]
         except subprocess.TimeoutExpired:
             status, tail = "timeout", []
         if status:
