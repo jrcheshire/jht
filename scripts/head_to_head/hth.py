@@ -110,6 +110,9 @@ def cmd_inputs(args):
     for nside in args.nside:
         lmax = 2 * nside - 1
         d = os.path.join(args.out, f"n{nside}")
+        if os.path.exists(os.path.join(d, "done")):
+            print(f"inputs nside {nside}: present", flush=True)
+            continue
         os.makedirs(d, exist_ok=True)
         rng = np.random.default_rng(nside)
         info = _ducc_hp(nside)
@@ -131,11 +134,15 @@ def cmd_inputs(args):
         meta = dict(nside=nside, lmax=lmax, dir_ref=float(np.dot(sd, v)), ducc0=ducc0.__version__)
         with open(os.path.join(d, "meta.json"), "w") as f:
             json.dump(meta, f)
+        open(os.path.join(d, "done"), "w").close()  # written last: the directory is complete
         print(f"inputs nside {nside} lmax {lmax}: done", flush=True)
 
     for spec in args.offgrid:
         lmax, npts = map(int, spec.split(":"))
         d = os.path.join(args.out, f"off_l{lmax}_p{npts}")
+        if os.path.exists(os.path.join(d, "done")):
+            print(f"inputs off-grid lmax {lmax} npts {npts}: present", flush=True)
+            continue
         os.makedirs(d, exist_ok=True)
         rng = np.random.default_rng(lmax + npts)
         alm = random_alm(rng, lmax)
@@ -144,6 +151,7 @@ def cmd_inputs(args):
             alm=alm[None], spin=0, lmax=lmax, loc=loc, epsilon=1e-13, nthreads=nthreads)[0]
         for name, arr in [("alm", alm), ("loc", loc), ("ref", ref)]:
             np.save(os.path.join(d, f"{name}.npy"), arr)
+        open(os.path.join(d, "done"), "w").close()
         print(f"inputs off-grid lmax {lmax} npts {npts}: done", flush=True)
 
 

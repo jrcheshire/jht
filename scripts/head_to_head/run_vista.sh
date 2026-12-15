@@ -14,7 +14,7 @@
 # envs   builds the environments once into $HTH_ROOT (default $WORK/hth); a finished build is
 #        skipped on later runs, a failed one is logged (envs/<name>.log) and retried next time.
 #          venv-jax      jaxht[cuda12]==0.8.0, s2fft[cuda12], ducc0, healpy
-#          venv-torch    torch (CUDA wheel), torch-harmonics at a pinned commit (HEALPix support)
+#          venv-torch    torch (CUDA wheel); then torch-harmonics at a pinned commit (HEALPix support)
 #          venv-cuhpx    torch, cuHPX at a pinned commit (built with nvcc)
 #          venv-cunusht  cupy, cufinufft, SHTns (GPU), lenspyx, cunuSHT at a pinned commit
 #          toolchain     conda-forge CUDA toolkit (the torch wheel's CUDA version), gcc, cmake, fftw
@@ -77,11 +77,19 @@ build_torch() {
   venv venv-torch
   pipi venv-torch --index-url "$TORCH_INDEX" torch
   pipi venv-torch numpy setuptools setuptools-scm wheel
-  # the HEALPix SHT is plain torch; build torch-harmonics without its CUDA extensions
-  env -u CUDA_HOME TORCH_HARMONICS_BUILD_CUDA_EXTENSION=0 \
+  "$ROOT/venv-torch/bin/python" -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+}
+
+# torch-harmonics always compiles small helper extensions, and CUDA ones when torch sees a GPU
+# and a CUDA toolkit. The HEALPix SHT is plain torch and uses neither, so build with the GPU
+# hidden (CPU helpers only) and the toolchain's g++ (Vista's default CXX is nvc++, which
+# torch's extension builder rejects).
+build_th() {
+  cuda_env
+  CUDA_VISIBLE_DEVICES="" TORCH_HARMONICS_BUILD_CUDA_EXTENSION=0 \
     "$PIXI" exec --spec uv -- uv pip install -q --python "$ROOT/venv-torch/bin/python" \
     --no-build-isolation "torch-harmonics @ git+https://github.com/NVIDIA/torch-harmonics@$TH_COMMIT"
-  "$ROOT/venv-torch/bin/python" -c "import torch, torch_harmonics as th; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), th.as_grid('healpix', nside=4))"
+  "$ROOT/venv-torch/bin/python" -c "import torch, torch_harmonics as th; print(torch.__version__, torch.cuda.is_available(), th.as_grid('healpix', nside=4))"
 }
 
 # conda-forge toolkit matching the torch wheel's CUDA, laid out as CMake's FindCUDAToolkit expects
@@ -119,7 +127,7 @@ cuda_env() {  # compilers and CUDA for the source builds
   export CUDA_TOOLKIT_ROOT_DIR=$ROOT/cudaroot CUDAToolkit_INCLUDE_DIR=$ROOT/cudaroot/include
   export CC=$tc/bin/gcc CXX=$tc/bin/g++ CUDAHOSTCXX=$tc/bin/g++
   export CPATH=$tc/include LIBRARY_PATH=$tc/lib:$ROOT/cudaroot/lib64 LD_LIBRARY_PATH=$tc/lib:${LD_LIBRARY_PATH:-}
-  export CMAKE_CUDA_ARCHITECTURES=90 TORCH_CUDA_ARCH_LIST=9.0
+  export CMAKE_CUDA_ARCHITECTURES=90 TORCH_CUDA_ARCH_LIST=9.0 CMAKE_PREFIX_PATH=$tc
 }
 
 build_cuhpx() {
@@ -142,7 +150,9 @@ build_cunusht() {
     "scikit-build-core>=0.5" line_profiler logdecorator setuptools wheel
   # cufinufft: the binary wheel where one exists, else built from source with the toolkit above
   pipi venv-cunusht cufinufft || pipi venv-cunusht --no-binary cufinufft cufinufft
-  # SHTns with GPU support: pip builds it with CUDA when CUDA_PATH points at a toolkit
+  # SHTns with GPU support: pip builds it with CUDA when CUDA_PATH points at a toolkit; its build
+  # backend is py-build-cmake, which --no-build-isolation needs installed
+  pipi venv-cunusht "py-build-cmake~=0.5.0"
   pipi venv-cunusht --no-build-isolation shtns
   pipi venv-cunusht pycuda || echo "pycuda failed (cunuSHT may still import without it)"
   local src=$ROOT/src/cunuSHT
@@ -154,14 +164,19 @@ build_cunusht() {
   "$ROOT/venv-cunusht/bin/python" -c "import cunusht; print('cunusht ok')"
 }
 
+# HTH_ONLY="lib ..." restricts every phase to those libraries (e.g. a rerun of a few)
+ONLY=${HTH_ONLY:-}
+onlyargs() { [ -n "$ONLY" ] && echo "--libs $ONLY"; }
+
 libargs() {  # --libs <the libraries that passed the smoke gate>, once the gate has run
-  [ -f "$OUT/passed.txt" ] && echo "--libs $(cat "$OUT/passed.txt")"
+  [ -f "$OUT/passed.txt" ] && echo "--libs $(cat "$OUT/passed.txt")" && return
+  onlyargs
 }
 
 pyargs() {  # --py flavor=python for every environment that built
   local a=""
   [ -f "$ROOT/envs/jax.ok" ] && a+=" --py jax=$ROOT/venv-jax/bin/python"
-  [ -f "$ROOT/envs/torch.ok" ] && a+=" --py torch=$ROOT/venv-torch/bin/python"
+  [ -f "$ROOT/envs/th.ok" ] && a+=" --py torch=$ROOT/venv-torch/bin/python"
   [ -f "$ROOT/envs/cuhpx.ok" ] && a+=" --py cuhpx=$ROOT/venv-cuhpx/bin/python"
   [ -f "$ROOT/envs/cunusht.ok" ] && a+=" --py cunusht=$ROOT/venv-cunusht/bin/python"
   echo "$a"
@@ -178,6 +193,7 @@ for phase in $PHASES; do
       step jax build_jax
       step torch build_torch
       step toolchain build_toolchain
+      step th build_th
       step cuhpx build_cuhpx
       step cunusht build_cunusht ;;
     inputs)
@@ -188,7 +204,8 @@ for phase in $PHASES; do
     smoke)
       stamp "smoke"
       # shellcheck disable=SC2046
-      $HTH run --matrix smoke --inputs "$INP" --out "$OUT/smoke.jsonl" --timeout 900 --budget 1 $(pyargs)
+      $HTH run --matrix smoke --inputs "$INP" --out "$OUT/smoke.jsonl" --timeout 900 --budget 1 \
+        $(pyargs) $(onlyargs)
       "$ROOT/venv-jax/bin/python" - "$OUT/smoke.jsonl" <<'EOF'
 import json, sys
 for l in open(sys.argv[1]):
