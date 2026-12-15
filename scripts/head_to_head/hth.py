@@ -223,7 +223,9 @@ def make_jht(kind, size, inp, variant, backend):
     import jht
 
     jht.set_backend(backend)
-    params = dict(jaxht=_ver("jaxht"), jaxht_native=_ver("jaxht-native"),
+    from jht import _native
+
+    params = dict(jaxht=_ver("jaxht"), jaxht_native=_ver("jaxht-native"), native_cpu=_native.available(),
                   jaxht_cuda=_ver("jaxht-native-cuda12"), jax=_ver("jax"), backend=backend, device=str(jax.devices()[0]))
     if kind == "offgrid":
         alm, loc = (jnp.asarray(a) for a in load(inp, "alm", "loc"))
@@ -610,6 +612,8 @@ def cmd_case(args):
     dev = str(case.params.get("device", ""))
     if plat == "gpu" and dev.startswith("cpu"):  # a GPU library that fell back to the CPU
         raise RuntimeError(f"{args.lib} runs on {dev}, not a GPU")
+    if name == "jht-cpu" and not case.params.get("native_cpu"):  # the native CPU kernels must load
+        raise RuntimeError("jht-cpu: jht's native CPU kernels are not available")
     t0 = time.perf_counter()
     r = case.sync(case.call())
     rec["t_first_s"] = time.perf_counter() - t0
@@ -629,6 +633,7 @@ def cmd_case(args):
     rec.update(_errors(args.kind, case.fetch(r), inp, size))
     rec["host_rss_gb"] = _rss_gb()
     rec["ncpu"] = os.cpu_count()
+    rec["ncpu_affinity"] = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
     rec["params"] = case.params
     rec["status"] = "ok"
     line = json.dumps(rec)
@@ -652,7 +657,7 @@ def matrix(name):
     if name in ("gpu", "all"):
         for lib in GPU_SYNTH:
             out += [(lib, "synth", n, None) for n in LADDER + ([4096] if lib in ("jht", "jht-jax") else [])]
-        for lib in ["jht", "jht:vjp", "jht-jax", "s2fft", "s2fft-cuda", "s2fft-precompute", "cuhpx",
+        for lib in ["jht", "jht:vjp", "jht-jax", "jht-jax:vjp", "s2fft", "s2fft-cuda", "s2fft-precompute", "cuhpx",
                     "torch-harmonics"]:
             out += [(lib, "grad", n, None) for n in LADDER]
         for lib in ["jht", "s2fft", "s2fft:3", "s2fft-precompute", "s2fft-precompute:3", "cuhpx",
@@ -661,7 +666,9 @@ def matrix(name):
         for lib in ["jht", "jht-jax", "cunusht"]:
             out += [(lib, "offgrid", lm, p) for lm, p in OFFGRID]
         out += [("shtns", "gauss", n, None) for n in LADDER]
-    if name in ("cpu", "all"):
+    if name == "redo":  # after job 1225168: the CPU matrix again, and the JAX path's synthesis_vjp gradient
+        out += [("jht-jax:vjp", "grad", n, None) for n in LADDER]
+    if name in ("cpu", "all", "redo"):
         for lib in CPU_SYNTH:
             out += [(lib, "synth", n, None) for n in LADDER + ([4096] if lib in ("jht-cpu", "ducc0") else [])]
         for lib in ["jht-cpu", "ducc0"]:
@@ -706,10 +713,11 @@ def cmd_run(args):
             status = None if p.returncode == 0 else ("oom" if _looks_oom(p.stderr) else
                                                     "n/a" if "NotImplementedError" in p.stderr else "error")
             tail = p.stderr.strip().splitlines()[-15:]
+            rc = p.returncode
         except subprocess.TimeoutExpired:
-            status, tail = "timeout", []
+            status, tail, rc = "timeout", [], None
         if status:
-            rec = dict(lib=lib, kind=kind, size=size, npts=npts, status=status,
+            rec = dict(lib=lib, kind=kind, size=size, npts=npts, status=status, returncode=rc,
                        wall_s=time.perf_counter() - t0, stderr_tail=tail)
             with open(args.out, "a") as f:
                 f.write(json.dumps(rec) + "\n")
@@ -786,7 +794,7 @@ def main():
     c.add_argument("--budget", type=float, default=3.0, help="seconds of steady calls")
     c.set_defaults(fn=cmd_case)
     r = sub.add_parser("run")
-    r.add_argument("--matrix", required=True, choices=["gpu", "cpu", "all", "smoke"])
+    r.add_argument("--matrix", required=True, choices=["gpu", "cpu", "all", "smoke", "redo"])
     r.add_argument("--inputs", required=True)
     r.add_argument("--out", required=True)
     r.add_argument("--py", action="append", default=[], help="flavor=python (jax, torch, cuhpx, cunusht)")

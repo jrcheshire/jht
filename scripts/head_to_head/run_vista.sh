@@ -4,6 +4,7 @@
 #SBATCH -A JPL-PUB
 #SBATCH -N 1
 #SBATCH -n 1
+#SBATCH -c 72
 #SBATCH -t 10:00:00
 #SBATCH -o hth_%j.out
 # Head-to-head benchmark on one TACC Vista GH200 node (an idev session or a `gh` batch job; never
@@ -72,8 +73,17 @@ pipi() { local env=$1; shift; uv pip install -q --python "$ROOT/$env/bin/python"
 
 build_jax() {
   venv venv-jax
-  pipi venv-jax "jaxht[cuda12]==0.8.0" "jax[cuda12]" "s2fft==$S2FFT_VERSION" ducc0 healpy numpy
+  pipi venv-jax "jaxht[native,cuda12]==0.8.0" "jax[cuda12]" "s2fft==$S2FFT_VERSION" ducc0 healpy numpy
   "$ROOT/venv-jax/bin/python" -c "import jax, jht, s2fft; print(jax.devices(), jht.__version__)"
+}
+
+# jht's native CPU kernels (the cuda12 extra installs only the CUDA ones); require them to load
+build_jht_native() {
+  pipi venv-jax "jaxht-native==$("$ROOT/venv-jax/bin/python" -c "from importlib.metadata import version; print(version('jaxht'))")"
+  JAX_PLATFORMS=cpu "$ROOT/venv-jax/bin/python" -c "
+from jht import _native
+assert _native.available(), _native.why_unavailable
+print('jht native CPU kernels load')"
 }
 
 # jaxht's cuda12 extra installs jht's CUDA kernels, not a CUDA build of JAX
@@ -271,6 +281,7 @@ for phase in $PHASES; do
       for s in ${HTH_REBUILD:-}; do rm -f "$ROOT/envs/$s.ok"; done
       step jax build_jax
       step jaxcuda build_jax_cuda
+      step jhtnative build_jht_native
       step torch build_torch
       step toolchain build_toolchain
       step th build_th
@@ -325,6 +336,18 @@ EOF
       [ -f "$OUT/cuhpx_m_sign" ] && export HTH_CUHPX_M_SIGN=0
       # shellcheck disable=SC2046
       $HTH run --matrix gpu --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) $(libargs) ;;
+    preflight)
+      # stop at once if the node's cores are not all this job's, or jht's CPU kernels do not load
+      stamp "preflight"
+      aff=$("$ROOT/venv-jax/bin/python" -c "import os; print(len(os.sched_getaffinity(0)))")
+      echo "cores available to this process: $aff of $(grep -c ^processor /proc/cpuinfo)"
+      if [ "$aff" -lt 64 ]; then echo "PREFLIGHT FAILED: only $aff cores"; exit 1; fi
+      if [ ! -f "$ROOT/envs/jhtnative.ok" ]; then echo "PREFLIGHT FAILED: jht native CPU kernels"; exit 1; fi
+      echo "preflight ok" ;;
+    redo)
+      stamp "redo matrix"
+      # shellcheck disable=SC2046
+      $HTH run --matrix redo --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) ;;
     cpu)
       stamp "cpu matrix"
       # shellcheck disable=SC2046
