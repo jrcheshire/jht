@@ -1,0 +1,201 @@
+#!/bin/bash
+#SBATCH -J hth
+#SBATCH -p gh
+#SBATCH -A JPL-PUB
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH -t 06:00:00
+#SBATCH -o hth_%j.out
+# Head-to-head benchmark on one TACC Vista GH200 node (an idev session or a `gh` batch job; never
+# a login node). Run from this directory's copy:
+#
+#     bash run_vista.sh [phase ...]        # phases: envs inputs smoke gpu cpu (default: all, in order)
+#
+# envs   builds the environments once into $HTH_ROOT (default $WORK/hth); a finished build is
+#        skipped on later runs, a failed one is logged (envs/<name>.log) and retried next time.
+#          venv-jax      jaxht[cuda12]==0.8.0, s2fft[cuda12], ducc0, healpy
+#          venv-torch    torch (CUDA wheel), torch-harmonics at a pinned commit (HEALPix support)
+#          venv-cuhpx    torch, cuHPX at a pinned commit (built with nvcc)
+#          venv-cunusht  cupy, cufinufft, SHTns (GPU), lenspyx, cunuSHT at a pinned commit
+#          toolchain     conda-forge CUDA toolkit (the torch wheel's CUDA version), gcc, cmake, fftw
+# inputs writes the shared ground truth to $HTH_INPUTS (default $SCRATCH/hth/inputs), once.
+# smoke  every library at nside 32 / 64 against the ground truth -> $OUT/smoke.jsonl
+# gpu    the GPU matrix -> $OUT/results.jsonl;  cpu  the Grace CPU matrix -> same file
+# Results and the log go to $OUT (default $SCRATCH/hth/<date>_<time>).
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${HTH_ROOT:-$WORK/hth}
+INP=${HTH_INPUTS:-$SCRATCH/hth/inputs}
+OUT=${HTH_OUT:-$SCRATCH/hth/$(date +%m%d_%H%M)}
+PIXI=${PIXI:-$HOME/.pixi/bin/pixi}
+PHASES=${*:-envs inputs smoke gpu cpu}
+
+TORCH_INDEX=https://download.pytorch.org/whl/cu128
+TH_COMMIT=4a1c0165b      # torch-harmonics main, 2026-12-14 (HEALPix grids, unreleased v1.0.0)
+CUHPX_COMMIT=d354672     # cuHPX main, 2026-11-16
+CUNUSHT_COMMIT=7079a5e   # cunuSHT main, 2024-09-04
+PY=3.13
+
+mkdir -p "$ROOT/envs" "$OUT" "$INP"
+exec > >(tee -a "$OUT/run.log") 2>&1
+stamp() { echo "=== $(date +%T) $*"; }
+uv() { "$PIXI" exec --spec uv -- uv "$@"; }
+stamp "node $(hostname), phases: $PHASES, root $ROOT, inputs $INP, out $OUT"
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+echo "cores $(nproc), memory $(free -g | awk '/Mem/{print $2}') GB"
+
+# run a build step once: its output goes to envs/<name>.log; success leaves envs/<name>.ok
+step() {
+  local name=$1; shift
+  if [ -f "$ROOT/envs/$name.ok" ]; then echo "$name: built"; return 0; fi
+  stamp "build $name"
+  if ( set -e; "$@" ) > "$ROOT/envs/$name.log" 2>&1; then
+    touch "$ROOT/envs/$name.ok"; echo "$name: ok"
+  else
+    echo "$name: FAILED (last lines of $ROOT/envs/$name.log):"; tail -15 "$ROOT/envs/$name.log"
+  fi
+}
+
+venv() { [ -x "$ROOT/$1/bin/python" ] || uv venv -q --python "${2:-$PY}" "$ROOT/$1"; }
+pipi() { local env=$1; shift; uv pip install -q --python "$ROOT/$env/bin/python" "$@"; }
+
+build_jax() {
+  venv venv-jax
+  pipi venv-jax "jaxht[cuda12]==0.8.0" "s2fft[cuda12]" ducc0 healpy numpy
+  "$ROOT/venv-jax/bin/python" -c "import jax, jht, s2fft; print(jax.devices(), jht.__version__)"
+}
+
+build_torch() {
+  venv venv-torch
+  pipi venv-torch --index-url "$TORCH_INDEX" torch
+  pipi venv-torch numpy setuptools setuptools-scm wheel
+  # the HEALPix SHT is plain torch; build torch-harmonics without its CUDA extensions
+  env -u CUDA_HOME TORCH_HARMONICS_BUILD_CUDA_EXTENSION=0 \
+    "$PIXI" exec --spec uv -- uv pip install -q --python "$ROOT/venv-torch/bin/python" \
+    --no-build-isolation "torch-harmonics @ git+https://github.com/NVIDIA/torch-harmonics@$TH_COMMIT"
+  "$ROOT/venv-torch/bin/python" -c "import torch, torch_harmonics as th; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), th.as_grid('healpix', nside=4))"
+}
+
+# conda-forge toolkit matching the torch wheel's CUDA, laid out as CMake's FindCUDAToolkit expects
+build_toolchain() {
+  local tv
+  tv=$("$ROOT/venv-torch/bin/python" -c "import torch; print(torch.version.cuda)")
+  mkdir -p "$ROOT/toolchain"
+  cat > "$ROOT/toolchain/pixi.toml" <<EOF
+[workspace]
+name = "hth-toolchain"
+channels = ["conda-forge"]
+platforms = ["linux-aarch64"]
+[dependencies]
+cuda-toolkit = "$tv.*"
+gxx = "13.*"
+cmake = "*"
+ninja = "*"
+fftw = "*"
+EOF
+  (cd "$ROOT/toolchain" && "$PIXI" install)
+  local tc=$ROOT/toolchain/.pixi/envs/default
+  local tgt; tgt=$(ls -d "$tc"/targets/*-linux | head -1)
+  rm -rf "$ROOT/cudaroot"; mkdir -p "$ROOT/cudaroot"
+  ln -s "$tc/bin" "$ROOT/cudaroot/bin"
+  ln -s "$tgt/include" "$ROOT/cudaroot/include"
+  ln -s "$tgt/lib" "$ROOT/cudaroot/lib64"
+  ln -s "$tc/targets" "$ROOT/cudaroot/targets"
+  "$ROOT/cudaroot/bin/nvcc" --version | tail -1
+}
+
+cuda_env() {  # compilers and CUDA for the source builds
+  local tc=$ROOT/toolchain/.pixi/envs/default
+  export PATH=$ROOT/cudaroot/bin:$tc/bin:$PATH
+  export CUDA_HOME=$ROOT/cudaroot CUDA_PATH=$ROOT/cudaroot CUDAToolkit_ROOT=$ROOT/cudaroot
+  export CUDA_TOOLKIT_ROOT_DIR=$ROOT/cudaroot CUDAToolkit_INCLUDE_DIR=$ROOT/cudaroot/include
+  export CC=$tc/bin/gcc CXX=$tc/bin/g++ CUDAHOSTCXX=$tc/bin/g++
+  export CPATH=$tc/include LIBRARY_PATH=$tc/lib:$ROOT/cudaroot/lib64 LD_LIBRARY_PATH=$tc/lib:${LD_LIBRARY_PATH:-}
+  export CMAKE_CUDA_ARCHITECTURES=90 TORCH_CUDA_ARCH_LIST=9.0
+}
+
+build_cuhpx() {
+  cuda_env
+  venv venv-cuhpx
+  pipi venv-cuhpx --index-url "$TORCH_INDEX" torch
+  pipi venv-cuhpx numpy astropy torch_harmonics "scikit-build-core>=0.8" "pybind11>=2.12" healpy
+  local src=$ROOT/src/cuHPX
+  [ -d "$src" ] || git clone -q https://github.com/NVlabs/cuHPX "$src"
+  git -C "$src" checkout -q "$CUHPX_COMMIT"
+  pipi venv-cuhpx --no-build-isolation -C cmake.define.CMAKE_CUDA_ARCHITECTURES=90 "$src"
+  "$ROOT/venv-cuhpx/bin/python" -c "import cuhpx, torch; s = cuhpx.iSHTCUDA(8, lmax=16, mmax=16); print('cuhpx ok')"
+}
+
+build_cunusht() {
+  cuda_env
+  venv venv-cunusht 3.11
+  local maj; maj=$("$ROOT/cudaroot/bin/nvcc" --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p')
+  pipi venv-cunusht numpy "cupy-cuda${maj}x" ducc0 healpy lenspyx jax nanobind \
+    "scikit-build-core>=0.5" line_profiler logdecorator setuptools wheel
+  # cufinufft: the binary wheel where one exists, else built from source with the toolkit above
+  pipi venv-cunusht cufinufft || pipi venv-cunusht --no-binary cufinufft cufinufft
+  # SHTns with GPU support: pip builds it with CUDA when CUDA_PATH points at a toolkit
+  pipi venv-cunusht --no-build-isolation shtns
+  pipi venv-cunusht pycuda || echo "pycuda failed (cunuSHT may still import without it)"
+  local src=$ROOT/src/cunuSHT
+  [ -d "$src" ] || git clone -q https://github.com/Sebastian-Belkner/cunuSHT "$src"
+  git -C "$src" checkout -q "$CUNUSHT_COMMIT"
+  pipi venv-cunusht --no-build-isolation "$src/cunusht/c"
+  pipi venv-cunusht --no-build-isolation "$src"
+  "$ROOT/venv-cunusht/bin/python" -c "import shtns, cupy; print('shtns', shtns.sht(31).nlm)"
+  "$ROOT/venv-cunusht/bin/python" -c "import cunusht; print('cunusht ok')"
+}
+
+pyargs() {  # --py flavor=python for every environment that built
+  local a=""
+  [ -f "$ROOT/envs/jax.ok" ] && a+=" --py jax=$ROOT/venv-jax/bin/python"
+  [ -f "$ROOT/envs/torch.ok" ] && a+=" --py torch=$ROOT/venv-torch/bin/python"
+  [ -f "$ROOT/envs/cuhpx.ok" ] && a+=" --py cuhpx=$ROOT/venv-cuhpx/bin/python"
+  [ -f "$ROOT/envs/cunusht.ok" ] && a+=" --py cunusht=$ROOT/venv-cunusht/bin/python"
+  echo "$a"
+}
+
+HTH="$ROOT/venv-jax/bin/python $HERE/hth.py"
+OMP_NUM_THREADS=$(nproc)   # healpy's threads; ducc0 and jht take every core themselves
+export OMP_NUM_THREADS
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
+for phase in $PHASES; do
+  case $phase in
+    envs)
+      step jax build_jax
+      step torch build_torch
+      step toolchain build_toolchain
+      step cuhpx build_cuhpx
+      step cunusht build_cunusht ;;
+    inputs)
+      stamp "inputs"
+      $HTH inputs --out "$INP" --nside 32 64 256 512 1024 2048 4096 \
+        --offgrid 128:20000 1000:1000000 1000:10000000 2000:1000000 2000:10000000 \
+        4000:1000000 4000:10000000 ;;
+    smoke)
+      stamp "smoke"
+      # shellcheck disable=SC2046
+      $HTH run --matrix smoke --inputs "$INP" --out "$OUT/smoke.jsonl" --timeout 900 --budget 1 $(pyargs)
+      "$ROOT/venv-jax/bin/python" - "$OUT/smoke.jsonl" <<'EOF'
+import json, sys
+for l in open(sys.argv[1]):
+    r = json.loads(l)
+    err = {k: f"{v:.1e}" for k, v in r.items() if k.startswith("err") and v is not None}
+    tail = (r.get("stderr_tail") or [""])[-1][:100]
+    print(f"{r['lib']:20s} {r['kind']:9s} {r['size']:5d} {r['status']:8s} {err if r['status'] == 'ok' else tail}")
+EOF
+      ;;
+    gpu)
+      stamp "gpu matrix"
+      # shellcheck disable=SC2046
+      $HTH run --matrix gpu --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) ;;
+    cpu)
+      stamp "cpu matrix"
+      # shellcheck disable=SC2046
+      $HTH run --matrix cpu --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) ;;
+    *) echo "unknown phase $phase" ;;
+  esac
+done
+stamp "done: $OUT"
