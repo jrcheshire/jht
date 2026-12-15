@@ -605,6 +605,9 @@ def cmd_case(args):
     t0 = time.perf_counter()
     case = factory(args.kind, size, inp, variant)
     rec["t_setup_s"] = time.perf_counter() - t0
+    dev = str(case.params.get("device", ""))
+    if plat == "gpu" and dev.startswith("cpu"):  # a GPU library that fell back to the CPU
+        raise RuntimeError(f"{args.lib} runs on {dev}, not a GPU")
     t0 = time.perf_counter()
     r = case.sync(case.call())
     rec["t_first_s"] = time.perf_counter() - t0

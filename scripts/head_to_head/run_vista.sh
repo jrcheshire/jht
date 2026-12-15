@@ -71,8 +71,16 @@ pipi() { local env=$1; shift; uv pip install -q --python "$ROOT/$env/bin/python"
 
 build_jax() {
   venv venv-jax
-  pipi venv-jax "jaxht[cuda12]==0.8.0" "s2fft==$S2FFT_VERSION" ducc0 healpy numpy
+  pipi venv-jax "jaxht[cuda12]==0.8.0" "jax[cuda12]" "s2fft==$S2FFT_VERSION" ducc0 healpy numpy
   "$ROOT/venv-jax/bin/python" -c "import jax, jht, s2fft; print(jax.devices(), jht.__version__)"
+}
+
+# jaxht's cuda12 extra installs jht's CUDA kernels, not a CUDA build of JAX
+# (docs/getting_started.md): add jax[cuda12] at the installed JAX version, and require the GPU
+build_jax_cuda() {
+  local v; v=$("$ROOT/venv-jax/bin/python" -c "import jax; print(jax.__version__)")
+  pipi venv-jax "jax[cuda12]==$v"
+  "$ROOT/venv-jax/bin/python" -c "import jax; d = jax.devices(); print(d); assert d[0].platform == 'gpu', d"
 }
 
 build_torch() {
@@ -86,7 +94,6 @@ build_torch() {
 # on its main branch), so method="jax_cuda" raises MissingCUDASupport; s2fft's documented route
 # is a source build with nvcc and CUDA_HOME
 build_s2fft_cuda() {
-  cuda_env
   # it links cuFFT, cudart and culibos statically: conda-forge ships those archives apart from
   # the toolkit (CUDA 12: libculibos.a is in cuda-cudart-static), into targets/<arch>/lib, which
   # the cudaroot layout exposes as lib64
@@ -97,14 +104,17 @@ build_s2fft_cuda() {
   fi
   ls -lL "$lib/libcufft_static.a" "$lib/libculibos.a" "$lib/libcudart_static.a"
   # its CMake keeps a cached CMAKE_CUDA_ARCHITECTURES (the compiler's default, sm_52) over its own
-  # list: name the GH200's explicitly
-  pipi venv-jax --no-binary s2fft --reinstall-package s2fft \
-    -C cmake.define.CMAKE_CUDA_ARCHITECTURES=90 "s2fft==$S2FFT_VERSION"
+  # list: name the GH200's explicitly. The build runs in the toolchain's environment, the check
+  # outside it (that environment's CUDA libraries keep JAX off the GPU)
+  ( cuda_env
+    pipi venv-jax --no-binary s2fft --reinstall-package s2fft \
+      -C cmake.define.CMAKE_CUDA_ARCHITECTURES=90 "s2fft==$S2FFT_VERSION" )
   "$ROOT/venv-jax/bin/python" -c "
 import jax; jax.config.update('jax_enable_x64', True)
 import numpy as np, s2fft
+assert jax.devices()[0].platform == 'gpu', jax.devices()
 f = s2fft.inverse(np.zeros((16, 31), complex), 16, nside=8, sampling='healpix', method='jax_cuda', reality=True)
-print('s2fft jax_cuda ok', f.shape)"
+print('s2fft jax_cuda ok', f.shape, f.devices())"
 }
 
 # torch-harmonics always compiles small helper extensions, and CUDA ones when torch sees a GPU
@@ -215,7 +225,7 @@ libargs() {  # the libraries that passed the smoke gate and the kinds it exclude
 
 pyargs() {  # --py flavor=python for every environment that built
   local a=""
-  [ -f "$ROOT/envs/jax.ok" ] && a+=" --py jax=$ROOT/venv-jax/bin/python"
+  [ -f "$ROOT/envs/jaxcuda.ok" ] && a+=" --py jax=$ROOT/venv-jax/bin/python"
   [ -f "$ROOT/envs/th.ok" ] && a+=" --py torch=$ROOT/venv-torch/bin/python"
   [ -f "$ROOT/envs/cuhpx.ok" ] && a+=" --py cuhpx=$ROOT/venv-cuhpx/bin/python"
   [ -f "$ROOT/envs/cunusht.ok" ] && a+=" --py cunusht=$ROOT/venv-cunusht/bin/python"
@@ -231,6 +241,7 @@ for phase in $PHASES; do
   case $phase in
     envs)
       step jax build_jax
+      step jaxcuda build_jax_cuda
       step torch build_torch
       step toolchain build_toolchain
       step th build_th
