@@ -87,20 +87,19 @@ build_torch() {
 # is a source build with nvcc and CUDA_HOME
 build_s2fft_cuda() {
   cuda_env
-  # it links cuFFT, cudart and culibos statically: conda-forge ships them apart from the toolkit
-  # (CUDA 12: libculibos.a is in cuda-cudart-static), in the prefix's lib/, which the cudaroot
-  # layout does not expose, so CMake looks in the prefix itself
-  local tc=$ROOT/toolchain/.pixi/envs/default
-  if [ ! -f "$tc/lib/libcufft_static.a" ] || [ ! -f "$tc/lib/libculibos.a" ]; then
+  # it links cuFFT, cudart and culibos statically: conda-forge ships those archives apart from
+  # the toolkit (CUDA 12: libculibos.a is in cuda-cudart-static), into targets/<arch>/lib, which
+  # the cudaroot layout exposes as lib64
+  local lib=$ROOT/cudaroot/lib64
+  if [ ! -f "$lib/libcufft_static.a" ] || [ ! -f "$lib/libculibos.a" ]; then
     sed -i '/cuda-culibos-static/d' "$ROOT/toolchain/pixi.toml"
     (cd "$ROOT/toolchain" && "$PIXI" add libcufft-static cuda-cudart-static)
   fi
-  ls -l "$tc/lib/libcufft_static.a" "$tc/lib/libculibos.a" "$tc/lib/libcudart_static.a"
+  ls -lL "$lib/libcufft_static.a" "$lib/libculibos.a" "$lib/libcudart_static.a"
   # its CMake keeps a cached CMAKE_CUDA_ARCHITECTURES (the compiler's default, sm_52) over its own
   # list: name the GH200's explicitly
-  CUDAToolkit_ROOT=$tc pipi venv-jax --no-binary s2fft --reinstall-package s2fft \
-    -C cmake.define.CMAKE_CUDA_ARCHITECTURES=90 -C cmake.define.CUDAToolkit_ROOT="$tc" \
-    "s2fft==$S2FFT_VERSION"
+  pipi venv-jax --no-binary s2fft --reinstall-package s2fft \
+    -C cmake.define.CMAKE_CUDA_ARCHITECTURES=90 "s2fft==$S2FFT_VERSION"
   "$ROOT/venv-jax/bin/python" -c "
 import jax; jax.config.update('jax_enable_x64', True)
 import numpy as np, s2fft
