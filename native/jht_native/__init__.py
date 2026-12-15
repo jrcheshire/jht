@@ -7,7 +7,7 @@ package is installed; nothing here is meant to be called directly. Install with
 
 from pathlib import Path
 
-__version__ = "0.7.0"  # must equal jht.__version__ (tests/test_api.py)
+__version__ = "0.8.0"  # must equal jht.__version__ (tests/test_api.py)
 
 
 def library_path() -> Path:

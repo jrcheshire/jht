@@ -41,7 +41,7 @@ EXPECTED = {
 
 
 def test_version():
-    assert jht.__version__ == "0.7.0"
+    assert jht.__version__ == "0.8.0"
 
 
 def test_native_package_version_matches():
