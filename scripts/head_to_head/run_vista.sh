@@ -4,12 +4,12 @@
 #SBATCH -A JPL-PUB
 #SBATCH -N 1
 #SBATCH -n 1
-#SBATCH -t 06:00:00
+#SBATCH -t 10:00:00
 #SBATCH -o hth_%j.out
 # Head-to-head benchmark on one TACC Vista GH200 node (an idev session or a `gh` batch job; never
 # a login node). Run from this directory's copy:
 #
-#     bash run_vista.sh [phase ...]        # phases: envs inputs smoke gpu cpu (default: all, in order)
+#     bash run_vista.sh [phase ...]   # phases: envs inputs smoke gate gpu cpu (default: all, in order)
 #
 # envs   builds the environments once into $HTH_ROOT (default $WORK/hth); a finished build is
 #        skipped on later runs, a failed one is logged (envs/<name>.log) and retried next time.
@@ -20,7 +20,11 @@
 #          toolchain     conda-forge CUDA toolkit (the torch wheel's CUDA version), gcc, cmake, fftw
 # inputs writes the shared ground truth to $HTH_INPUTS (default $SCRATCH/hth/inputs), once.
 # smoke  every library at nside 32 / 64 against the ground truth -> $OUT/smoke.jsonl
+# gate   the libraries whose smoke cases all passed -> $OUT/passed.txt; gpu / cpu run only
+#        those (all libraries if the gate has not run). cuHPX gets one retry with the opposite
+#        (-1)^m convention before it is excluded.
 # gpu    the GPU matrix -> $OUT/results.jsonl;  cpu  the Grace CPU matrix -> same file
+# Build steps are time-limited (HTH_STEP_TIMEOUT, default 2700 s).
 # Results and the log go to $OUT (default $SCRATCH/hth/<date>_<time>).
 set -uo pipefail
 
@@ -29,7 +33,7 @@ ROOT=${HTH_ROOT:-$WORK/hth}
 INP=${HTH_INPUTS:-$SCRATCH/hth/inputs}
 OUT=${HTH_OUT:-$SCRATCH/hth/$(date +%m%d_%H%M)}
 PIXI=${PIXI:-$HOME/.pixi/bin/pixi}
-PHASES=${*:-envs inputs smoke gpu cpu}
+PHASES=${*:-envs inputs smoke gate gpu cpu}
 
 TORCH_INDEX=https://download.pytorch.org/whl/cu128
 TH_COMMIT=4a1c0165b      # torch-harmonics main, 2026-12-14 (HEALPix grids, unreleased v1.0.0)
@@ -45,12 +49,15 @@ stamp "node $(hostname), phases: $PHASES, root $ROOT, inputs $INP, out $OUT"
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 echo "cores $(nproc), memory $(free -g | awk '/Mem/{print $2}') GB"
 
-# run a build step once: its output goes to envs/<name>.log; success leaves envs/<name>.ok
+# run a build step once, under a time limit: its output goes to envs/<name>.log; success leaves
+# envs/<name>.ok. The step runs in a fresh bash (set -e) holding this script's functions.
+STEP_TIMEOUT=${HTH_STEP_TIMEOUT:-2700}
+export ROOT PIXI PY TORCH_INDEX TH_COMMIT CUHPX_COMMIT CUNUSHT_COMMIT
 step() {
   local name=$1; shift
   if [ -f "$ROOT/envs/$name.ok" ]; then echo "$name: built"; return 0; fi
   stamp "build $name"
-  if ( set -e; "$@" ) > "$ROOT/envs/$name.log" 2>&1; then
+  if timeout --kill-after=60 "$STEP_TIMEOUT" bash -ec "$(declare -f); $*" > "$ROOT/envs/$name.log" 2>&1; then
     touch "$ROOT/envs/$name.ok"; echo "$name: ok"
   else
     echo "$name: FAILED (last lines of $ROOT/envs/$name.log):"; tail -15 "$ROOT/envs/$name.log"
@@ -147,6 +154,10 @@ build_cunusht() {
   "$ROOT/venv-cunusht/bin/python" -c "import cunusht; print('cunusht ok')"
 }
 
+libargs() {  # --libs <the libraries that passed the smoke gate>, once the gate has run
+  [ -f "$OUT/passed.txt" ] && echo "--libs $(cat "$OUT/passed.txt")"
+}
+
 pyargs() {  # --py flavor=python for every environment that built
   local a=""
   [ -f "$ROOT/envs/jax.ok" ] && a+=" --py jax=$ROOT/venv-jax/bin/python"
@@ -187,14 +198,37 @@ for l in open(sys.argv[1]):
     print(f"{r['lib']:20s} {r['kind']:9s} {r['size']:5d} {r['status']:8s} {err if r['status'] == 'ok' else tail}")
 EOF
       ;;
+    gate)
+      # libraries whose smoke cases all passed; cuHPX gets one retry with the opposite (-1)^m
+      stamp "gate"
+      files=("$OUT/smoke.jsonl")
+      if [ -f "$ROOT/envs/cuhpx.ok" ] && ! $HTH gate "$OUT/smoke.jsonl" 2>/dev/null | grep -qw cuhpx; then
+        echo "cuhpx failed the smoke test; retrying with HTH_CUHPX_M_SIGN=0"
+        # shellcheck disable=SC2046
+        HTH_CUHPX_M_SIGN=0 $HTH run --matrix smoke --libs cuhpx --inputs "$INP" \
+          --out "$OUT/smoke_cuhpx_sign0.jsonl" --timeout 900 --budget 1 $(pyargs)
+        if $HTH gate "$OUT/smoke_cuhpx_sign0.jsonl" 2>/dev/null | grep -qw cuhpx; then
+          export HTH_CUHPX_M_SIGN=0; echo "cuhpx passes with HTH_CUHPX_M_SIGN=0"
+          echo 0 > "$OUT/cuhpx_m_sign"
+          files=("$OUT/smoke.jsonl" "$OUT/smoke_cuhpx_sign0.jsonl")
+        fi
+      fi
+      if [ -f "$OUT/cuhpx_m_sign" ]; then
+        # the first (failed) cuhpx run is superseded by the sign-0 run
+        grep -v '"lib": "cuhpx' "$OUT/smoke.jsonl" > "$OUT/smoke_gate.jsonl"
+        files=("$OUT/smoke_gate.jsonl" "$OUT/smoke_cuhpx_sign0.jsonl")
+      fi
+      $HTH gate "${files[@]}" > "$OUT/passed.txt"
+      echo "passed the smoke gate: $(cat "$OUT/passed.txt")" ;;
     gpu)
       stamp "gpu matrix"
+      [ -f "$OUT/cuhpx_m_sign" ] && export HTH_CUHPX_M_SIGN=0
       # shellcheck disable=SC2046
-      $HTH run --matrix gpu --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) ;;
+      $HTH run --matrix gpu --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) $(libargs) ;;
     cpu)
       stamp "cpu matrix"
       # shellcheck disable=SC2046
-      $HTH run --matrix cpu --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) ;;
+      $HTH run --matrix cpu --inputs "$INP" --out "$OUT/results.jsonl" $(pyargs) $(libargs) ;;
     *) echo "unknown phase $phase" ;;
   esac
 done

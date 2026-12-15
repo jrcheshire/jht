@@ -424,8 +424,8 @@ def make_torch_sht(kind, size, inp, variant, lib):
 
 
 # cuHPX's csphase=True coefficients are healpy's times (-1)^m (deneb single-mode test, 2026-12-14);
-# the smoke run checks it against ducc0
-CUHPX_M_SIGN = True
+# the smoke run checks it against ducc0, and HTH_CUHPX_M_SIGN=0 turns the factor off
+CUHPX_M_SIGN = os.environ.get("HTH_CUHPX_M_SIGN", "1") == "1"
 
 
 def make_shtns(kind, size, inp, variant, gpu):
@@ -672,6 +672,31 @@ def cmd_run(args):
                 failed.add((lib, kind))
 
 
+GATE_TOL = 1e-6  # smoke: synthesis / off-grid / Gauss relative error and gradient check
+
+
+def cmd_gate(args):
+    """Print the libraries (ids without variants) whose smoke cases in ``--smoke`` all passed:
+    no failure status, and synthesis-type errors and the gradient check below ``GATE_TOL``
+    (analysis accuracy is a result, not a gate). Reasons for the others go to stderr."""
+    recs = [json.loads(line) for f in args.smoke for line in open(f)]
+    bad, seen = {}, set()
+    for r in recs:
+        name = r["lib"].partition(":")[0]
+        seen.add(name)
+        if r["status"] in ("error", "oom", "timeout"):
+            bad.setdefault(name, f"{r['kind']} {r['size']}: {r['status']} {(r.get('stderr_tail') or [''])[-1][:120]}")
+        elif r["status"] == "ok":
+            e = r.get("err_dir") if r["kind"] == "grad" else (None if r["kind"] == "analysis" else r.get("err_max"))
+            if e is not None and not e < GATE_TOL:
+                bad.setdefault(name, f"{r['kind']} {r['size']}: error {e:.1e}")
+    good = sorted(n for n in seen if n not in bad and any(
+        r["status"] == "ok" and r["lib"].partition(":")[0] == n for r in recs))
+    for n, why in sorted(bad.items()):
+        print(f"gate: {n} excluded ({why})", file=sys.stderr)
+    print(" ".join(good))
+
+
 def _looks_oom(err: str) -> bool:
     err = err.lower()
     return any(s in err for s in ("out of memory", "resource_exhausted", "cudaerrormemoryallocation",
@@ -704,6 +729,9 @@ def main():
     r.add_argument("--timeout", type=float, default=1800.0)
     r.add_argument("--budget", type=float, default=3.0)
     r.set_defaults(fn=cmd_run)
+    g = sub.add_parser("gate")
+    g.add_argument("smoke", nargs="+", help="smoke JSONL files")
+    g.set_defaults(fn=cmd_gate)
     args = ap.parse_args()
     args.fn(args)
 
