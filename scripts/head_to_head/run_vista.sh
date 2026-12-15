@@ -13,15 +13,16 @@
 #
 # envs   builds the environments once into $HTH_ROOT (default $WORK/hth); a finished build is
 #        skipped on later runs, a failed one is logged (envs/<name>.log) and retried next time.
-#          venv-jax      jaxht[cuda12]==0.8.0, s2fft[cuda12], ducc0, healpy
+#          venv-jax      jaxht[cuda12]==0.8.0, s2fft 1.5.0 (rebuilt with CUDA), ducc0, healpy
 #          venv-torch    torch (CUDA wheel); then torch-harmonics at a pinned commit (HEALPix support)
 #          venv-cuhpx    torch, cuHPX at a pinned commit (built with nvcc)
 #          venv-cunusht  cupy, cufinufft, SHTns (GPU), lenspyx, cunuSHT at a pinned commit
 #          toolchain     conda-forge CUDA toolkit (the torch wheel's CUDA version), gcc, cmake, fftw
 # inputs writes the shared ground truth to $HTH_INPUTS (default $SCRATCH/hth/inputs), once.
 # smoke  every library at nside 32 / 64 against the ground truth -> $OUT/smoke.jsonl
-# gate   the libraries whose smoke cases all passed -> $OUT/passed.txt; gpu / cpu run only
-#        those (all libraries if the gate has not run). cuHPX gets one retry with the opposite
+# gate   per library and kind: smoke failures, or errors >= 1e-2 (a convention check; accuracy
+#        is recorded, not gated), exclude it -> $OUT/passed.txt, $OUT/skip.txt; gpu / cpu run
+#        the rest (everything if the gate has not run). cuHPX gets one retry with the opposite
 #        (-1)^m convention before it is excluded.
 # gpu    the GPU matrix -> $OUT/results.jsonl;  cpu  the Grace CPU matrix -> same file
 # Build steps are time-limited (HTH_STEP_TIMEOUT, default 2700 s).
@@ -36,6 +37,7 @@ PIXI=${PIXI:-$HOME/.pixi/bin/pixi}
 PHASES=${*:-envs inputs smoke gate gpu cpu}
 
 TORCH_INDEX=https://download.pytorch.org/whl/cu128
+S2FFT_VERSION=1.5.0
 TH_COMMIT=4a1c0165b      # torch-harmonics main, 2026-12-14 (HEALPix grids, unreleased v1.0.0)
 CUHPX_COMMIT=d354672     # cuHPX main, 2026-11-16
 CUNUSHT_COMMIT=7079a5e   # cunuSHT main, 2024-09-04
@@ -52,7 +54,7 @@ echo "cores $(nproc), memory $(free -g | awk '/Mem/{print $2}') GB"
 # run a build step once, under a time limit: its output goes to envs/<name>.log; success leaves
 # envs/<name>.ok. The step runs in a fresh bash (set -e) holding this script's functions.
 STEP_TIMEOUT=${HTH_STEP_TIMEOUT:-2700}
-export ROOT PIXI PY TORCH_INDEX TH_COMMIT CUHPX_COMMIT CUNUSHT_COMMIT
+export ROOT PIXI PY TORCH_INDEX S2FFT_VERSION TH_COMMIT CUHPX_COMMIT CUNUSHT_COMMIT
 step() {
   local name=$1; shift
   if [ -f "$ROOT/envs/$name.ok" ]; then echo "$name: built"; return 0; fi
@@ -69,7 +71,7 @@ pipi() { local env=$1; shift; uv pip install -q --python "$ROOT/$env/bin/python"
 
 build_jax() {
   venv venv-jax
-  pipi venv-jax "jaxht[cuda12]==0.8.0" "s2fft[cuda12]" ducc0 healpy numpy
+  pipi venv-jax "jaxht[cuda12]==0.8.0" "s2fft==$S2FFT_VERSION" ducc0 healpy numpy
   "$ROOT/venv-jax/bin/python" -c "import jax, jht, s2fft; print(jax.devices(), jht.__version__)"
 }
 
@@ -78,6 +80,19 @@ build_torch() {
   pipi venv-torch --index-url "$TORCH_INDEX" torch
   pipi venv-torch numpy setuptools setuptools-scm wheel
   "$ROOT/venv-torch/bin/python" -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+}
+
+# s2fft's released wheels have no CUDA extension (its cuda12 extra and plugin package exist only
+# on its main branch), so method="jax_cuda" raises MissingCUDASupport; s2fft's documented route
+# is a source build with nvcc and CUDA_HOME
+build_s2fft_cuda() {
+  cuda_env
+  pipi venv-jax --no-binary s2fft --reinstall-package s2fft "s2fft==$S2FFT_VERSION"
+  "$ROOT/venv-jax/bin/python" -c "
+import jax; jax.config.update('jax_enable_x64', True)
+import numpy as np, s2fft
+f = s2fft.inverse(np.zeros((16, 31), complex), 16, nside=8, sampling='healpix', method='jax_cuda', reality=True)
+print('s2fft jax_cuda ok', f.shape)"
 }
 
 # torch-harmonics always compiles small helper extensions, and CUDA ones when torch sees a GPU
@@ -144,6 +159,7 @@ build_cuhpx() {
 
 build_cunusht() {
   cuda_env
+  rm -rf "$ROOT/venv-cunusht"   # a retry starts clean
   venv venv-cunusht 3.11
   local maj; maj=$("$ROOT/cudaroot/bin/nvcc" --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p')
   pipi venv-cunusht numpy "cupy-cuda${maj}x" ducc0 healpy lenspyx jax nanobind \
@@ -158,8 +174,14 @@ build_cunusht() {
   local src=$ROOT/src/cunuSHT
   [ -d "$src" ] || git clone -q https://github.com/Sebastian-Belkner/cunuSHT "$src"
   git -C "$src" checkout -q "$CUNUSHT_COMMIT"
-  pipi venv-cunusht --no-build-isolation "$src/cunusht/c"
-  pipi venv-cunusht --no-build-isolation "$src"
+  # its CUDA module calls find_package(CUDA), a module CMake removed in 3.27 (the toolchain has
+  # CMake 4): build it with an older CMake from the venv
+  pipi venv-cunusht "cmake>=3.18,<3.27"
+  PATH=$ROOT/venv-cunusht/bin:$PATH pipi venv-cunusht --no-build-isolation "$src/cunusht/c"
+  # the Python package: its setup.py needs numpy.distutils (gone in NumPy 2) only to list the
+  # pure-Python packages, so put the source tree on the venv's path instead
+  local sp; sp=$("$ROOT/venv-cunusht/bin/python" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+  echo "$src" > "$sp/cunusht_src.pth"
   "$ROOT/venv-cunusht/bin/python" -c "import shtns, cupy; print('shtns', shtns.sht(31).nlm)"
   "$ROOT/venv-cunusht/bin/python" -c "import cunusht; print('cunusht ok')"
 }
@@ -168,8 +190,8 @@ build_cunusht() {
 ONLY=${HTH_ONLY:-}
 onlyargs() { [ -n "$ONLY" ] && echo "--libs $ONLY"; }
 
-libargs() {  # --libs <the libraries that passed the smoke gate>, once the gate has run
-  [ -f "$OUT/passed.txt" ] && echo "--libs $(cat "$OUT/passed.txt")" && return
+libargs() {  # the libraries that passed the smoke gate and the kinds it excluded
+  [ -f "$OUT/passed.txt" ] && echo "--libs $(cat "$OUT/passed.txt") --skip $(cat "$OUT/skip.txt")" && return
   onlyargs
 }
 
@@ -194,6 +216,7 @@ for phase in $PHASES; do
       step torch build_torch
       step toolchain build_toolchain
       step th build_th
+      step s2fftcuda build_s2fft_cuda
       step cuhpx build_cuhpx
       step cunusht build_cunusht ;;
     inputs)
@@ -235,8 +258,9 @@ EOF
         grep -v '"lib": "cuhpx' "$OUT/smoke.jsonl" > "$OUT/smoke_gate.jsonl"
         files=("$OUT/smoke_gate.jsonl" "$OUT/smoke_cuhpx_sign0.jsonl")
       fi
-      $HTH gate "${files[@]}" > "$OUT/passed.txt"
-      echo "passed the smoke gate: $(cat "$OUT/passed.txt")" ;;
+      $HTH gate "${files[@]}" --skip-out "$OUT/skip.txt" > "$OUT/passed.txt"
+      echo "passed the smoke gate: $(cat "$OUT/passed.txt")"
+      echo "excluded by the gate: $(cat "$OUT/skip.txt")" ;;
     gpu)
       stamp "gpu matrix"
       [ -f "$OUT/cuhpx_m_sign" ] && export HTH_CUHPX_M_SIGN=0

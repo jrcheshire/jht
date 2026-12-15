@@ -112,6 +112,7 @@ def cmd_inputs(args):
         d = os.path.join(args.out, f"n{nside}")
         if os.path.exists(os.path.join(d, "done")):
             print(f"inputs nside {nside}: present", flush=True)
+            _gradref(d, nside, nthreads)
             continue
         os.makedirs(d, exist_ok=True)
         rng = np.random.default_rng(nside)
@@ -136,6 +137,7 @@ def cmd_inputs(args):
             json.dump(meta, f)
         open(os.path.join(d, "done"), "w").close()  # written last: the directory is complete
         print(f"inputs nside {nside} lmax {lmax}: done", flush=True)
+        _gradref(d, nside, nthreads)
 
     for spec in args.offgrid:
         lmax, npts = map(int, spec.split(":"))
@@ -163,6 +165,25 @@ def _ver(dist: str) -> str:
         return version(dist)
     except PackageNotFoundError:
         return "?"
+
+
+def _gradref(d, nside, nthreads):
+    """Add the reference gradient of ``<S a, v>``: ``gref`` = ducc0's adjoint synthesis of ``v``
+    (the imaginary part at m = 0 dropped), and ``gradref.json`` with ``<S gref, v>``, which is
+    positive (no cancellation), so the gradient check along ``gref`` is well conditioned."""
+    if os.path.exists(os.path.join(d, "gradref.json")):
+        return
+    import ducc0
+
+    lmax = 2 * nside - 1
+    info = _ducc_hp(nside)
+    v = np.load(os.path.join(d, "v.npy"))
+    b = ducc0.sht.experimental.adjoint_synthesis(map=v[None], lmax=lmax, spin=0, nthreads=nthreads, **info)[0]
+    b[: lmax + 1] = b[: lmax + 1].real
+    sb = ducc0.sht.experimental.synthesis(alm=b[None], lmax=lmax, spin=0, nthreads=nthreads, **info)[0]
+    np.save(os.path.join(d, "gref.npy"), b)
+    with open(os.path.join(d, "gradref.json"), "w") as f:  # written last
+        json.dump(dict(dir_ref=float(np.dot(sb, v))), f)
 
 
 def load(dirname, *names):
@@ -216,11 +237,15 @@ def make_jht(kind, size, inp, variant, backend):
         f = jax.jit(lambda a: jht.synthesis(a, nside, lmax))
         return Case(lambda: f(alm), _jax_sync, np.asarray, params)
     if kind == "grad":
-        alm, v, d = (jnp.asarray(a) for a in load(inp, "alm", "v", "d"))
+        alm, v = (jnp.asarray(a) for a in load(inp, "alm", "v"))
         synth = jht.synthesis_vjp if variant == "vjp" else jht.synthesis
         g = jax.jit(jax.grad(lambda a: jnp.sum(v * synth(a, nside, lmax))))
-        # JAX's complex gradient is dL/dRe - i dL/dIm: the directional derivative is Re(g d)
-        return Case(lambda: g(alm), _jax_sync, lambda r: float(np.real(np.sum(np.asarray(r) * d))),
+
+        def contract(r):  # JAX's complex gradient is dL/dRe - i dL/dIm: dL[d] = Re(g d)
+            gr = np.asarray(r)
+            return lambda d: float(np.real(np.sum(gr * d)))
+
+        return Case(lambda: g(alm), _jax_sync, contract,
                     dict(params, ad="synthesis_vjp" if variant == "vjp" else "native"))
     if kind == "analysis":
         m = jnp.asarray(load(inp, "map_bl")[0])
@@ -249,11 +274,11 @@ def make_ducc0(kind, size, inp, variant):
         return Case(lambda: ex.synthesis(alm=alm[None], lmax=lmax, spin=0, nthreads=nt, **info)[0],
                     params=params)
     if kind == "grad":  # ducc0 has no autodiff: its hand-written VJP, the adjoint synthesis
-        v, d = load(inp, "v", "d")
+        v = load(inp, "v")[0]
         _, ms = hp_index(lmax)
-        G = np.where(ms == 0, 1.0, 2.0)
+        G = np.where(ms == 0, 1.0, 2.0)  # <S d, v> = Re sum G conj(b) d, b the adjoint of v
         return Case(lambda: ex.adjoint_synthesis(map=v[None], lmax=lmax, spin=0, nthreads=nt, **info)[0],
-                    fetch=lambda b: float(np.sum(G * np.real(d * np.conj(b)))),
+                    fetch=lambda b: (lambda d: float(np.sum(G * np.real(d * np.conj(b))))),
                     params=dict(params, ad="adjoint_synthesis"))
     if kind == "analysis":
         m = load(inp, "map_bl")[0]
@@ -327,13 +352,16 @@ def make_s2fft(kind, size, inp, variant, method):
         f = jax.jit(lambda a: jnp.real(inv(a)))
         return Case(lambda: f(flm), _jax_sync, np.asarray, params)
     if kind == "grad":
-        alm, v, d = load(inp, "alm", "v", "d")
+        alm, v = load(inp, "alm", "v")
         flm = flm_hp_to_2d_fast(jnp.asarray(alm), L)
-        d2 = np.asarray(flm_hp_to_2d_fast(jnp.asarray(d), L))
         vj = jnp.asarray(v)
         g = jax.jit(jax.grad(lambda a: jnp.sum(vj * jnp.real(inv(a)))))
-        return Case(lambda: g(flm), _jax_sync, lambda r: float(np.real(np.sum(np.asarray(r) * d2))),
-                    dict(params, ad="native"))
+
+        def contract(r):  # in s2fft's 2-D layout; JAX's convention: dL[d] = Re(g d)
+            gr = np.asarray(r)
+            return lambda d: float(np.real(np.sum(gr * np.asarray(flm_hp_to_2d_fast(jnp.asarray(d), L)))))
+
+        return Case(lambda: g(flm), _jax_sync, contract, dict(params, ad="native"))
     if kind == "analysis":
         m = jnp.asarray(load(inp, "map_bl")[0])
         it = int(variant or 0)
@@ -405,18 +433,18 @@ def make_torch_sht(kind, size, inp, variant, lib):
                     return isht(a)
 
             return Case(call, sync, _torch_fetch, params)
-        v, d = load(inp, "v", "d")
-        vt = torch.from_numpy(v).to(dev)
-        dl = hp_to_lm(d, L - 1, L, L, m_sign)
+        vt = torch.from_numpy(load(inp, "v")[0]).to(dev)
         a.requires_grad_(True)
 
         def call():
             loss = torch.sum(vt * isht(a))
             return torch.autograd.grad(loss, a)[0]
 
-        # torch's complex gradient is dL/dRe + i dL/dIm: the directional derivative is Re(conj(g) d)
-        return Case(call, sync, lambda r: float(np.real(np.sum(np.conj(_torch_fetch(r)) * dl))),
-                    dict(params, ad="autograd"))
+        def contract(r):  # torch's complex gradient is dL/dRe + i dL/dIm: dL[d] = Re(conj(g) d)
+            gr = np.conj(_torch_fetch(r))
+            return lambda d: float(np.real(np.sum(gr * hp_to_lm(d, L - 1, L, L, m_sign))))
+
+        return Case(call, sync, contract, dict(params, ad="autograd"))
     if kind == "analysis":
         it = int(variant or 0)
         sht = sht_for(nside + 1, it)
@@ -551,10 +579,15 @@ def _errors(kind, got, inp, size):
         e = np.abs(got - ref)
         return dict(err_max=float(e.max() / np.max(np.abs(ref))),
                     err_rms=float(np.sqrt(np.mean(e**2) / np.mean(ref**2))))
-    if kind == "grad":
+    if kind == "grad":  # got: contraction of the gradient with a healpy-packed direction
         with open(os.path.join(inp, "meta.json")) as f:
             ref = json.load(f)["dir_ref"]
-        return dict(err_dir=float(abs(got - ref) / abs(ref)))
+        out = dict(err_dir=float(abs(got(load(inp, "d")[0]) - ref) / abs(ref)))
+        if os.path.exists(os.path.join(inp, "gradref.json")):
+            with open(os.path.join(inp, "gradref.json")) as f:
+                ref = json.load(f)["dir_ref"]
+            out["err_grad"] = float(abs(got(load(inp, "gref")[0]) - ref) / abs(ref))
+        return out
     if kind == "analysis":
         ref = load(inp, "alm_bl")[0]
         e = np.abs(got - ref)
@@ -650,7 +683,7 @@ def cmd_run(args):
     for lib, kind, size, npts in matrix(args.matrix):
         name = lib.partition(":")[0]
         flavor, plat, _ = LIBS[name]
-        if (only and name not in only) or (lib, kind) in failed:
+        if (only and name not in only) or (lib, kind) in failed or f"{name}@{kind}" in args.skip:
             continue
         if flavor not in pys:
             print(f"skip {lib} {kind} {size}: no --py {flavor}=...", flush=True)
@@ -680,29 +713,46 @@ def cmd_run(args):
                 failed.add((lib, kind))
 
 
-GATE_TOL = 1e-6  # smoke: synthesis / off-grid / Gauss relative error and gradient check
+GATE_TOL = 1e-2  # smoke gate: catches convention errors (O(1)), not accuracy (recorded per case)
+
+
+def _gate_error(r):
+    """The error a smoke record is gated on (None: not gated)."""
+    k = r["kind"]
+    if k == "grad":
+        return r.get("err_grad", r.get("err_dir"))
+    if k in ("synth", "offgrid"):
+        return r.get("err_rms")
+    if k == "gauss":
+        return r.get("err_max")
+    return None  # analysis: its accuracy is a result
 
 
 def cmd_gate(args):
-    """Print the libraries (ids without variants) whose smoke cases in ``--smoke`` all passed:
-    no failure status, and synthesis-type errors and the gradient check below ``GATE_TOL``
-    (analysis accuracy is a result, not a gate). Reasons for the others go to stderr."""
+    """Decide, per library (id without variant) and kind, whether the timed matrices run it.
+
+    A (library, kind) fails when a smoke case failed (error, out of memory, timeout) or its
+    gated error is not below ``GATE_TOL``. Prints the libraries with at least one passing
+    kind; ``--skip-out`` gets the failed ``lib@kind`` pairs; reasons go to stderr.
+    """
     recs = [json.loads(line) for f in args.smoke for line in open(f)]
-    bad, seen = {}, set()
+    bad, ok = {}, set()
     for r in recs:
-        name = r["lib"].partition(":")[0]
-        seen.add(name)
+        key = (r["lib"].partition(":")[0], r["kind"])
         if r["status"] in ("error", "oom", "timeout"):
-            bad.setdefault(name, f"{r['kind']} {r['size']}: {r['status']} {(r.get('stderr_tail') or [''])[-1][:120]}")
+            bad.setdefault(key, f"{r['size']}: {r['status']} {(r.get('stderr_tail') or [''])[-1][:120]}")
         elif r["status"] == "ok":
-            e = r.get("err_dir") if r["kind"] == "grad" else (None if r["kind"] == "analysis" else r.get("err_max"))
+            e = _gate_error(r)
             if e is not None and not e < GATE_TOL:
-                bad.setdefault(name, f"{r['kind']} {r['size']}: error {e:.1e}")
-    good = sorted(n for n in seen if n not in bad and any(
-        r["status"] == "ok" and r["lib"].partition(":")[0] == n for r in recs))
-    for n, why in sorted(bad.items()):
-        print(f"gate: {n} excluded ({why})", file=sys.stderr)
-    print(" ".join(good))
+                bad.setdefault(key, f"{r['size']}: error {e:.1e}")
+            else:
+                ok.add(key)
+    for (n, k), why in sorted(bad.items()):
+        print(f"gate: {n} {k} excluded ({why})", file=sys.stderr)
+    if args.skip_out:
+        with open(args.skip_out, "w") as f:
+            f.write(" ".join(f"{n}@{k}" for n, k in sorted(bad)) + "\n")
+    print(" ".join(sorted({n for n, k in ok if (n, k) not in bad})))
 
 
 def _looks_oom(err: str) -> bool:
@@ -734,11 +784,13 @@ def main():
     r.add_argument("--out", required=True)
     r.add_argument("--py", action="append", default=[], help="flavor=python (jax, torch, cuhpx, cunusht)")
     r.add_argument("--libs", nargs="*", help="restrict to these libraries")
+    r.add_argument("--skip", nargs="*", default=[], help="lib@kind pairs not to run")
     r.add_argument("--timeout", type=float, default=1800.0)
     r.add_argument("--budget", type=float, default=3.0)
     r.set_defaults(fn=cmd_run)
     g = sub.add_parser("gate")
     g.add_argument("smoke", nargs="+", help="smoke JSONL files")
+    g.add_argument("--skip-out", help="write the failed lib@kind pairs here")
     g.set_defaults(fn=cmd_gate)
     args = ap.parse_args()
     args.fn(args)
