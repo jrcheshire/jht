@@ -270,8 +270,10 @@ pyargs() {  # --py flavor=python for every environment that built
 }
 
 HTH="$ROOT/venv-jax/bin/python $HERE/hth.py"
-OMP_NUM_THREADS=$(nproc)   # healpy's threads; ducc0 and jht take every core themselves
-export OMP_NUM_THREADS
+# healpy's (OpenMP) and ducc0's thread pools size themselves from these; GNU nproc honours an
+# inherited OMP_NUM_THREADS (TACC sets 1), so count the cores this process may use instead
+NCORES=$("$ROOT/venv-jax/bin/python" -c "import os; print(len(os.sched_getaffinity(0)))")
+export OMP_NUM_THREADS=$NCORES DUCC0_NUM_THREADS=$NCORES
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 for phase in $PHASES; do
@@ -341,7 +343,13 @@ EOF
       stamp "preflight"
       aff=$("$ROOT/venv-jax/bin/python" -c "import os; print(len(os.sched_getaffinity(0)))")
       echo "cores available to this process: $aff of $(grep -c ^processor /proc/cpuinfo)"
-      if [ "$aff" -lt 64 ]; then echo "PREFLIGHT FAILED: only $aff cores"; exit 1; fi
+      if [ "${aff:-0}" -lt 64 ]; then echo "PREFLIGHT FAILED: only ${aff:-?} cores"; exit 1; fi
+      echo "OMP_NUM_THREADS=$OMP_NUM_THREADS DUCC0_NUM_THREADS=$DUCC0_NUM_THREADS"
+      if [ "${OMP_NUM_THREADS:-0}" -lt 64 ]; then echo "PREFLIGHT FAILED: OMP_NUM_THREADS=${OMP_NUM_THREADS:-unset}"; exit 1; fi
+      if ! "$ROOT/venv-jax/bin/python" -c "
+import ducc0; n = ducc0.misc.thread_pool_size(); print('ducc0 thread pool', n); assert n >= 64"; then
+        echo "PREFLIGHT FAILED: ducc0 thread pool"; exit 1
+      fi
       if [ ! -f "$ROOT/envs/jhtnative.ok" ]; then echo "PREFLIGHT FAILED: jht native CPU kernels"; exit 1; fi
       echo "preflight ok" ;;
     redo)

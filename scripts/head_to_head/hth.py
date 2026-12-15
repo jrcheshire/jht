@@ -260,8 +260,10 @@ def make_jht(kind, size, inp, variant, backend):
 def make_ducc0(kind, size, inp, variant):
     import ducc0
 
-    nt = os.cpu_count()
-    params = dict(ducc0=_ver("ducc0"), nthreads=nt)
+    nt = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    # its pool is sized from OMP_NUM_THREADS / DUCC0_NUM_THREADS at import and caps nthreads
+    ducc0.misc.resize_thread_pool(nt)
+    params = dict(ducc0=_ver("ducc0"), nthreads=nt, pool=ducc0.misc.thread_pool_size())
     ex = ducc0.sht.experimental
     if kind == "offgrid":
         alm, loc = load(inp, "alm", "loc")
