@@ -20,7 +20,7 @@
 #          toolchain     conda-forge CUDA toolkit (the torch wheel's CUDA version), gcc, cmake, fftw
 # inputs writes the shared ground truth to $HTH_INPUTS (default $SCRATCH/hth/inputs), once.
 # smoke  every library at nside 32 / 64 against the ground truth -> $OUT/smoke.jsonl
-# gate   per library and kind: smoke failures, or errors >= 1e-2 (a convention check; accuracy
+# gate   per library and kind: smoke failures, or errors >= 0.1 (a convention check; accuracy
 #        is recorded, not gated), exclude it -> $OUT/passed.txt, $OUT/skip.txt; gpu / cpu run
 #        the rest (everything if the gate has not run). cuHPX gets one retry with the opposite
 #        (-1)^m convention before it is excluded.
@@ -223,12 +223,30 @@ libargs() {  # the libraries that passed the smoke gate and the kinds it exclude
   onlyargs
 }
 
+# cufinufft and SHTns's CUDA module were built with the toolchain's gcc 13 and need its newer
+# libstdc++; in a Python process an earlier import loads the system's older one first, and
+# both then fail to load (cufinufft: "not in system path"; SHTns falls back to its CPU module).
+# This launcher puts the toolchain's lib/ first for the cunuSHT environment.
+build_cunusht_launcher() {
+  local tc=$ROOT/toolchain/.pixi/envs/default
+  cat > "$ROOT/py-cunusht" <<EOF
+#!/bin/bash
+export LD_LIBRARY_PATH=$tc/lib:\${LD_LIBRARY_PATH:-}
+exec $ROOT/venv-cunusht/bin/python "\$@"
+EOF
+  chmod +x "$ROOT/py-cunusht"
+  "$ROOT/py-cunusht" -c "
+import shtns, cufinufft, cunusht
+assert shtns._shtns.__name__ == '_shtns_cuda', shtns._shtns.__name__
+print('shtns cuda module, cufinufft and cunusht import')"
+}
+
 pyargs() {  # --py flavor=python for every environment that built
   local a=""
   [ -f "$ROOT/envs/jaxcuda.ok" ] && a+=" --py jax=$ROOT/venv-jax/bin/python"
   [ -f "$ROOT/envs/th.ok" ] && a+=" --py torch=$ROOT/venv-torch/bin/python"
   [ -f "$ROOT/envs/cuhpx.ok" ] && a+=" --py cuhpx=$ROOT/venv-cuhpx/bin/python"
-  [ -f "$ROOT/envs/cunusht.ok" ] && a+=" --py cunusht=$ROOT/venv-cunusht/bin/python"
+  [ -f "$ROOT/envs/cunushtrun.ok" ] && a+=" --py cunusht=$ROOT/py-cunusht"
   echo "$a"
 }
 
@@ -247,7 +265,8 @@ for phase in $PHASES; do
       step th build_th
       step s2fftcuda build_s2fft_cuda
       step cuhpx build_cuhpx
-      step cunusht build_cunusht ;;
+      step cunusht build_cunusht
+      step cunushtrun build_cunusht_launcher ;;
     inputs)
       stamp "inputs"
       $HTH inputs --out "$INP" --nside 32 64 256 512 1024 2048 4096 \

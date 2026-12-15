@@ -471,6 +471,8 @@ def make_shtns(kind, size, inp, variant, gpu):
     lmax = 2 * nside - 1
     if kind != "gauss":
         raise NotImplementedError
+    if gpu and shtns._shtns.__name__ != "_shtns_cuda":  # its wrapper falls back to the CPU module
+        raise RuntimeError(f"shtns loaded {shtns._shtns.__name__}, not its CUDA module")
     sh = shtns.sht(lmax, lmax)  # orthonormal, Condon-Shortley phase, healpy (m-major) packing
     flags = shtns.sht_gauss | shtns.SHT_THETA_CONTIGUOUS | (shtns.SHT_ALLOW_GPU if gpu else 0)
     sh.set_grid(nlat=lmax + 1, nphi=2 * lmax + 2, flags=flags)
@@ -716,7 +718,9 @@ def cmd_run(args):
                 failed.add((lib, kind))
 
 
-GATE_TOL = 1e-2  # smoke gate: catches convention errors (O(1)), not accuracy (recorded per case)
+# smoke gate: catches convention errors (O(1): 0.8-6 measured for cuHPX's wrong (-1)^m), not
+# accuracy, which is recorded per case (cuHPX's own gradient check is ~1e-2)
+GATE_TOL = 0.1
 
 
 def _gate_error(r):
