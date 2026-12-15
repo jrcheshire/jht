@@ -45,7 +45,7 @@ _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128"
             "jht_ring_synth", "jht_ring_adjoint", "jht_ring_geometry",
             "jht_sgrid_synth_f64", "jht_sgrid_synth_c128", "jht_sgrid_adjoint_f64",
             "jht_sgrid_adjoint_c128")
-_ABI = 3  # the kernels' interface version: jht_native_abi() of native/src/cpu_check.cc
+_ABI = 4  # the kernels' interface version: jht_native_abi() of native/src/cpu_check.cc
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages

@@ -116,13 +116,20 @@ def test_fast_synthesis_matches_reference_spin0(nside, lmax):
     assert np.max(np.abs(fast - ref)) / np.max(np.abs(ref)) <= TOL
 
 
-@pytest.mark.parametrize("nside,lmax", REF_CASES)
-def test_fast_synthesis_matches_reference_spin2(nside, lmax):
+# spin s > 0: spin 2 at REF_CASES, one odd-spin case (spin 1) in the fast subset, the rest slow
+SPIN_REF_CASES = [(2, 8, 12), pytest.param(2, 16, 24, marks=pytest.mark.slow), (2, 16, 23),
+                  (1, 8, 12), pytest.param(1, 16, 23, marks=pytest.mark.slow),
+                  pytest.param(3, 8, 12, marks=pytest.mark.slow),
+                  pytest.param(3, 16, 23, marks=pytest.mark.slow)]
+
+
+@pytest.mark.parametrize("spin,nside,lmax", SPIN_REF_CASES)
+def test_fast_synthesis_matches_reference_spin(spin, nside, lmax):
     rng = np.random.default_rng(nside + 1)
-    aE, aB = _rand_alm(lmax, rng, lmin=2), _rand_alm(lmax, rng, lmin=2)
+    aE, aB = _rand_alm(lmax, rng, lmin=spin), _rand_alm(lmax, rng, lmin=spin)
     alm = np.stack([aE, aB])
-    fast = np.asarray(synthesis(alm, nside, lmax, spin=2))
-    ref = np.asarray(synthesis_reference(alm, nside, lmax, spin=2))
+    fast = np.asarray(synthesis(alm, nside, lmax, spin=spin))
+    ref = np.asarray(synthesis_reference(alm, nside, lmax, spin=spin))
     assert np.max(np.abs(fast - ref)) / np.max(np.abs(ref)) <= TOL
 
 
@@ -135,11 +142,11 @@ def test_fast_adjoint_matches_reference_spin0(nside, lmax):
     assert np.max(np.abs(fast - ref)) / np.max(np.abs(ref)) <= TOL
 
 
-@pytest.mark.parametrize("nside,lmax", REF_CASES)
-def test_fast_adjoint_matches_reference_spin2(nside, lmax):
+@pytest.mark.parametrize("spin,nside,lmax", SPIN_REF_CASES)
+def test_fast_adjoint_matches_reference_spin(spin, nside, lmax):
     rng = np.random.default_rng(nside + 3)
     Q, U = rng.standard_normal(12 * nside**2), rng.standard_normal(12 * nside**2)
     maps = np.stack([Q, U])
-    fast = np.asarray(adjoint_synthesis(maps, nside, lmax, spin=2))
-    ref = np.asarray(adjoint_synthesis_reference(maps, nside, lmax, spin=2))
+    fast = np.asarray(adjoint_synthesis(maps, nside, lmax, spin=spin))
+    ref = np.asarray(adjoint_synthesis_reference(maps, nside, lmax, spin=spin))
     assert np.max(np.abs(fast - ref)) / np.max(np.abs(ref)) <= TOL

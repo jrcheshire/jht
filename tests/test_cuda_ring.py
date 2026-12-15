@@ -50,7 +50,7 @@ def _kw(nside, lmax, spin):
 
 
 @pytest.mark.parametrize("nside,lmax", TNR.CASES)
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_ring_stage_matches_jax(nside, lmax, spin):
     F, m = TNR._args(nside, lmax, spin, seed=nside * 100 + lmax)
     ring = _ring_stage(nside, lmax, spin)
@@ -66,7 +66,7 @@ def test_ring_stage_matches_jax(nside, lmax, spin):
 @pytest.mark.parametrize("nside,lmax", [pytest.param(128, 191, marks=pytest.mark.slow),
                                         pytest.param(256, 383, marks=pytest.mark.slow),
                                         pytest.param(256, 768, marks=pytest.mark.slow)])
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_ring_stage_matches_jax_large(nside, lmax, spin):
     F, m = TNR._args(nside, lmax, spin, seed=7)
     ring = _ring_stage(nside, lmax, spin, "looped")
@@ -77,7 +77,7 @@ def test_ring_stage_matches_jax_large(nside, lmax, spin):
 
 @pytest.mark.skipif(not _native.available(), reason="CPU kernels not built")
 @pytest.mark.parametrize("nside,lmax", [(1, 3), (2, 6), (8, 24), (32, 47)])
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_ring_stage_matches_cpu_kernels(nside, lmax, spin):
     F, m = TNR._args(nside, lmax, spin, seed=3)
     kw = _kw(nside, lmax, spin)
@@ -90,7 +90,7 @@ def test_ring_stage_matches_cpu_kernels(nside, lmax, spin):
 
 
 @pytest.mark.parametrize("nside,lmax", TNR.CASES)
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_transpose_identities(nside, lmax, spin):
     F, c = TNR._args(nside, lmax, spin, seed=nside * 100 + lmax + 1)
     d, _ = TNR._args(nside, lmax, spin, seed=nside * 100 + lmax + 2)
@@ -106,7 +106,7 @@ def test_transpose_identities(nside, lmax, spin):
     assert abs(lhs - rhs) <= TNR.ADJ_TOL * jnp.sum(jnp.abs(a * d))
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_batch_repeat_eager(spin):
     nside, lmax = 8, 17
     F, m = TNR._args(nside, lmax, spin, seed=12, batch=(3,))
@@ -134,6 +134,9 @@ def test_cuda_lowering_covers_ring_stage():
     with TNR.backend("auto"):
         assert "jht_ring_pre_synth" in cuda_text(0, a, jht.synthesis)
         assert "jht_ring_pre_synth" in cuda_text(2, jnp.stack([a, a]), jht.synthesis)
+        for s in (1, 3):  # odd spins take the CUDA ring stage too
+            assert "jht_ring_pre_synth" in cuda_text(s, jnp.stack([a, a]), jht.synthesis)
+            assert "jht_ring_pre_adjoint" in cuda_text(s, jnp.stack([m0, m0]), jht.adjoint_synthesis)
         assert "jht_ring_pre_adjoint" in cuda_text(0, m0, jht.adjoint_synthesis)
     with TNR.backend("jax"):
         assert "jht_ring_pre_synth" not in cuda_text(0, a, jht.synthesis)
@@ -149,7 +152,7 @@ def _maps(rng, nside, spin):
 
 
 @pytest.mark.parametrize("nside,lmax", [(16, 23), (32, 47), (64, 95)])
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_transforms_vs_jax_backend(nside, lmax, spin):
     rng = np.random.default_rng(4)
     a, m = _alm(rng, lmax, spin), _maps(rng, nside, spin)
@@ -163,7 +166,7 @@ def test_transforms_vs_jax_backend(nside, lmax, spin):
         assert TNR._rel(got, want) <= CONTRACT_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_derivatives_vs_jax_backend(spin):
     nside, lmax = 16, 23
     rng = np.random.default_rng(6)

@@ -34,25 +34,27 @@ def _ring_to_pixels(Gm, npix_ring: int, lmax: int) -> jax.Array:
     return jnp.real(jnp.fft.ifft(C) * npix_ring)
 
 
-def _spin2_ring_coeffs(aE, aB, x, lmax: int, versine=None):
+def _spin_ring_coeffs(aE, aB, x, spin: int, lmax: int, versine=None):
+    # +s a = -(aE + i aB), -s a = -(-1)^s (aE - i aB)  (docs/conventions.md)
+    sigma = (-1.0) ** spin
     fp, fm = [], []
     for m in range(lmax + 1):
-        lmin = max(m, 2)
-        lp = spin_weighted_lambda(x, m, 2, lmax, versine)
-        lm = spin_weighted_lambda(x, m, -2, lmax, versine)
+        lmin = max(m, spin)
+        lp = spin_weighted_lambda(x, m, spin, lmax, versine)
+        lm = spin_weighted_lambda(x, m, -spin, lmax, versine)
         base = alm_column_base(m, lmax)
         off = lmin - m
         aEc = aE[base + off : base + (lmax - m + 1)]
         aBc = aB[base + off : base + (lmax - m + 1)]
         fp.append(jnp.tensordot(-(aEc + 1j * aBc), lp, axes=([0], [0])))
-        fm.append(jnp.tensordot(-(aEc - 1j * aBc), lm, axes=([0], [0])))
+        fm.append(jnp.tensordot(-sigma * (aEc - 1j * aBc), lm, axes=([0], [0])))
     return jnp.stack(fp), jnp.stack(fm)
 
 
-def _synthesis_spin2(alm, nside: int, lmax: int) -> jax.Array:
+def _synthesis_spin(alm, nside: int, lmax: int, spin: int) -> jax.Array:
     geo = RingInfo(nside)
     x, versine = jnp.asarray(geo.z), geo.versine
-    Fp, Fm = _spin2_ring_coeffs(alm[0], alm[1], x, lmax, versine)
+    Fp, Fm = _spin_ring_coeffs(alm[0], alm[1], x, spin, lmax, versine)
     m_pos = jnp.arange(lmax + 1)
     q_rings, u_rings = [], []
     for r in range(geo.nrings):
@@ -67,7 +69,8 @@ def _synthesis_spin2(alm, nside: int, lmax: int) -> jax.Array:
     return jnp.stack([jnp.concatenate(q_rings), jnp.concatenate(u_rings)])
 
 
-def _adjoint_synthesis_spin2(maps, nside: int, lmax: int) -> jax.Array:
+def _adjoint_synthesis_spin(maps, nside: int, lmax: int, spin: int) -> jax.Array:
+    sigma = (-1.0) ** spin
     geo = RingInfo(nside)
     x, versine = jnp.asarray(geo.z), geo.versine
     m_pos = jnp.arange(lmax + 1)
@@ -84,13 +87,13 @@ def _adjoint_synthesis_spin2(maps, nside: int, lmax: int) -> jax.Array:
     Fmb = jnp.stack(fmb, axis=1)
     aE_blocks, aB_blocks = [], []
     for m in range(lmax + 1):
-        lmin = max(m, 2)
-        lp = spin_weighted_lambda(x, m, 2, lmax, versine)
-        lm = spin_weighted_lambda(x, m, -2, lmax, versine)
-        p2 = jnp.tensordot(lp, Fpb[m], axes=([1], [0]))
-        m2 = jnp.tensordot(lm, Fmb[m], axes=([1], [0]))
-        ae = 0.5 * (-p2 - m2)
-        ab = 0.5 * (1j * p2 - 1j * m2)
+        lmin = max(m, spin)
+        lp = spin_weighted_lambda(x, m, spin, lmax, versine)
+        lm = spin_weighted_lambda(x, m, -spin, lmax, versine)
+        p = jnp.tensordot(lp, Fpb[m], axes=([1], [0]))
+        q = jnp.tensordot(lm, Fmb[m], axes=([1], [0]))
+        ae = 0.5 * (-p - sigma * q)
+        ab = 0.5 * (1j * p - 1j * sigma * q)
         pad = lmin - m
         if pad:
             z = jnp.zeros(pad, dtype=ae.dtype)
@@ -101,11 +104,11 @@ def _adjoint_synthesis_spin2(maps, nside: int, lmax: int) -> jax.Array:
 
 
 def synthesis_reference(alm, nside: int, lmax: int, spin: int = 0) -> jax.Array:
-    """Eager reference for ``S: a_lm -> map`` (spin-0 and spin-2)."""
-    if spin == 2:
-        return _synthesis_spin2(alm, nside, lmax)
+    """Eager reference for ``S: a_lm -> map`` (spin 0, 1, 2 or 3)."""
+    if spin in (1, 2, 3):
+        return _synthesis_spin(alm, nside, lmax, spin)
     if spin != 0:
-        raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
+        raise NotImplementedError(f"spin={spin} unsupported (0, 1, 2, 3)")
     geo = RingInfo(nside)
     x, versine = jnp.asarray(geo.z), geo.versine
     Fm = _ring_coeffs_spin0(alm, x, lmax, versine)
@@ -119,10 +122,10 @@ def synthesis_reference(alm, nside: int, lmax: int, spin: int = 0) -> jax.Array:
 
 def adjoint_synthesis_reference(m, nside: int, lmax: int, spin: int = 0) -> jax.Array:
     """Eager reference for the exact transpose ``S^T = Y^H : map -> a_lm``."""
-    if spin == 2:
-        return _adjoint_synthesis_spin2(m, nside, lmax)
+    if spin in (1, 2, 3):
+        return _adjoint_synthesis_spin(m, nside, lmax, spin)
     if spin != 0:
-        raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
+        raise NotImplementedError(f"spin={spin} unsupported (0, 1, 2, 3)")
     geo = RingInfo(nside)
     x, versine = jnp.asarray(geo.z), geo.versine
     m_pos = jnp.arange(lmax + 1)

@@ -14,7 +14,7 @@ solver options, and how recovery depends on the cut. Gates: [validation.md](vali
 
 A **mask** is a per-pixel array in RING order, `(12·nside²,)`, binary or apodized in
 `[0, 1]`; one mask serves both Q and U. Maps and aₗₘ follow
-[conventions.md](conventions.md). For spin 2, `signal_cl` is `(C_EE, C_BB)`, two
+[conventions.md](conventions.md). For spin s > 0, `signal_cl` is `(C_EE, C_BB)`, two
 `(lmax + 1,)` arrays.
 
 ## The operators
@@ -39,7 +39,7 @@ down-weighted. For noiseless band-limited data it recovers the true aₗₘ wher
 leaves the modes constrained, independent of the weights; at `M = 1` it reduces to the
 full-sky `SᵀWS ≈ I`. Modes supported almost entirely under the cut are near-null directions
 of A and are not recoverable; CG from `x0 = 0` returns the minimum-norm solution in them.
-For spin 2 this includes the E/B ambiguous modes of a cut sky (Bunn et al. 2003). `reg > 0`
+For spin s > 0 this includes the E/B ambiguous modes of a cut sky (Bunn et al. 2003). `reg > 0`
 adds `reg·I` to A (in real-DOF coordinates) and bounds them.
 
 ### `wiener` and `constrained_realization`: a noise model and a signal prior
@@ -94,7 +94,7 @@ operator's block. The diagonal handles the ℓ-dependent signal-to-noise spread;
 block handles the large-scale modes under the cut, which the diagonal mis-scales.
 
 - Building the block costs one operator application per low-ℓ DOF, `(ell_split + 1)²` for
-  spin 0 and `2((ell_split + 1)² − 4)` for spin 2 (2170 at the default 32), plus a dense
+  spin 0 and `2((ell_split + 1)² − s²)` for spin s > 0 (2170 for spin 2 at the default 32), plus a dense
   inverse of that size. `ell_split=None` gives the diagonal alone.
 - Build it once per `(N⁻¹, C_ℓ)` and pass it to every solve with them; it is not
   differentiated.

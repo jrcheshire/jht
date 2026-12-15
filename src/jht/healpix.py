@@ -5,7 +5,8 @@ Conventions (checked against healpy / ducc0; pinned in ``docs/conventions.md``):
 * a_lm: healpy m-major triangular packing, ``idx(l,m) = m*(2*lmax+1-m)//2 + l``,
   only ``m >= 0`` stored, size ``(lmax+1)(lmax+2)/2``.
 * orthonormal Y_lm with the Condon-Shortley phase (``map = sum a_lm Y_lm``).
-* polarization is HEALPix-internal (COSMO) Q/U; no pixel window (healpy
+* spin s > 0 (1, 2 or 3): a_lm are (E, B) and maps the real and imaginary parts (Q, U) of
+  the spin-s field, polarization HEALPix-internal (COSMO); no pixel window (healpy
   ``pixwin=False``).
 
 :func:`synthesis` is ``S: a_lm -> map``. :func:`adjoint_synthesis` is its exact transpose
@@ -77,7 +78,7 @@ def alm_metric_weight(lmax: int) -> np.ndarray:
 
         ``jax.vjp(synthesis)(v) == G * conj(adjoint_synthesis(v))``
 
-    exactly for spin 0; for spin 2 exactly at ``m>0``, the ``m=0`` modes carrying an
+    exactly for spin 0; for spin s > 0 exactly at ``m>0``, the ``m=0`` modes carrying an
     extra E/B-mixing term (``docs/conventions.md``).
     """
     ms = np.concatenate([np.full(lmax + 1 - m, m) for m in range(lmax + 1)])
@@ -203,6 +204,12 @@ def _ring_groups(geo: RingInfo, lmax: int) -> list[_RingGroup]:
 # --------------------------------------------------------------------------- #
 # prepared (cached) transform kernels
 # --------------------------------------------------------------------------- #
+def _check_spin(spin: int) -> None:
+    """Raise ``NotImplementedError`` unless ``spin`` is an on-grid spin (0, 1, 2 or 3)."""
+    if spin not in (0, 1, 2, 3):
+        raise NotImplementedError(f"spin={spin} unsupported (0, 1, 2, 3)")
+
+
 class _Prepared(NamedTuple):
     synth: Callable[..., jax.Array]  # (alm, lam) -> map; lam None = run the recursion
     adj: Callable[..., jax.Array]  # (map, lam) -> alm
@@ -238,8 +245,7 @@ def _prepare(
     # Legendre contraction and the ring stage run the platform's native kernels (CPU or
     # CUDA) where loaded (``jht._native_legendre``, ``jht._native_ring``); other platforms
     # keep the JAX implementation.
-    if spin not in (0, 2):
-        raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
+    _check_spin(spin)
     # cached, so each warning fires once per key, not per call
     if not getattr(jax.config, "jax_enable_x64", True):  # getattr: the attr is dynamic (mypy)
         warnings.warn(
@@ -292,30 +298,33 @@ def _prepare(
 
         return _Prepared(_opaque(synth), _opaque(adj))
 
-    plan_p = build_recursion_plan(x_half, 2, lmax, vers)
-    plan_m = build_recursion_plan(x_half, -2, lmax, vers)
+    plan_p = build_recursion_plan(x_half, spin, lmax, vers)
+    plan_m = build_recursion_plan(x_half, -spin, lmax, vers)
+    # +s a = -(aE + i aB), -s a = -sigma (aE - i aB), sigma = (-1)^s (docs/conventions.md)
+    sigma = float((-1) ** spin)
 
     @jax.jit
-    def synth2(alm2d, lam):  # (2, K) -> (2, npix)
+    def synth_s(alm2d, lam):  # (2, K) -> (2, npix)
         aE = tri_to_dense(alm2d[0])
         aB = tri_to_dense(alm2d[1])
         FpN, FpS, FmN, FmS = synth_ns(
-            plan_p, plan_m, x_half, -(aE + 1j * aB), -(aE - 1j * aB), ell_block, lam, native=native
+            plan_p, plan_m, x_half, -(aE + 1j * aB), -sigma * (aE - 1j * aB), ell_block, lam,
+            native=native,
         )
         return ring_synth(ring, jnp.stack([jnp.stack([FpN, FpS]), jnp.stack([FmN, FmS])]), **rkw)
 
     @jax.jit
-    def adj2(maps2d, lam):  # (2, npix) -> (2, K)
+    def adj_s(maps2d, lam):  # (2, npix) -> (2, K)
         V = ring_adjoint(ring, maps2d, **rkw)  # (2, 2, M, T)
-        p2, m2 = adjoint_ns(
+        p, m = adjoint_ns(
             plan_p, plan_m, x_half, V[0, 0], V[0, 1], V[1, 0], V[1, 1], ell_block, lam,
             native=native,
         )
-        aE = 0.5 * (-p2 - m2)
-        aB = 0.5 * (1j * p2 - 1j * m2)
+        aE = 0.5 * (-p - sigma * m)
+        aB = 0.5 * (1j * p - 1j * sigma * m)
         return jnp.stack([dense_to_tri(aE), dense_to_tri(aB)])
 
-    return _Prepared(_opaque(synth2), _opaque(adj2))
+    return _Prepared(_opaque(synth_s), _opaque(adj_s))
 
 
 # --------------------------------------------------------------------------- #
@@ -332,14 +341,14 @@ def _ring_stage(
 ) -> _RingStage:
     """The JAX ring stage of the on-grid transforms, between half-grid spectra and the map.
 
-    ``synth(F)``: ``F`` is ``(nch, 2, M, T)`` complex (``nch`` = 1 for spin 0, 2 for spin 2
-    with channels +2, -2; ``T = 2*nside`` north rings, equator last), the half-grid
+    ``synth(F)``: ``F`` is ``(nch, 2, M, T)`` complex (``nch`` = 1 for spin 0, 2 for spin
+    s > 0 with channels +s, -s; ``T = 2*nside`` north rings, equator last), the half-grid
     contraction's output: per channel the north and south sums (spin 0: ``F_total``,
     ``F_signed``). The south ring ``4*nside-2-t`` takes ``(-1)^m`` times the south sum of
     ring ``t`` (the equator's south slot is unused). Each ring's spectrum is multiplied by
     ``e^{i m phi0}``, folded into the ring length (``+m`` and the conjugate ``-m`` half,
-    ``m >= 1``; for spin 2 the ``-m`` half is the conjugate of the -2 channel) and inverse
-    FFT'd. Returns the RING-order map: ``(npix,)`` real, or ``(2, npix)`` (Q, U).
+    ``m >= 1``; for spin s > 0 the ``-m`` half is the conjugate of the -s channel) and
+    inverse FFT'd. Returns the RING-order map: ``(npix,)`` real, or ``(2, npix)`` (Q, U).
 
     ``adj(map)``: the adjoint used by :func:`adjoint_synthesis` (forward FFT per ring,
     ``e^{-i m phi0}``, south rings times ``(-1)^m``), returning ``(nch, 2, M, T)`` with a
@@ -428,8 +437,7 @@ def _ring_stage(
 
         return _RingStage(synth, adj)
 
-    if spin != 2:
-        raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
+    _check_spin(spin)
 
     def synth2(F):  # (2, 2, M, T) -> (2, npix)
         phase = phase_table()
@@ -478,7 +486,7 @@ def _ring_stage(
 class LegendreTables:
     """Stored lambda tables for one ``(nside, lmax, spin)``, from :func:`legendre_tables`.
 
-    A pytree: ``lam`` (``(lam,)`` for spin 0, ``(lam_p, lam_m)`` for spin 2, each
+    A pytree: ``lam`` (``(lam,)`` for spin 0, ``(lam_p, lam_m)`` for spin s > 0, each
     ``(nb, K, R, T)`` float64) are its leaves; ``nside``, ``lmax``, ``spin`` and the
     l-block ``ell_block`` (= ``K``) are static metadata.  Pass it to the transforms as
     ``tables=``, and into any ``jit`` / ``lax.scan`` as an argument, never as a
@@ -509,14 +517,13 @@ def legendre_tables_nbytes(
 ) -> int:
     """Device bytes of :func:`legendre_tables` for these arguments.
 
-    ``8 * n_tab * nb * K * R * T`` with ``n_tab`` = 1 (spin 0) or 2 (spin 2),
+    ``8 * n_tab * nb * K * R * T`` with ``n_tab`` = 1 (spin 0) or 2 (spin s > 0),
     ``R = ceil((lmax+1)/2)`` folded rows, ``T = 2*nside`` half-grid colatitudes,
     ``K`` the l-block (``ell_block``, default the current :func:`jht.set_ell_block`
     setting) and ``nb = ceil(S/K)`` blocks over the ``S ~ lmax+2`` folded steps.
     About 2.5 GB per table at ``nside=512, lmax=768``.
     """
-    if spin not in (0, 2):
-        raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
+    _check_spin(spin)
     fold = _fold_np(lmax, spin)
     K = _table_block(nside, lmax, spin, ell_block)
     nb = -(-fold.S // K)
@@ -530,22 +537,22 @@ def _table_builder(nside: int, lmax: int, spin: int, K: int) -> Callable[[], tup
     if spin == 0:
         plan = build_recursion_plan(x_half, 0, lmax, vers)
         return jax.jit(lambda: (lambda_blocks_one(plan, x_half, K),))
-    plan_p = build_recursion_plan(x_half, 2, lmax, vers)
-    plan_m = build_recursion_plan(x_half, -2, lmax, vers)
+    plan_p = build_recursion_plan(x_half, spin, lmax, vers)
+    plan_m = build_recursion_plan(x_half, -spin, lmax, vers)
     return jax.jit(lambda: tuple(lambda_blocks_two(plan_p, plan_m, x_half, K)))
 
 
 def legendre_tables(
     nside: int, lmax: int, spin: int = 0, ell_block: int | str | None = None
 ) -> LegendreTables:
-    """Precompute the Legendre (spin 0) or Wigner-d (spin 2) tables the transforms use.
+    """Precompute the Legendre (spin 0) or Wigner-d (spin s > 0) tables the transforms use.
 
     With ``tables=`` the on-grid transforms (:func:`synthesis`,
     :func:`adjoint_synthesis`, :func:`jht.analysis`) read lambda from these tables
     instead of running the l-recursion on every call: the table holds the values the
     recursion produces, and the contraction is unchanged. Use it when one
     ``(nside, lmax, spin)`` is transformed many times and the memory is available; the
-    size is :func:`legendre_tables_nbytes` (gigabytes from nside 512; spin 2 holds two
+    size is :func:`legendre_tables_nbytes` (gigabytes from nside 512; spin s > 0 holds two
     tables). Only the JAX contraction reads them: the native kernels recompute the
     recursion and warn once that the tables go unused.
 
@@ -554,8 +561,7 @@ def legendre_tables(
     ``K``. Called eagerly the result is a concrete device array; called inside a ``jit``
     it is built in-trace. Pass it into jitted code as an argument.
     """
-    if spin not in (0, 2):
-        raise NotImplementedError(f"spin={spin} unsupported (only 0 and 2)")
+    _check_spin(spin)
     K = _table_block(nside, lmax, spin, ell_block)
     lam = _table_builder(int(nside), int(lmax), int(spin), K)()
     return LegendreTables(tuple(lam), int(nside), int(lmax), int(spin), K)
@@ -632,12 +638,14 @@ def synthesis(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> jax.
     alm : complex array
         healpy-packed coefficients (conventions in the module docstring): shape
         ``(alm_size(lmax),)`` for ``spin=0``, ``(2, alm_size(lmax))`` (E, B) for
-        ``spin=2``. Any other shape raises ``ValueError``.
+        ``spin`` 1, 2 or 3 (modes with ``l < spin`` do not enter). Any other shape raises
+        ``ValueError``.
     nside, lmax : int
         HEALPix resolution and band limit; validated up to ``lmax = 1.5*nside`` (warns
         above it).
     spin : int
-        ``0`` (temperature) or ``2`` (polarization Q/U).
+        ``0`` (a scalar field, e.g. temperature), or ``1``, ``2``, ``3`` (a spin-s field;
+        ``2`` is polarization Q/U). Other values raise ``NotImplementedError``.
     tables : LegendreTables, optional
         Stored tables from :func:`legendre_tables` for this ``(nside, lmax, spin)``;
         read in place of the l-recursion.
@@ -645,7 +653,8 @@ def synthesis(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> jax.
     Returns
     -------
     map : real array, ``(12 nside**2,)`` for ``spin=0`` or ``(2, 12 nside**2)``
-        (Q, U) for ``spin=2``, in RING order.
+        (Q, U: the real and imaginary parts of the spin-s field) for ``spin > 0``, in RING
+        order.
     """
     alm = jnp.asarray(alm)
     expect = (alm_size(lmax),) if spin == 0 else (2, alm_size(lmax))
@@ -672,10 +681,10 @@ def adjoint_synthesis(m, nside: int, lmax: int, spin: int = 0, *, tables=None) -
         adjoint_synthesis(v) == (Npix / 4pi) * healpy.map2alm(v, iter=0)   (no weights)
 
     and ``<S a, v>_map == <a, S^T v>_alm`` in the ``(2 - delta_{m0})``-weighted a_lm inner
-    product (:func:`alm_metric_weight`); the spin-2 adjoint carries the factor 1/2 that
+    product (:func:`alm_metric_weight`); the spin-s adjoint carries the factor 1/2 that
     makes this hold.
 
-    ``m``: real map, ``(npix,)`` for ``spin=0`` or ``(2, npix)`` (Q, U) for ``spin=2``,
+    ``m``: real map, ``(npix,)`` for ``spin=0`` or ``(2, npix)`` (Q, U) for ``spin > 0``,
     RING order, ``npix = 12 nside**2``; any other shape raises ``ValueError``. ``nside``,
     ``lmax``, ``spin``, ``tables``: as in :func:`synthesis`. Returns complex healpy-packed
     a_lm, ``(alm_size(lmax),)`` or ``(2, alm_size(lmax))`` (E, B).

@@ -119,7 +119,7 @@ def _premul(maps, nside: int, mask: np.ndarray, spin: int):
 # --------------------------------------------------------------------------- #
 # M-isometry: T is an isometry  (alm, <.,.>_w)  <->  (x, Euclidean)
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 2, 1])
 def test_isometry_roundtrip(spin):
     """``T^-1 T = I`` on healpy-packed a_lm."""
     lmax = 10
@@ -128,7 +128,7 @@ def test_isometry_roundtrip(spin):
     assert np.max(np.abs(a2 - a)) <= ISO_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 2, 1])
 def test_isometry_preserves_weighted_norm(spin):
     """``||T a||_2^2 == ||a||_w^2`` (the ``(2-delta_{m0})`` norm)."""
     lmax = 10
@@ -193,16 +193,20 @@ def test_pseudo_spin0_vs_healpy(nside, lmax, which):
     assert np.max(np.abs(jht_ps - hp_ps)) <= PSEUDO_TOL * np.max(np.abs(hp_ps))
 
 
-@pytest.mark.parametrize("nside,lmax", [(16, 16), (32, 32)])
-@pytest.mark.parametrize("which", ["binary", "apod"])
-def test_pseudo_spin2_vs_healpy(nside, lmax, which):
+# spin 2 over every case; spin 1 (odd spin) at one
+PSEUDO_SPIN_CASES = [(2, n, lm, w) for (n, lm) in [(16, 16), (32, 32)] for w in ("binary", "apod")] + [
+    (1, 16, 16, "apod")]
+
+
+@pytest.mark.parametrize("spin,nside,lmax,which", PSEUDO_SPIN_CASES)
+def test_pseudo_spin_vs_healpy(spin, nside, lmax, which):
     import healpy as hp
 
     mask = _binary_cap(nside, 0.5) if which == "binary" else _apod_cap(nside, 0.5, 0.4)
-    QU = np.asarray(synthesis(_rand_alm(lmax, 2, 4), nside, lmax, spin=2))
-    QUm = _apply_mask(QU, mask, 2)
-    jht_ps = np.asarray(pseudo_alm(QU, mask, nside, lmax, spin=2, niter=0, use_weights=False))
-    bE, bB = hp.map2alm_spin([QUm[0], QUm[1]], 2, lmax=lmax, mmax=lmax)
+    QU = np.asarray(synthesis(_rand_alm(lmax, spin, 4), nside, lmax, spin=spin))
+    QUm = _apply_mask(QU, mask, spin)
+    jht_ps = np.asarray(pseudo_alm(QU, mask, nside, lmax, spin=spin, niter=0, use_weights=False))
+    bE, bB = hp.map2alm_spin([QUm[0], QUm[1]], spin, lmax=lmax, mmax=lmax)
     scale = max(np.max(np.abs(bE)), np.max(np.abs(bB)))
     assert np.max(np.abs(jht_ps[0] - bE)) <= PSEUDO_TOL * scale
     assert np.max(np.abs(jht_ps[1] - bB)) <= PSEUDO_TOL * scale

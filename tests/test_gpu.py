@@ -57,22 +57,22 @@ def _relerr(a, b):
 
 
 @pytest.mark.parametrize("nside,lmax", [(16, 24), (32, 48)])
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_synthesis_gpu_matches_cpu(nside, lmax, spin):
     cpu, gpu = jax.devices("cpu")[0], _gpu()
     rng = np.random.default_rng(nside + spin)
-    alm = _rand_alm(lmax, rng) if spin == 0 else np.stack([_rand_alm(lmax, rng, 2), _rand_alm(lmax, rng, 2)])
+    alm = _rand_alm(lmax, rng) if spin == 0 else np.stack([_rand_alm(lmax, rng, spin), _rand_alm(lmax, rng, spin)])
     g = _on(gpu, lambda: jht.synthesis(jax.device_put(alm, gpu), nside, lmax, spin))
     c = _on(cpu, lambda: jht.synthesis(jax.device_put(alm, cpu), nside, lmax, spin))
     assert _relerr(g, c) <= TOL
 
 
 @pytest.mark.parametrize("nside,lmax", [(16, 24), (32, 48)])
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_map2alm_gpu_matches_cpu(nside, lmax, spin):
     cpu, gpu = jax.devices("cpu")[0], _gpu()
     rng = np.random.default_rng(nside + spin + 7)
-    alm = _rand_alm(lmax, rng) if spin == 0 else np.stack([_rand_alm(lmax, rng, 2), _rand_alm(lmax, rng, 2)])
+    alm = _rand_alm(lmax, rng) if spin == 0 else np.stack([_rand_alm(lmax, rng, spin), _rand_alm(lmax, rng, spin)])
     _clear()
     m0 = np.asarray(jht.synthesis(alm, nside, lmax, spin))
     g = _on(gpu, lambda: jht.map2alm(jax.device_put(m0, gpu), nside, lmax, spin, niter=3))

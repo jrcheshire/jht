@@ -1,7 +1,7 @@
 [project]
 # Distribution (PyPI) name `jaxht`; the import name is `jht` (PyPI does not accept `jht`).
 name = "jaxht"
-description = "JAX-native spherical harmonic transforms (spin-0/2 on-grid + off-grid NUFFT): GPU-capable, differentiable, and minimal-dependency (pure JAX + numpy)."
+description = "JAX-native spherical harmonic transforms (spins 0-3, on-grid + off-grid NUFFT): GPU-capable, differentiable, and minimal-dependency (pure JAX + numpy)."
 authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 requires-python = ">=3.12"   # jax >= 0.12.1 requires 3.12

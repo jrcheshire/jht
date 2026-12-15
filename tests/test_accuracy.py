@@ -7,7 +7,7 @@ committed a-priori contract is
     weighted + niter=3 round-trip error <= 1e-4
 
 across the nside x lmax x spin matrix (measured ~1e-13; see ``docs/validation.md``).
-Also gated: ring weights beat the unweighted bare estimator, spin 2 reaches the same
+Also gated: ring weights beat the unweighted bare estimator, spins 1-3 reach the same
 deep floor as spin 0, and jht's weighted recovery is no worse than
 ``healpy.map2alm(use_weights=True)``.
 """
@@ -57,6 +57,13 @@ def _roundtrip_err(nside, lmax, spin, niter, use_weights, seed=0) -> float:
     return float(np.max(np.abs(r - a)))
 
 
+# odd spins: the band-ceiling row in the fast subset (spin 1), the rest of the matrix slow
+ODD_SPIN_MATRIX = [(1, 64, 96)] + [
+    pytest.param(s, n, lm, marks=pytest.mark.slow)
+    for s in (1, 3) for (n, lm) in MATRIX if (s, n, lm) != (1, 64, 96)
+]
+
+
 @pytest.mark.parametrize("nside,lmax", MATRIX)
 @pytest.mark.parametrize("spin", [0, 2])
 def test_weighted_iterated_meets_contract(nside, lmax, spin):
@@ -64,8 +71,14 @@ def test_weighted_iterated_meets_contract(nside, lmax, spin):
     assert _roundtrip_err(nside, lmax, spin, niter=3, use_weights=True) <= GATE_A
 
 
+@pytest.mark.parametrize("spin,nside,lmax", ODD_SPIN_MATRIX)
+def test_weighted_iterated_meets_contract_odd_spin(spin, nside, lmax):
+    """The contract at spins 1 and 3."""
+    assert _roundtrip_err(nside, lmax, spin, niter=3, use_weights=True) <= GATE_A
+
+
 @pytest.mark.parametrize("nside,lmax", [(32, 32), (64, 64)])
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 2, pytest.param(1, marks=pytest.mark.slow)])
 def test_weights_beat_unweighted_bare(nside, lmax, spin):
     """Ring weights strictly improve the bare (niter=0) estimator."""
     weighted = _roundtrip_err(nside, lmax, spin, niter=0, use_weights=True)
@@ -74,10 +87,11 @@ def test_weights_beat_unweighted_bare(nside, lmax, spin):
 
 
 @pytest.mark.parametrize("nside,lmax", [(64, 64), (128, 128)])
-def test_spin2_reaches_spin0_floor(nside, lmax):
-    """No spin-2 defect: both spins iterate to the same deep floor (far below 1e-4)."""
+@pytest.mark.parametrize("spin", [2, 1, pytest.param(3, marks=pytest.mark.slow)])
+def test_spin_reaches_spin0_floor(nside, lmax, spin):
+    """No spin-s defect: spin 0 and spin s iterate to the same deep floor (far below 1e-4)."""
     assert _roundtrip_err(nside, lmax, 0, niter=3, use_weights=True) < DEEP_FLOOR
-    assert _roundtrip_err(nside, lmax, 2, niter=3, use_weights=True) < DEEP_FLOOR
+    assert _roundtrip_err(nside, lmax, spin, niter=3, use_weights=True) < DEEP_FLOOR
 
 
 @pytest.mark.parametrize("nside,lmax", [(32, 32), (64, 64)])

@@ -316,7 +316,7 @@ class RecursionPlan(NamedTuple):
 def build_recursion_plan(x, spin: int, lmax: int, versine=None) -> RecursionPlan:
     """Plan for the vectorized all-m recursion at colatitudes ``x = cos(theta)``.
 
-    ``spin``: integer, ``|spin| <= 3`` (on-grid uses 0 and +-2; off-grid also +-1, +-3).
+    ``spin``: integer, ``|spin| <= 3`` (on-grid and off-grid both use 0, +-1, +-2, +-3).
     ``x``: concrete ``(n_theta,)`` array (geometry is static). ``versine``:
     ``(1 - cos theta, 1 + cos theta)`` from the ring geometry, which a grid with rings near
     a pole should pass (:func:`ring_logs`; default: from ``x``).
@@ -811,7 +811,7 @@ def adjoint_contract(plan: RecursionPlan, x, V, ell_block: int | str = "auto") -
 # F_north = sum_l c and F_south = (-1)^m sum_l (-1)^l c. Spin s != 0: the d^{+s} and
 # d^{-s} recursions advance together over the half grid, and each channel's south
 # hemisphere is built from the other spin's column. The on-grid transforms use this for
-# spin 0 / 2, the off-grid harmonic stage (on its reflection-symmetric Clenshaw-Curtis
+# spin 0 .. 3, the off-grid harmonic stage (on its reflection-symmetric Clenshaw-Curtis
 # grid) for spin 0 .. 3.
 # --------------------------------------------------------------------------- #
 def synth_contract_eo(
@@ -920,7 +920,7 @@ def synth_contract_ns(
 
     ``plan_p`` / ``plan_m`` are the ``+s`` / ``-s`` plans over the north-half
     colatitudes ``x``; ``bp_dense`` / ``bm_dense`` the channels' dense ``(M, lmax+1)``
-    coefficients (on-grid spin 2: ``bp = -(aE + i aB)``, ``bm = -(aE - i aB)``).
+    coefficients (on-grid spin s: ``bp = -(aE + i aB)``, ``bm = -(-1)^s (aE - i aB)``).
     Returns ``(Fp_north, Fp_south, Fm_north, Fm_south)``, each ``(M, T)``: the south
     value at the reflection of ring ``t``, built from the *other* spin's recursion
     through ``lambda^s(pi - theta) = (-1)^(l+m) lambda^-s(theta)``, without the

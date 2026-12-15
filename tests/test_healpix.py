@@ -1,7 +1,7 @@
 """HEALPix synthesis and its exact adjoint, against healpy and ducc0.
 
 * geometry vs ``healpy.pix2ang``;
-* ``synthesis`` vs ``healpy`` AND ``ducc0`` (spin-0 and spin-2), <= 1e-10;
+* ``synthesis`` vs ``healpy`` AND ``ducc0`` (spins 0-3), <= 1e-10;
 * ``adjoint_synthesis`` == ``(Npix/4pi) map2alm`` and the inner-product identity
   ``<S a, v>_map == <a, S^T v>_alm`` (with the ``2 - delta_{m0}`` weight), <= 1e-10.
 
@@ -25,6 +25,7 @@ from jht.healpix import (  # noqa: E402
     adjoint_synthesis,
     alm_column_base,
     alm_size,
+    legendre_tables,
     synthesis,
 )
 
@@ -33,7 +34,7 @@ ADJ_TOL = 1e-10
 
 
 def _rand_alm(lmax, rng, lmin=0):
-    """Random healpy-packed alm; m=0 real, l<lmin zeroed (lmin=2 for E/B)."""
+    """Random healpy-packed alm; m=0 real, l<lmin zeroed (lmin=spin for E/B)."""
     a = (rng.standard_normal(alm_size(lmax)) + 1j * rng.standard_normal(alm_size(lmax))) / np.sqrt(
         2
     )
@@ -87,13 +88,26 @@ def test_gate_s_synth_spin0(nside, lmax):
     assert np.max(np.abs(m_jht - m_ducc)) / scale <= S_SYNTH_TOL
 
 
-@pytest.mark.parametrize("nside,lmax", [(64, 96), (128, 150)])
-def test_gate_s_synth_spin2(nside, lmax):
+# Spin 2 is polarization; spins 1 and 3 test the odd-spin sign of the -s channel
+# (docs/conventions.md). One odd spin in the fast subset, the rest slow.
+SPIN_SYNTH_CASES = [
+    (2, 64, 96),
+    (2, 128, 150),
+    (1, 64, 96),
+    pytest.param(1, 128, 150, marks=pytest.mark.slow),
+    pytest.param(3, 64, 96, marks=pytest.mark.slow),
+    pytest.param(3, 128, 150, marks=pytest.mark.slow),
+]
+SPIN_ADJ_CASES = [2, 1, pytest.param(3, marks=pytest.mark.slow)]
+
+
+@pytest.mark.parametrize("spin,nside,lmax", SPIN_SYNTH_CASES)
+def test_gate_s_synth_spin(spin, nside, lmax):
     rng = np.random.default_rng(1)
-    aE, aB = _rand_alm(lmax, rng, lmin=2), _rand_alm(lmax, rng, lmin=2)
-    QU = np.asarray(synthesis(np.stack([aE, aB]), nside, lmax, spin=2))
-    QU_hp = np.asarray(hp.alm2map_spin([aE, aB], nside, 2, lmax, mmax=lmax))
-    QU_ducc = np.asarray(_ducc_synthesis(np.stack([aE, aB]), nside, lmax, 2))
+    aE, aB = _rand_alm(lmax, rng, lmin=spin), _rand_alm(lmax, rng, lmin=spin)
+    QU = np.asarray(synthesis(np.stack([aE, aB]), nside, lmax, spin=spin))
+    QU_hp = np.asarray(hp.alm2map_spin([aE, aB], nside, spin, lmax, mmax=lmax))
+    QU_ducc = np.asarray(_ducc_synthesis(np.stack([aE, aB]), nside, lmax, spin))
     scale = np.max(np.abs(QU_hp))
     assert np.max(np.abs(QU - QU_hp)) / scale <= S_SYNTH_TOL  # (Q,U) parity
     assert np.max(np.abs(QU - QU_ducc)) / scale <= S_SYNTH_TOL
@@ -114,19 +128,20 @@ def test_gate_adj_spin0(nside, lmax):
     assert abs(lhs - rhs) / abs(lhs) <= ADJ_TOL
 
 
+@pytest.mark.parametrize("spin", SPIN_ADJ_CASES)
 @pytest.mark.parametrize("nside,lmax", [(64, 96)])
-def test_gate_adj_spin2(nside, lmax):
+def test_gate_adj_spin(nside, lmax, spin):
     rng = np.random.default_rng(3)
     npix = 12 * nside**2
     Q, U = rng.standard_normal(npix), rng.standard_normal(npix)
-    b = np.asarray(adjoint_synthesis(np.stack([Q, U]), nside, lmax, spin=2))
-    bE, bB = hp.map2alm_spin([Q, U], 2, lmax=lmax, mmax=lmax)
+    b = np.asarray(adjoint_synthesis(np.stack([Q, U]), nside, lmax, spin=spin))
+    bE, bB = hp.map2alm_spin([Q, U], spin, lmax=lmax, mmax=lmax)
     fac = npix / (4 * np.pi)
     assert np.max(np.abs(b[0] - bE * fac)) / np.max(np.abs(bE * fac)) <= ADJ_TOL
     assert np.max(np.abs(b[1] - bB * fac)) / np.max(np.abs(bB * fac)) <= ADJ_TOL
     # inner-product identity (both polarization channels)
-    aE, aB = _rand_alm(lmax, rng, lmin=2), _rand_alm(lmax, rng, lmin=2)
-    QU = np.asarray(synthesis(np.stack([aE, aB]), nside, lmax, spin=2))
+    aE, aB = _rand_alm(lmax, rng, lmin=spin), _rand_alm(lmax, rng, lmin=spin)
+    QU = np.asarray(synthesis(np.stack([aE, aB]), nside, lmax, spin=spin))
     lhs = np.dot(QU[0], Q) + np.dot(QU[1], U)
     w = _alm_weight(lmax)
     rhs = np.sum(w * np.real(np.conj(aE) * b[0])) + np.sum(w * np.real(np.conj(aB) * b[1]))
@@ -149,6 +164,20 @@ def test_input_validation():
         adjoint_synthesis(np.zeros(12 * nside**2 - 1), nside, lmax, spin=0)
     with pytest.raises(ValueError, match="map shape"):
         adjoint_synthesis(np.zeros(12 * nside**2), nside, lmax, spin=2)  # missing (2, npix)
+    with pytest.raises(ValueError, match="alm shape"):
+        synthesis(np.zeros(K, dtype=np.complex128), nside, lmax, spin=1)  # missing (2, K)
+
+
+@pytest.mark.parametrize("spin", [4, -1, -2])
+def test_unsupported_spin_raises(spin):
+    """Only spins 0-3 are on-grid spins; a negative or larger spin raises."""
+    nside, lmax = 4, 6
+    with pytest.raises(NotImplementedError, match="unsupported"):
+        synthesis(np.zeros((2, alm_size(lmax)), dtype=np.complex128), nside, lmax, spin=spin)
+    with pytest.raises(NotImplementedError, match="unsupported"):
+        adjoint_synthesis(np.zeros((2, 12 * nside**2)), nside, lmax, spin=spin)
+    with pytest.raises(NotImplementedError, match="unsupported"):
+        legendre_tables(nside, lmax, spin)
 
 
 def test_band_ceiling_warning():

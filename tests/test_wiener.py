@@ -244,7 +244,7 @@ def test_realdof_adjoint_identity(spin):
 # --------------------------------------------------------------------------- #
 # W-mean: wiener == explicit dense (A_x + D)^-1 b_x
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 2, 1])
 def test_wiener_mean_matches_dense_solve(spin):
     nside, lmax = 8, 8
     mask = _binary_cap(nside, 0.4)
@@ -492,8 +492,8 @@ def test_precond_diagonal_matches_ref(spin):
     assert p.low_idx.shape == (0,) and p.low_inv.shape == (0, 0)
 
 
-@pytest.mark.parametrize("spin", [0, 2])
-@pytest.mark.parametrize("which", ["binary", "apod"])
+@pytest.mark.parametrize("spin,which", [(0, "binary"), (0, "apod"), (2, "binary"), (2, "apod"),
+                                        (1, "binary")])
 def test_precond_low_block_matches_dense(spin, which):
     """The low-l block is the exact inverse of the dense ``(P A P + I)[low, low]``."""
     nside, lmax, ell_split = 8, 8, 4
@@ -503,6 +503,9 @@ def test_precond_low_block_matches_dense(spin, which):
     p = wiener_preconditioner(_cl_jax(cl, spin), nside, lmax, spin, inv_noise=ninv, ell_split=ell_split)
     low = np.flatnonzero(_ell_ref(lmax, spin) <= ell_split)
     assert np.array_equal(np.asarray(p.low_idx), low)
+    # block size as documented: (L+1)^2 for spin 0, 2((L+1)^2 - s^2) for spin s > 0
+    n_low = (ell_split + 1) ** 2 if spin == 0 else 2 * ((ell_split + 1) ** 2 - spin**2)
+    assert low.size == n_low
     M, _ = _dense_whitened(nside, lmax, spin, ninv, cl)
     ref = np.linalg.inv(M[np.ix_(low, low)])
     assert np.max(np.abs(np.asarray(p.low_inv) - ref)) <= OP_TOL * (1.0 + np.max(np.abs(ref)))

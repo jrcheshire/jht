@@ -1,4 +1,4 @@
-"""High-l (l > 1000) synthesis against ducc0 and healpy, spin 0 and 2.
+"""High-l (l > 1000) synthesis against ducc0 and healpy, spins 0-3.
 
 The accuracy matrix (``test_accuracy.py``) and the operator gates (``test_healpix.py``)
 stop at ``lmax = 256`` / ``150``. This file gates the full forward transform (recursion,
@@ -38,7 +38,7 @@ def _ducc_synthesis(alm2d, nside, lmax, spin):
 
 
 def _rand_alm(lmax, rng, lmin=0):
-    """Random healpy-packed alm; m=0 real, l<lmin zeroed (lmin=2 for E/B)."""
+    """Random healpy-packed alm; m=0 real, l<lmin zeroed (lmin=spin for E/B)."""
     a = (rng.standard_normal(alm_size(lmax)) + 1j * rng.standard_normal(alm_size(lmax))) / np.sqrt(2)
     for ell in range(lmax + 1):
         a[ell] = a[ell].real
@@ -51,6 +51,8 @@ def _rand_alm(lmax, rng, lmin=0):
 # (nside, lmax): 1500 = 1.46 nside at nside 1024, inside the l <= 1.5 nside ceiling;
 # 2000 ~ nside at nside 2048, the deep-floor band.
 HIGHL_MATRIX = [(1024, 1500), (2048, 2000)]
+# spin s > 0: spin 2 over the matrix; the odd spins at nside 1024
+SPIN_HIGHL_CASES = [(2, n, lm) for (n, lm) in HIGHL_MATRIX] + [(1, 1024, 1500), (3, 1024, 1500)]
 
 
 @pytest.mark.parametrize("nside,lmax", HIGHL_MATRIX)
@@ -66,14 +68,14 @@ def test_highL_synthesis_spin0(nside, lmax):
     assert np.max(np.abs(m_jht - m_hp)) / scale <= HIGHL_TOL
 
 
-@pytest.mark.parametrize("nside,lmax", HIGHL_MATRIX)
-def test_highL_synthesis_spin2(nside, lmax):
-    """l > 1000 spin-2 (E, B) synthesis matches ducc0 and healpy."""
+@pytest.mark.parametrize("spin,nside,lmax", SPIN_HIGHL_CASES)
+def test_highL_synthesis_spin(spin, nside, lmax):
+    """l > 1000 spin-s (E, B) synthesis matches ducc0 and healpy."""
     rng = np.random.default_rng(1)
-    aE, aB = _rand_alm(lmax, rng, lmin=2), _rand_alm(lmax, rng, lmin=2)
-    QU = np.asarray(synthesis(np.stack([aE, aB]), nside, lmax, spin=2))
-    QU_ducc = np.asarray(_ducc_synthesis(np.stack([aE, aB]), nside, lmax, 2))
-    QU_hp = np.asarray(hp.alm2map_spin([aE, aB], nside, 2, lmax, mmax=lmax))
+    aE, aB = _rand_alm(lmax, rng, lmin=spin), _rand_alm(lmax, rng, lmin=spin)
+    QU = np.asarray(synthesis(np.stack([aE, aB]), nside, lmax, spin=spin))
+    QU_ducc = np.asarray(_ducc_synthesis(np.stack([aE, aB]), nside, lmax, spin))
+    QU_hp = np.asarray(hp.alm2map_spin([aE, aB], nside, spin, lmax, mmax=lmax))
     scale = np.max(np.abs(QU_ducc))
     assert np.max(np.abs(QU - QU_ducc)) / scale <= HIGHL_TOL
     assert np.max(np.abs(QU - QU_hp)) / scale <= HIGHL_TOL

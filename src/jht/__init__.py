@@ -1,7 +1,7 @@
 """jht -- JAX spherical harmonic transforms on the HEALPix RING grid.
 
-Forward and inverse transforms (map <-> a_lm) for spin-0 and spin-2 fields on HEALPix RING
-maps, and synthesis / adjoint at arbitrary points for spin 0-3. GPU-capable and
+Forward and inverse transforms (map <-> a_lm) for fields of spin 0-3 on HEALPix RING maps,
+and synthesis / adjoint at arbitrary points for spin 0-3. GPU-capable and
 differentiable under JAX's native autodiff; runtime dependencies are jax and numpy, with
 optional native CPU and CUDA kernels (:func:`set_backend`). Validated to nside <= 4096 /
 l_max <~ 6000.

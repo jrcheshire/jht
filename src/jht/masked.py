@@ -14,7 +14,7 @@ For a per-pixel sky ``mask`` (RING order, binary or apodized in ``[0, 1]``):
    ``A`` reduces to ``S^T W S ~ I`` as ``M -> 1``.  For noiseless band-limited data
    ``m = S a_true`` it recovers ``a_true`` independently of ``W`` wherever the cut leaves
    the modes constrained.  Near-null modes (supported almost entirely under the cut, e.g.
-   spin-2 E/B ambiguous modes) are not recoverable; CG from ``x0 = 0`` returns the
+   spin-s E/B ambiguous modes) are not recoverable; CG from ``x0 = 0`` returns the
    minimum-norm solution, and an optional Tikhonov ``reg`` stabilizes hard masks.
 
 3. :func:`wiener` and :func:`constrained_realization`: the Wiener filter and posterior
@@ -66,7 +66,7 @@ def _weight_pix(nside: int, spin: int, *, inv_noise=None, mask=None, use_weights
     ``inv_noise`` (the per-pixel inverse-noise variance ``N^-1``, mask folded in: masked
     pixels are 0) takes precedence; otherwise the weight is ``mask * W``, the mask times the
     ring quadrature weight.  ``mask`` / ``inv_noise`` are one ``(Npix,)`` sky array, shared
-    by Q and U; returns ``(Npix,)`` for spin 0, ``(1, Npix)`` for spin 2.  Raises
+    by Q and U; returns ``(Npix,)`` for spin 0, ``(1, Npix)`` for spin > 0.  Raises
     ``ValueError`` when neither is given.
     """
     if inv_noise is not None:
@@ -84,7 +84,7 @@ def _weight_pix(nside: int, spin: int, *, inv_noise=None, mask=None, use_weights
 def pseudo_alm(maps, mask, nside: int, lmax: int, spin: int = 0, niter: int = 3, use_weights: bool = True) -> jax.Array:
     """Masked pseudo-a_lm: ``analysis(M * map)`` (zero-fill).
 
-    ``maps`` is ``(Npix,)`` (spin 0) or ``(2, Npix)`` Q, U (spin 2), ``mask`` ``(Npix,)``;
+    ``maps`` is ``(Npix,)`` (spin 0) or ``(2, Npix)`` Q, U (spin > 0), ``mask`` ``(Npix,)``;
     the other arguments as in :func:`jht.analysis`.  With ``use_weights=False, niter=0``
     this is the uniform pseudo-a_lm ``(4pi/Npix) S^T (M m)`` of healpy / ducc0; with ring
     weights or iterations, the weighted variant.  Biased by mode coupling: a building block
@@ -120,7 +120,7 @@ def _dof_layout(lmax: int, spin: int) -> tuple[np.ndarray, np.ndarray, int, int]
 
 
 def n_dof(lmax: int, spin: int = 0) -> int:
-    """Total length of the real DOF vector ``x`` (both E,B channels for spin 2)."""
+    """Total length of the real DOF vector ``x`` (both E,B channels for spin > 0)."""
     nx = _dof_layout(lmax, spin)[3]
     return nx if spin == 0 else 2 * nx
 
@@ -145,7 +145,7 @@ def alm_to_real(alm, lmax: int, spin: int = 0) -> jax.Array:
     """``T``: healpy-packed a_lm -> real DOF vector ``x`` with ``||x||_2 = ||a||_w``.
 
     ``alm`` is ``(alm_size(lmax),)`` for spin 0 or ``(2, alm_size(lmax))`` (E, B) for
-    spin 2; returns length :func:`n_dof`, the E block then the B block.  The imaginary
+    spin > 0; returns length :func:`n_dof`, the E block then the B block.  The imaginary
     part of ``a_l0`` and the ``l < |spin|`` modes are dropped.
     """
     k_m0, k_mpos, _, _ = _dof_layout(lmax, spin)
@@ -189,7 +189,7 @@ def _prior_sqrt(signal_cl, lmax: int, spin: int) -> jax.Array:
     """x-space prior whitening ``pw = sqrt(Cl)`` per DOF (length :func:`n_dof`).
 
     ``signal_cl`` is the signal power spectrum: ``(lmax+1,)`` for spin 0, or
-    ``(C_EE, C_BB)`` (two ``(lmax+1,)`` arrays) for spin 2; another channel shape raises
+    ``(C_EE, C_BB)`` (two ``(lmax+1,)`` arrays) for spin > 0; another channel shape raises
     ``ValueError``.  ``P = diag(pw)`` is the change of variables ``x = P y`` that turns the
     prior ``C^-1`` into the identity.  Zero-power multipoles get ``pw = 0`` exactly (the
     infinite-prior limit), not a large finite ``1/Cl``, which would corrupt the CG stopping
@@ -369,9 +369,9 @@ def wiener_preconditioner(
 
     Build it eagerly, once, and reuse it for every solve with the same ``inv_noise`` /
     ``mask`` and ``signal_cl``.  The low block costs one application of the Wiener
-    operator per DOF: ``(ell_split+1)^2`` for spin 0, ``2((ell_split+1)^2 - 4)`` for spin 2
-    (2170 at the default 32), plus a dense inverse of that size.  ``ell_split=None`` gives
-    the diagonal alone.  The default is chosen by measurement (``docs/masked.md``).
+    operator per DOF: ``(ell_split+1)^2`` for spin 0, ``2((ell_split+1)^2 - s^2)`` for spin
+    s > 0 (2170 for spin 2 at the default 32), plus a dense inverse of that size.
+    ``ell_split=None`` gives the diagonal alone.  The default is chosen by measurement (``docs/masked.md``).
 
     Parameters mirror :func:`wiener`.  Returns a :class:`WienerPreconditioner`.
     """
@@ -419,7 +419,7 @@ def deconvolve(
 
     Parameters
     ----------
-    maps, mask : the observed map (``(Npix,)`` spin 0, ``(2, Npix)`` spin 2) and the
+    maps, mask : the observed map (``(Npix,)`` spin 0, ``(2, Npix)`` spin > 0) and the
         ``(Npix,)`` sky mask, RING order.  Pixels with ``mask=0`` are ignored; apodized
         ``mask in (0,1)`` are down-weighted.
     max_iter, tol : CG budget and relative residual tolerance.
@@ -431,7 +431,7 @@ def deconvolve(
     return_info : also return a :class:`SolveInfo` (iterations, final relative
         residual), the only way to see that ``max_iter`` was hit unconverged.
 
-    Returns the recovered a_lm (``(K,)`` spin-0, ``(2,K)`` spin-2), or ``(a_lm,
+    Returns the recovered a_lm (``(K,)`` spin 0, ``(2,K)`` spin > 0), or ``(a_lm,
     SolveInfo)`` with ``return_info``.
     """
     w_pix = _weight_pix(nside, spin, mask=mask, use_weights=use_weights)
@@ -479,9 +479,9 @@ def wiener(
 
     Parameters
     ----------
-    maps : the observed map (RING order; ``(Npix,)`` spin 0, ``(2, Npix)`` spin 2).
+    maps : the observed map (RING order; ``(Npix,)`` spin 0, ``(2, Npix)`` spin > 0).
     signal_cl : the signal power spectrum, ``(lmax+1,)`` for spin 0, or ``(C_EE, C_BB)``
-        (two ``(lmax+1,)`` arrays) for spin 2; the convention of :func:`jht.diff.bandpower`
+        (two ``(lmax+1,)`` arrays) for spin > 0; the convention of :func:`jht.diff.bandpower`
         / ``healpy.alm2cl``.
     inv_noise : the per-pixel inverse noise ``N^-1`` (``(Npix,)``, mask folded in).  If
         omitted, the weight is ``mask * W`` (as in :func:`deconvolve`), and ``mask`` is
@@ -498,7 +498,7 @@ def wiener(
     With neither ``precond`` nor ``return_info`` the solve is stock
     :func:`jax.scipy.sparse.linalg.cg`; otherwise it is jht's preconditioned CG under the
     same implicit-gradient rule.  Returns the Wiener-mean a_lm (``(K,)`` spin-0,
-    ``(2,K)`` spin-2), or ``(a_lm, SolveInfo)`` with ``return_info``.
+    ``(2,K)`` spin > 0), or ``(a_lm, SolveInfo)`` with ``return_info``.
     """
     w_pix = _weight_pix(nside, spin, inv_noise=inv_noise, mask=mask, use_weights=use_weights)
     pw = _prior_sqrt(signal_cl, lmax, spin)

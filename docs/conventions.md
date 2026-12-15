@@ -18,8 +18,9 @@ unchanged.
 
 ## Maps
 
-- **On-grid:** HEALPix RING ordering, `(12·nside²,)` for spin 0 and `(2, 12·nside²)` (Q, U)
-  for spin 2. No pixel window is applied (healpy `pixwin=False`).
+- **On-grid:** HEALPix RING ordering, `(12·nside²,)` for spin 0 and `(2, 12·nside²)` for
+  spin > 0 (the real and imaginary parts of the spin-s field, Q and U for spin 2). No pixel
+  window is applied (healpy `pixwin=False`).
 - **Off-grid:** points `loc` of shape `(npts, 2)` with `loc[:, 0] = θ` (colatitude, radians,
   in `[0, π]`) and `loc[:, 1] = φ` (longitude, any finite value, periodic). The field is
   `(npts,)` for spin 0 and `(2, npts)` (the real and imaginary parts of the spin-s field, Q
@@ -39,8 +40,8 @@ unchanged.
 ## Spin fields and polarization
 
 - `(Q ± iU) = Σ ±s a_{ℓm} · ±s Y_{ℓm}`, with `+s a = −(a_E + i a_B)` and
-  `−s a = −(−1)^s (a_E − i a_B)`. The `(−1)^s` matters only for odd spin (the off-grid
-  transforms at spin 1 and 3); it matches ducc0.
+  `−s a = −(−1)^s (a_E − i a_B)`, on the grid and off it. The `(−1)^s` matters only for
+  odd spin; it matches ducc0 and healpy (`alm2map_spin`).
 - Polarization is HEALPix-internal (COSMO), healpy's default. IAU convention is
   `U_IAU = −U_HEALPix`; flipping U is the caller's step.
 - **The m = 0 imaginary part.** For spin > 0, synthesis maps both the real and the imaginary
@@ -70,7 +71,7 @@ Because only m ≥ 0 is stored, the natural aₗₘ inner product weights each m
   jax.vjp(synthesis, a)[1](v)  ==  G ⊙ conj(adjoint_synthesis(v))
   ```
 
-  exactly for spin 0, and for spin 2 at m > 0. At spin-2 m = 0 the cotangent also carries
+  exactly for spin 0, and for spin s > 0 at m > 0. At spin-s m = 0 the cotangent also carries
   the unphysical `Im a_{ℓ0}` direction (`cot_E = b_E − i b_B`, `cot_B = b_B + i b_E`).
   JAX's complex gradient is `∂L/∂Re − i ∂L/∂Im`, so `jax.grad` agrees with finite
   differences.
@@ -93,7 +94,7 @@ standard solvers (`jax.scipy.sparse.linalg.cg`) apply directly. `synthesis_real`
 solvers work in these coordinates.
 
 `jht.bandpower(alm, lmax, spin)` returns `C_ℓ = Σ_m G_m |a_{ℓm}|² / (2ℓ + 1)`, shape
-`(lmax + 1,)` for spin 0 and `(2, lmax + 1)` (EE, BB) for spin 2, as `healpy.alm2cl`.
+`(lmax + 1,)` for spin 0 and `(2, lmax + 1)` (EE, BB) for spin s > 0, as `healpy.alm2cl`.
 
 ## Public API and stability
 

@@ -9,6 +9,7 @@ Source of the inverse tables in ``docs/validation.md``. Run::
     pixi run python scripts/accuracy_sweep.py                          # ladder to nside 256
     pixi run python scripts/accuracy_sweep.py --max 512                # cap nside
     pixi run python scripts/accuracy_sweep.py --ladder 1024:1024,2048:2048
+    pixi run python scripts/accuracy_sweep.py --spins 0,1,2,3          # default: 0,2
 """
 
 from __future__ import annotations
@@ -79,7 +80,9 @@ def main() -> None:
         help="override the (nside,lmax) ladder, e.g. '1024:1024,2048:2048' "
         "(high-nside deep-floor / band-ceiling inverse validation)",
     )
+    ap.add_argument("--spins", default="0,2", help="comma-separated spins, from 0, 1, 2, 3")
     args = ap.parse_args()
+    spins = [int(s) for s in args.spins.split(",")]
 
     ladder = (
         [(int(n), int(lm)) for n, lm in (p.split(":") for p in args.ladder.split(","))]
@@ -96,7 +99,7 @@ def main() -> None:
     print(hdr)
     print("-" * len(hdr))
     for nside, lmax in ladder:
-        for spin in (0, 2):
+        for spin in spins:
             r = sweep_one(nside, lmax, spin)
             hp_col = "       n/a" if np.isnan(r["hp_n3"]) else f"{r['hp_n3']:10.1e}"
             print(

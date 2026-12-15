@@ -3,9 +3,9 @@
 //
 // Synthesis. Each ring of length N takes the folded spectrum
 //   D_k = sum_{m = k mod N} G_m + sum_{m = -k mod N, m >= 1 (or minus_m0)} conj(G'_m),
-// G_m = s_m F_m e^{i m phi0} (F north, or s_m = (-1)^m times the south sum; G' from the -2
-// channel for spin 2, G for spin 0), and its values are z_j = sum_k D_k e^{2 pi i jk/N}
-// (spin 0: map = Re z; spin 2: Q + iU = z). The phase is exact in m: phi0 is 0 or pi/N, and
+// G_m = s_m F_m e^{i m phi0} (F north, or s_m = (-1)^m times the south sum; G' from the -s
+// channel for spin s > 0, G for spin 0), and its values are z_j = sum_k D_k e^{2 pi i jk/N}
+// (spin 0: map = Re z; spin s > 0: Q + iU = z). The phase is exact in m: phi0 is 0 or pi/N, and
 // m = qN + r gives (-1)^q e^{i pi r/N}.
 //   * belt rings (N = 4 nside): one array (B, 2 nside + 1, 4 nside) of D, inverse-FFT'd by XLA;
 //   * polar-cap rings (N = 4i, i < nside, north and south): Bluestein, z_j = c_j (a * h)_j with
@@ -17,7 +17,7 @@
 // writes each pixel.
 //
 // Adjoint (as jht.adjoint_synthesis): W_k = sum_j x_j e^{-2 pi i jk/N} per ring (x = map, or
-// Q + iU), V_m = s_m W_{m mod N} e^{-i m phi0} (spin 2, -2 channel: conj(W_{-m mod N})
+// Q + iU), V_m = s_m W_{m mod N} e^{-i m phi0} (spin s > 0, -s channel: conj(W_{-m mod N})
 // e^{-i m phi0}), zero south slot at the equator. Caps by Bluestein with the conjugate chirps:
 // W_k = conj(c_k) (a * h)_k, a_j = x_j conj(c_j), h_n = c_n. jht_cuda_ring_pre_adjoint writes x
 // (belt), a and h; XLA computes fft(x) and ifft(fft(a) fft(h)); jht_cuda_ring_post_adjoint
@@ -345,7 +345,7 @@ __global__ void post_adj_kernel(Plan pl, int nch, int64_t M, int64_t B,
 ffi::Error check_common(int64_t nside, int64_t lmax, int64_t spin) {
   if (nside < 1) return ffi::Error::InvalidArgument("nside must be >= 1");
   if (lmax < 0) return ffi::Error::InvalidArgument("lmax must be >= 0");
-  if (spin != 0 && spin != 2) return ffi::Error::InvalidArgument("spin must be 0 or 2");
+  if (spin < 0 || spin > 3) return ffi::Error::InvalidArgument("spin must be 0, 1, 2 or 3");
   return ffi::Error::Success();
 }
 
