@@ -41,6 +41,11 @@ ALG_TOL = 1e-12  # a-priori: same values, same contraction order
 # it (warns) with two l-blocks at K = 32.
 CASES = [(8, 11), (16, 24), (16, 31)]
 BLOCKS = [5, "auto"]
+# spins 0 and 2 over every case; spin 1 once in the fast subset; the odd-spin sweep slow
+MATCH_CASES = [(n, lm, s, b) for (n, lm) in CASES for s in (0, 2) for b in BLOCKS] + [(16, 24, 1, 5)] + [
+    pytest.param(n, lm, s, b, marks=pytest.mark.slow)
+    for (n, lm) in CASES for s in (1, 3) for b in BLOCKS if (n, lm, s, b) != (16, 24, 1, 5)
+]
 
 
 @pytest.fixture(autouse=True)
@@ -73,9 +78,7 @@ def _map(rng, nside, spin, n=None):
     return jnp.asarray(rng.standard_normal(shape))
 
 
-@pytest.mark.parametrize("block", BLOCKS)
-@pytest.mark.parametrize("spin", [0, 2])
-@pytest.mark.parametrize("nside,lmax", CASES)
+@pytest.mark.parametrize("nside,lmax,spin,block", MATCH_CASES)
 def test_tables_match_recursion(nside, lmax, spin, block):
     jht.set_ell_block(block)
     rng = np.random.default_rng(7 * nside + lmax + spin)
@@ -111,7 +114,7 @@ def test_tables_under_vmap_unbatched(spin):
     assert _rel(va(Mp, t), ra(Mp)) <= ALG_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 2, 1, pytest.param(3, marks=pytest.mark.slow)])
 def test_tables_gradients(spin):
     nside, lmax = 16, 24
     rng = np.random.default_rng(40 + spin)
@@ -153,7 +156,7 @@ def test_tables_in_scan_body():
     assert _rel(run(A, t), run(A)) <= ALG_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_nbytes_matches_arrays(spin):
     for nside, lmax, block in [(8, 11, "auto"), (16, 31, 5), (16, 24, 3)]:
         t = jht.legendre_tables(nside, lmax, spin, ell_block=block)
@@ -219,4 +222,4 @@ def test_guards():
     with pytest.raises(TypeError):
         jht.synthesis(a, nside, lmax, 0, tables=t.lam)
     with pytest.raises(NotImplementedError):
-        jht.legendre_tables(nside, lmax, 1)
+        jht.legendre_tables(nside, lmax, 4)

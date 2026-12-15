@@ -17,7 +17,7 @@ imported from there), with the CUDA kernels in place of the CPU ones:
 * synthesis: each output element is one thread's sum in a fixed order, so repeated calls, a
   batch against its members alone, and eager against compiled calls agree bitwise. Adjoint:
   ring groups add with atomics in a varying order, so those agree to ``FUSED_TOL``;
-* the transforms built on it (on-grid spin 0 / 2 with their derivatives, the off-grid
+* the transforms built on it (on-grid spin 0 .. 3 with their derivatives, the off-grid
   harmonic stage spin 0 .. 3 and the off-grid transforms) against ``set_backend("jax")``.
 
 The CUDA and CPU kernels share the recursion but build the rescaling product f in a different
@@ -274,7 +274,7 @@ def test_cuda_lowering_covers_the_contraction():
 
 
 @pytest.mark.parametrize("nside,lmax", [(16, 23), (32, 47), (64, 95)])
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_transforms_vs_jax_backend(nside, lmax, spin):
     rng = np.random.default_rng(4)
     a, m = TNL._alm(rng, lmax, spin), TNL._maps(rng, nside, spin)
@@ -288,7 +288,7 @@ def test_transforms_vs_jax_backend(nside, lmax, spin):
         assert TNL._rel(got, want) <= TNL.CONTRACT_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 1, 2, 3])
 def test_derivatives_vs_jax_backend(spin):
     """grad, jvp and a scanned reverse pass, CUDA kernels vs the JAX path."""
     nside, lmax = 16, 23

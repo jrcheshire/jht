@@ -71,7 +71,7 @@ def _rel(x, ref):
 # --------------------------------------------------------------------------- #
 # the wrappers are native AD, numerically
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 2, 1, pytest.param(3, marks=pytest.mark.slow)])
 def test_synthesis_vjp_matches_native(spin):
     rng = np.random.default_rng(100 + spin)
     a, v = _rand_alm(rng, spin), _rand_map(rng, spin)
@@ -81,7 +81,7 @@ def test_synthesis_vjp_matches_native(spin):
     assert _rel(vjp_w(v)[0], vjp_n(v)[0]) <= ALG_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", [0, 2, 1, pytest.param(3, marks=pytest.mark.slow)])
 def test_adjoint_synthesis_vjp_matches_native(spin):
     rng = np.random.default_rng(110 + spin)
     m, c = _rand_map(rng, spin), _rand_alm(rng, spin)

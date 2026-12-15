@@ -16,8 +16,10 @@ that trade memory for speed. Array layouts and inner products are defined in
 | `pixel_weights(nside, use_weights=True)` | | per-pixel quadrature weights `(4π/Npix)(1 + w_i)` that `analysis` uses |
 | `ring_weights(nside)` | | the per-ring deviations `w_i`, `(2·nside,)` over the north rings and equator |
 
-`spin` is 0 (one real map) or 2 (Q, U maps; E, B coefficients). `synthesis` and
-`adjoint_synthesis` check their input's shape and raise `ValueError`. Every transform is jit-compiled, works under `jax.vmap` (one
+`spin` is 0 (one real map) or 1, 2 or 3 (two maps, the real and imaginary parts of the
+spin-s field, Q and U for spin 2; E and B coefficients); any other spin raises
+`NotImplementedError`. `synthesis` and `adjoint_synthesis` check their input's shape and
+raise `ValueError`. Every transform is jit-compiled, works under `jax.vmap` (one
 field per call, batch with `vmap`) and on GPU.
 
 ## Three operators
@@ -59,7 +61,7 @@ All transforms differentiate under JAX's own autodiff (`jax.grad`, `jax.vjp`, `j
   transpose and `jacfwd` equals `jacrev`.
 - **Complex aₗₘ.** Reverse mode returns the Euclidean cotangent of the packed array,
   `G ⊙ conj(adjoint_synthesis(v))` with `G = alm_metric_weight(lmax)`, plus an E/B term at
-  spin-2 m = 0 ([conventions.md](conventions.md#inner-products-and-the-three-on-grid-operators)).
+  m = 0 for spin s > 0 ([conventions.md](conventions.md#inner-products-and-the-three-on-grid-operators)).
   `jax.jacfwd` needs real inputs, as everywhere in JAX: use the real-DOF wrappers for it
   (`jax.jvp` accepts complex aₗₘ).
 - **Reverse-mode memory.** The transforms run their kernels under a save-nothing
@@ -73,7 +75,7 @@ All transforms differentiate under JAX's own autodiff (`jax.grad`, `jax.vjp`, `j
 
 ## Stored Legendre tables
 
-The Legendre (spin 0) or Wigner-d (spin 2) values depend only on the geometry, so a program
+The Legendre (spin 0) or Wigner-d (spin s > 0) values depend only on the geometry, so a program
 that transforms one `(nside, lmax, spin)` many times can compute them once:
 
 ```python
@@ -84,7 +86,7 @@ alm = jht.analysis(m, nside, lmax, spin, tables=tab)  # every pass reads tab
 - `synthesis`, `adjoint_synthesis`, `analysis`, `bare_analysis` and the `*_vjp` wrappers
   take `tables=`; the results equal those without tables (bitwise on one backend).
 - Size: `jht.legendre_tables_nbytes(nside, lmax, spin)`,
-  `8 · n · ⌈S/K⌉·K · ⌈(lmax+1)/2⌉ · 2·nside` bytes with `n` = 1 (spin 0) or 2 (spin 2),
+  `8 · n · ⌈S/K⌉·K · ⌈(lmax+1)/2⌉ · 2·nside` bytes with `n` = 1 (spin 0) or 2 (spin s > 0),
   `S ≈ lmax + 2` folded recursion steps and `K` the ℓ-block
   ([configuration.md](configuration.md#legendre-block-size)): 2.5 GB
   per table at nside 512 / lmax 768, ~150 GB at nside 2048 / lmax 3072. It is an option

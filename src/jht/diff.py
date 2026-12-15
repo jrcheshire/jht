@@ -58,7 +58,7 @@ def synthesis_real(x, nside: int, lmax: int, spin: int = 0) -> jax.Array:
     """``S o T^-1``: real-DOF vector ``x`` -> map.
 
     ``x`` has length :func:`n_dof(lmax, spin) <jht.masked.n_dof>`; returns the map as
-    :func:`jht.synthesis` (``(Npix,)`` for spin 0, ``(2, Npix)`` Q, U for spin 2).
+    :func:`jht.synthesis` (``(Npix,)`` for spin 0, ``(2, Npix)`` Q, U for spin > 0).
     """
     return synthesis(real_to_alm(x, lmax, spin), nside, lmax, spin)
 
@@ -141,7 +141,7 @@ def bandpower(alm, lmax: int, spin: int = 0) -> jax.Array:
 
     The ``(2 - delta_m0)`` fold counts the implied ``m < 0`` half of the ``m >= 0``
     packing, as ``healpy.alm2cl`` does. ``alm`` is ``(alm_size(lmax),)`` for ``spin=0``
-    (returns ``(lmax+1,)``) or ``(2, alm_size(lmax))`` E, B for ``spin=2`` (returns
+    (returns ``(lmax+1,)``) or ``(2, alm_size(lmax))`` E, B for ``spin > 0`` (returns
     ``(2, lmax+1)``: ``C_ell^EE``, ``C_ell^BB``).
     """
     ells = jnp.asarray(_ell_of_idx(lmax))
@@ -166,7 +166,7 @@ def synthesis_vjp(alm, nside: int, lmax: int, spin: int = 0, *, tables=None) -> 
     """:func:`jht.synthesis` with a transpose-pair ``custom_vjp`` (reverse mode only).
 
     Same values as :func:`jht.synthesis`. The VJP is one :func:`jht.adjoint_synthesis`
-    call and equals native AD's cotangent, ``G * conj(S^T v)`` including the spin-2 m=0
+    call and equals native AD's cotangent, ``G * conj(S^T v)`` including the spin-s m=0
     E/B term (``docs/conventions.md``). Native AD through the Legendre recursion keeps one
     ``(lmax+1, lmax+1, 2 nside)`` table per transform for the backward; this keeps none.
     ``jax.jvp`` / ``jacfwd`` raise. A real ``alm`` is cast to complex. ``tables``:
@@ -216,7 +216,8 @@ def _synthesis_vjp_bwd(nside, lmax, spin, tables, v):
     cot = jnp.where(m0, 1.0, 2.0) * jnp.conj(b)  # G * conj(S^T v)
     if spin == 0:
         return (cot, None)
-    # spin-2 m=0: the map depends on Im(a_l0) too, and native AD's cotangent includes it
+    # spin s > 0, m=0: the map depends on Im(a_l0) too (through the +s channel alone, so the
+    # same for every s), and native AD's cotangent includes it
     bE, bB = jnp.real(b[0]), jnp.real(b[1])
     cot_E = jnp.where(m0, bE - 1j * bB, cot[0])
     cot_B = jnp.where(m0, bB + 1j * bE, cot[1])

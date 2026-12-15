@@ -1,19 +1,19 @@
 // Native CPU ring stage of jht's on-grid HEALPix transforms: half-grid spectra <-> RING map.
 //
 // The native counterpart of jht.healpix._ring_stage. Input of the synthesis is the half-grid
-// contraction's output F (B, nch, 2, M, T), complex: per channel (nch = 1 for spin 0; +2, -2
-// for spin 2) the north and south sums of the T = 2 nside north rings (equator last). North
+// contraction's output F (B, nch, 2, M, T), complex: per channel (nch = 1 for spin 0; +s, -s
+// for spin s > 0) the north and south sums of the T = 2 nside north rings (equator last). North
 // ring t (1-based ring t + 1) takes F[.., 0, :, t]; its south mirror (1-based ring
 // 4 nside - 1 - t, t < T - 1) takes (-1)^m F[.., 1, :, t]. Each ring spectrum G_m = F_m e^{i m phi0}
 // is folded into the ring length N (+m at m mod N, and conj(G_m) at -m mod N for m >= 1; for
-// spin 2 the -m half is the conjugate of the -2 channel) and inverse-FFT'd, unnormalized:
+// spin s > 0 the -m half is the conjugate of the -s channel) and inverse-FFT'd, unnormalized:
 //   spin 0: map = Re sum_k D_k e^{2 pi i j k / N}  (a real backward FFT of D's half spectrum);
-//   spin 2: Q + i U = sum_k D_k e^{2 pi i j k / N}.
+//   spin s > 0: Q + i U = sum_k D_k e^{2 pi i j k / N}.
 // minus_m0 = 1 also adds conj(G_0) at k = 0, which makes the synthesis the exact transpose
 // of the adjoint (see jht._native_ring).
 //
 // The adjoint is the one of jht.adjoint_synthesis: forward FFT per ring, V_m = W_{m mod N}
-// e^{-i m phi0} (spin 2, -2 channel: conj(W_{-m mod N}) e^{-i m phi0}), south rings times
+// e^{-i m phi0} (spin s > 0, -s channel: conj(W_{-m mod N}) e^{-i m phi0}), south rings times
 // (-1)^m, output (B, nch, 2, M, T) with a zero south slot at the equator.
 //
 // Every HEALPix ring has phi0 = 0 or pi / N, so with m = q N + r the phase is
@@ -305,7 +305,7 @@ void adjoint_block(const Shape& sh, const double* map, cplx* V, const BlockRings
 ffi::Error check_common(int64_t nside, int64_t lmax, int64_t spin) {
   if (nside < 1) return ffi::Error::InvalidArgument("nside must be >= 1");
   if (lmax < 0) return ffi::Error::InvalidArgument("lmax must be >= 0");
-  if (spin != 0 && spin != 2) return ffi::Error::InvalidArgument("spin must be 0 or 2");
+  if (spin < 0 || spin > 3) return ffi::Error::InvalidArgument("spin must be 0, 1, 2 or 3");
   return ffi::Error::Success();
 }
 

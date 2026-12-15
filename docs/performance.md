@@ -29,6 +29,10 @@ threads on the M4 Max, times vary by up to ~20% between processes (the efficienc
 
 ## On-grid transforms
 
+The tables give spins 0 and 2. Spins 1 and 3 cost what spin 2 costs: on the M4 Max at
+nside 512 / lmax 767, synthesis 13.6–13.8 ms and adjoint 16.1–16.2 ms for spins 1–3 (native
+kernels, all cores), 2.43–2.50 s for both (JAX implementation).
+
 ### Native CPU kernels against ducc0
 
 Milliseconds, same HEALPix geometry and thread count, best of 20 (`scripts/bench_legendre.py

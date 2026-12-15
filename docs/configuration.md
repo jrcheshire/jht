@@ -101,7 +101,7 @@ next transform rebuilds what it needs. It is safe while transforms run in other 
 The JAX Legendre contraction runs the recursion in blocks of `K` steps and contracts each
 block as one matrix product. `jht.set_ell_block(k)` fixes `K`; `"auto"` takes
 `K = clamp(512 MiB / (n_stacks · ⌈(lmax+1)/2⌉ · 2·nside · 8 B), 1, 32)`, which is 32 up to
-beyond nside 512 and smaller above (`n_stacks` = 2 for spin 2). `K` changes only the order
+beyond nside 512 and smaller above (`n_stacks` = 2 for spin s > 0). `K` changes only the order
 of the ℓ-sum, so results agree to rounding for every `K`; larger `K` is faster for batches.
 Stored tables fix their own `K` when built. The native kernels do not use this setting.
 

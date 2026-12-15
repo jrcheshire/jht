@@ -18,23 +18,32 @@ a map and recovered with `analysis`, max absolute error against the input
 (`tests/test_accuracy.py`).
 
 - **Gate:** weighted, `niter=3`, error ≤ 1e-4, at nside 32, 64, 128, 256 with
-  `lmax = nside`, plus nside 64 / lmax 96 (the band limit), spins 0 and 2.
+  `lmax = nside`, plus nside 64 / lmax 96 (the band limit), spins 0 to 3.
 - **Measured:** ~1e-13, as `healpy.map2alm(use_weights=True, iter=3)`.
 
-Measured round trip, `lmax = nside` (`scripts/accuracy_sweep.py`, jaxht 0.1):
+Measured round trip, `lmax = nside` (`scripts/accuracy_sweep.py`; spins 0 and 2 on jaxht
+0.1, spins 1 and 3 on jaxht 0.8):
 
 | nside | spin | unweighted, bare | unweighted, niter=3 | weighted, bare | weighted, niter=3 | healpy, niter=3 |
 |---:|---:|---:|---:|---:|---:|---:|
 | 32 | 0 | 1.7e-2 | 5.0e-7 | 1.2e-3 | 1.1e-12 | 1.6e-12 |
+| 32 | 1 | 7.3e-3 | 2.0e-7 | 7.3e-4 | 5.2e-13 | |
 | 32 | 2 | 8.4e-3 | 2.3e-7 | 1.0e-3 | 5.0e-13 | |
+| 32 | 3 | 1.1e-2 | 2.9e-7 | 7.8e-4 | 5.2e-13 | |
 | 64 | 0 | 8.4e-3 | 2.0e-7 | 3.3e-4 | 2.1e-13 | 3.1e-13 |
+| 64 | 1 | 7.4e-3 | 1.8e-7 | 3.5e-4 | 1.9e-13 | |
 | 64 | 2 | 5.3e-3 | 1.3e-7 | 5.6e-4 | 2.9e-13 | |
+| 64 | 3 | 8.4e-3 | 2.1e-7 | 8.2e-4 | 4.3e-13 | |
 | 128 | 0 | 4.7e-3 | 1.1e-7 | 3.6e-4 | 1.3e-13 | 2.0e-13 |
+| 128 | 1 | 4.6e-3 | 1.1e-7 | 4.6e-4 | 2.2e-13 | |
 | 128 | 2 | 5.1e-3 | 1.2e-7 | 4.2e-4 | 2.7e-13 | |
+| 128 | 3 | 3.8e-3 | 8.9e-8 | 4.4e-4 | 8.0e-14 | |
 | 256 | 0 | 4.2e-3 | 9.8e-8 | 2.3e-4 | 1.0e-13 | 1.7e-13 |
+| 256 | 1 | 1.9e-3 | 3.9e-8 | 2.3e-4 | 1.1e-13 | |
 | 256 | 2 | 1.8e-3 | 4.1e-8 | 2.5e-4 | 8.9e-14 | |
+| 256 | 3 | 3.2e-3 | 7.3e-8 | 2.3e-4 | 6.5e-14 | |
 
-Spin 2 sits at the same floors as spin 0. Single modes do too: a spin-2 mode at ℓ₀ = 8,
+Spins 1 to 3 sit at the same floors as spin 0. Single modes do too: a spin-2 mode at ℓ₀ = 8,
 analyzed bare and unweighted, has the spin-0 error at every m (no excess at m < ℓ₀), and
 iteration drives it to machine precision (`tests/test_floor.py`).
 
@@ -68,14 +77,15 @@ solver.
 | seed constants, spins 0 to ±3, m ≤ 25000 (`tests/test_seeds.py`) | 60-digit decimal arithmetic on exact factorials | 1e-14 absolute | ≤ 4e-16 |
 | seeds at the true colatitude of HEALPix rings, nside 1024–8192, m ≤ 12000: JAX, native CPU, CUDA | 60-digit values | 2e-15·(1 + \|ln seed\|) relative | CPU ≤ 0.23 of the tolerance |
 | `synthesis` of seed-only coefficients, spins 0 and 2, first and last ring, nside 128 | exact values | 1e-13 | within |
-| `synthesis`, spins 0 and 2 (`tests/test_healpix.py`) | healpy and ducc0 | 1e-10 | ≤ 1e-13 |
-| `adjoint_synthesis`, spins 0 and 2 | `⟨S a, v⟩ = ⟨a, Sᵀ v⟩_G`; `(Npix/4π)·healpy.map2alm(iter=0)` | 1e-10 | 1e-16 / 3–4e-14 |
+| `synthesis`, spins 0 to 3 (`tests/test_healpix.py`) | healpy and ducc0 | 1e-10 | ≤ 2e-13 |
+| `adjoint_synthesis`, spins 0 to 3 | `⟨S a, v⟩ = ⟨a, Sᵀ v⟩_G`; `(Npix/4π)·healpy.map2alm(iter=0)` / `map2alm_spin` | 1e-10 | ≤ 1e-15 / 1–4e-14 |
 | looped ring FFTs (`tests/test_azimuth_fft.py`) | unrolled mode; healpy and ducc0 | 1e-12; 1e-10 | FFT rounding |
-| `synthesis` at high ℓ, nside 1024 / lmax 1500 and nside 2048 / lmax 2000, spins 0 and 2 (`tests/test_highL.py`, slow and heavy) | ducc0 and healpy | 1e-10 | see below |
+| `synthesis` at high ℓ, nside 1024 / lmax 1500 and nside 2048 / lmax 2000, spins 0 and 2; nside 1024 / lmax 1500, spins 1 and 3 (`tests/test_highL.py`, slow and heavy) | ducc0 and healpy | 1e-10 | see below; spins 1 / 3 at nside 1024: 1.3e-11 / 1.7e-11 |
 
 Measured beyond the suite, native CPU kernels, lmax = 1.5·nside − 1, whole map against
-ducc0: 3.2e-11 / 4.5e-11 at nside 2048 and 9.9e-11 / 1.9e-10 at nside 4096 (spin 0 / 2).
-The spin-2 excess at nside 4096 sits on the first polar rings, where ducc0's spin ≠ 0 seeds
+ducc0: 3.2e-11 / 4.5e-11 at nside 2048 and 9.9e-11 / 1.9e-10 at nside 4096 (spin 0 / 2);
+5.1e-11 / 4.7e-11 at nside 2048 and 3.0e-10 / 1.5e-10 at nside 4096 (spin 1 / 3).
+The spin ≠ 0 excess at nside 4096 sits on the first polar rings, where ducc0's spin ≠ 0 seeds
 are the less accurate of the two; per-ring table and mechanism in
 [DISCREPANCIES.md](../DISCREPANCIES.md).
 
@@ -153,13 +163,13 @@ Spin 2 at nside 4096 / lmax 4000: 8.9e-12 against ducc0.
 |---|---|---|---|
 | M-isometry | `T⁻¹T = I`, `‖Tx‖² = ‖a‖_G²` | 1e-12 | ~2e-16 |
 | M-operator | `A_x` equals dense `Sᵀ diag(MW) S`; symmetric; PSD | 1e-10 | ~4e-15 |
-| M-pseudo | unweighted `pseudo_alm` equals healpy (spins 0 and 2, binary and apodized) | 1e-10 | ~3e-15 |
+| M-pseudo | unweighted `pseudo_alm` equals healpy (spins 0 and 2, binary and apodized; spin 1, apodized) | 1e-10 | ~3e-15 |
 | M-fsky→1 | `pseudo_alm(·, 1)` equals full-sky `analysis`; `deconvolve(·, 1)` equals the input | 1e-12 / 1e-6 | ~1e-13 |
 | M-deconv | `deconvolve` equals the input; the dense solve; mild cut | 1e-6; 1e-8 | ~1e-13 |
 | W-prior | the prior diagonal equals an independent `diag(1/C_ℓ)` | 1e-12 | exact |
 | W-operator | `A_x + D` equals the dense operator; symmetric; positive definite | 1e-10 | ~5e-16 |
 | W-adjoint | `T Sᵀ` is the Euclidean transpose of `S T⁻¹` | 1e-10 | ~1e-15 |
-| W-mean | `wiener` equals the dense `(A_x + D)⁻¹ b_x` (spins 0 and 2) | 1e-8 | ~1e-12 |
+| W-mean | `wiener` equals the dense `(A_x + D)⁻¹ b_x` (spins 0, 1 and 2) | 1e-8 | ~1e-12 |
 | W-limits | `wiener(C_ℓ → ∞)` equals `deconvolve(reg=0)`; `wiener(C_ℓ = 1/reg)` equals `deconvolve(reg)` | 1e-7 / 1e-8 | ~1e-13 / exact |
 | W-CR | sample mean and covariance of `constrained_realization` equal the posterior (Monte Carlo) | 4σ of the sampling distribution | within |
 | W-grad | `jax.grad(wiener)` in `C_ℓ` and the data: finite, matches finite differences, jit-clean | 1e-2 | within |

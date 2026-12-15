@@ -31,9 +31,9 @@ _TARGETS = (("jht_cuda_legendre_lambda", "jht_legendre_lambda"),
             ("jht_cuda_ring_post_adjoint", "jht_ring_post_adjoint"))
 # (primitive kind, spin) pairs the kernels implement
 _COVERED = frozenset({(k, s) for k in ("legendre_synth", "legendre_adjoint") for s in range(4)}
-                     | {(k, s) for k in ("ring_synth", "ring_adjoint") for s in (0, 2)})
+                     | {(k, s) for k in ("ring_synth", "ring_adjoint") for s in range(4)})
 
-_ABI = 2  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
+_ABI = 3  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
 _state: dict[str, bool] = {}
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
 

@@ -4,9 +4,9 @@ Guidance for Claude Code when working in this repository.
 
 ## What jht is
 
-JAX-native spherical harmonic transforms for **spin-0 and spin-2** fields on the
-**HEALPix RING** grid: GPU-capable, fully differentiable, JAX + NumPy at runtime (no
-third-party SHT library). Optional native CPU kernels (`native/`, XLA FFI) replace the
+JAX-native spherical harmonic transforms for fields of **spin 0–3** on the **HEALPix
+RING** grid and at arbitrary pointings: GPU-capable, fully differentiable, JAX + NumPy at
+runtime (no third-party SHT library). Optional native CPU kernels (`native/`, XLA FFI) replace the
 Legendre contraction, the on-grid ring stage and the off-grid stencil step on CPU, and
 optional native CUDA kernels (`native/cuda/`) the Legendre contraction and the on-grid ring
 stage on NVIDIA GPUs; everything works without them. Validated to nside ≤ 4096 /
@@ -31,7 +31,7 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `_backend.py` | `set_backend` / `get_backend`: JAX or native kernels (each platform its own: CPU, CUDA), decided at trace time |
 | `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread (periodic or theta-windowed grid): FFI primitives with derivative, transpose and batching rules; kernel polynomial fits; loads and registers every FFI target |
 | `_native_grid.py`, `native/src/sphere_grid.cc` | native off-grid grid stage: Legendre output <-> oversampled grid (north / south assembly, theta and phi passes, pocketfft) and its transpose; real-linear primitives whose non-CPU lowering is `offgrid._legs_to_grid_jax` / `_grid_to_legs_jax` |
-| `_native_legendre.py`, `native/src/legendre.cc`, `legendre_kernels.inc` | native half-grid Legendre / Wigner-d contraction (on-grid spin 0/2, off-grid harmonic stage spin 0–3); dispatch via `platform_dependent`; the `.inc` holds the vector-width-dependent kernels, compiled once per width (AVX-512: 8 doubles for spin s and the fused spin-0 synthesis, 4 for the rest of spin 0); a ready block runs fused (recursion + contraction in registers) for one map where measured faster per ISA (`kFusedByDefault` in legendre.cc), else buffered (`JHT_NATIVE_LEGENDRE_KERNEL=fused\|buffered` forces one) |
+| `_native_legendre.py`, `native/src/legendre.cc`, `legendre_kernels.inc` | native half-grid Legendre / Wigner-d contraction (spin 0–3, on-grid and the off-grid harmonic stage); dispatch via `platform_dependent`; the `.inc` holds the vector-width-dependent kernels, compiled once per width (AVX-512: 8 doubles for spin s and the fused spin-0 synthesis, 4 for the rest of spin 0); a ready block runs fused (recursion + contraction in registers) for one map where measured faster per ISA (`kFusedByDefault` in legendre.cc), else buffered (`JHT_NATIVE_LEGENDRE_KERNEL=fused\|buffered` forces one) |
 | `_native_ring.py`, `native/src/ring.cc` | native on-grid ring stage (assembly, exact phase, m-fold, per-ring FFTs); real-linear primitives whose non-CPU lowering is `healpix._ring_stage` |
 | `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` and `sphere_grid.cc` |
 | `_native_cuda.py` | loads the CUDA library (`$JHT_NATIVE_CUDA_LIB`, package `jht_native_cuda`, or `native/build/`) when JAX has a CUDA backend and the driver supports its CUDA major; registers its Legendre handlers under the CPU targets' names for platform CUDA and the ring stage's pre / post kernels under their own; `covers(kind, spin)` gates the primitives' CUDA lowerings |
@@ -51,8 +51,9 @@ kernels), `docs/performance.md` (every timing, with its machine and script),
 ## Conventions (pinned in `docs/conventions.md`)
 
 - aₗₘ: healpy m-major triangular packing, complex, m ≥ 0; orthonormal Yₗₘ with the
-  Condon–Shortley phase. Spin 2 is `(2, K)` (E, B) and maps are `(2, Npix)` (Q, U),
-  HEALPix-internal (COSMO) polarization.
+  Condon–Shortley phase. Spin s > 0 is `(2, K)` (E, B) and maps are `(2, Npix)` (Q, U),
+  HEALPix-internal (COSMO) polarization; the −s channel carries `(−1)^s`
+  (`−s a = −(−1)^s (a_E − i a_B)`), as ducc0 and healpy.
 - `adjoint_synthesis` is the exact transpose in the `(2 − δ_m0)`-weighted aₗₘ inner
   product, not the Euclidean one. The real-DOF isometry (`alm_to_real` /
   `real_to_alm`) makes operators real-symmetric in plain Euclidean form; use it for
@@ -75,7 +76,7 @@ kernels), `docs/performance.md` (every timing, with its machine and script),
   recorded in `docs/validation.md`.
 - Tolerances are not relaxed to make a test pass. Find the mechanism first; log any
   residual numeric mismatch in `DISCREPANCIES.md`.
-- Gate spin-2 analysis per (ℓ, m) below the ℓ ≤ 1.5·nside band-limit ceiling, so
+- Gate spin-s analysis per (ℓ, m) below the ℓ ≤ 1.5·nside band-limit ceiling, so
   recursion, quadrature and ceiling errors stay separate.
 - Iterative solvers are gated against a dense oracle at small nside.
 

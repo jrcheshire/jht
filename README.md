@@ -1,8 +1,7 @@
 # jht — JAX harmonic transforms
 
-jht computes spherical harmonic transforms in JAX: spin-0 and spin-2 transforms between
-aₗₘ and HEALPix RING maps, and synthesis and its transpose at arbitrary points on the sphere
-for spins 0–3. The transforms are differentiable under JAX's own autodiff (including with
+jht computes spherical harmonic transforms in JAX for spins 0–3: transforms between aₗₘ and
+HEALPix RING maps, and synthesis and its transpose at arbitrary points on the sphere. The transforms are differentiable under JAX's own autodiff (including with
 respect to the points), run on CPU and GPU, and depend only on `jax` and `numpy`. Optional
 native kernels for CPU and NVIDIA GPUs make them faster without changing results beyond
 rounding.
@@ -70,7 +69,7 @@ f   = jht.synthesis_general(alm, loc, lmax=lmax)       # aₗₘ -> field at the
 
 ## Scope
 
-Spin 0 and 2 on HEALPix RING maps; off-grid spins 0–3. HEALPix has no sampling theorem, so
+Spins 0–3, on HEALPix RING maps and off-grid. HEALPix has no sampling theorem, so
 any HEALPix analysis is approximate; jht's iterated analysis reaches machine precision on
 band-limited maps. It is not a drop-in replacement for a purity-critical (~1e-4) production
 transform. Arbitrary spin and other pixelizations are out of scope.

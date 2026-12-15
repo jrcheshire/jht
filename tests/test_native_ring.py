@@ -45,6 +45,10 @@ ADJ_TOL = 1e-14
 # rings ((2, 9), (3, 13)); an nside that is not a power of two ((3, 8), (3, 13))
 CASES = [(1, 1), (1, 3), (2, 1), (2, 5), (2, 6), (2, 9), (3, 8), (3, 13), (4, 2), (4, 9),
          (4, 12), (8, 4), (8, 17), (8, 24), (32, 47), (32, 96)]
+# The ring stage's arithmetic is the same for every spin s > 0 (two channels, +s and -s):
+# the CASES sweeps run spins 1 and 3 slow; the single-geometry tests run spin 1 fast.
+SWEEP_SPINS = [0, 2, pytest.param(1, marks=pytest.mark.slow), pytest.param(3, marks=pytest.mark.slow)]
+SPINS = [0, 2, 1, pytest.param(3, marks=pytest.mark.slow)]
 
 
 @contextlib.contextmanager
@@ -86,7 +90,7 @@ def test_geometry_matches_ringinfo(nside):
 
 
 @pytest.mark.parametrize("nside,lmax", CASES)
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", SWEEP_SPINS)
 def test_ring_stage_matches_jax(nside, lmax, spin):
     from jht import _native_ring as NR
 
@@ -100,7 +104,7 @@ def test_ring_stage_matches_jax(nside, lmax, spin):
                 NR._synth_jax(F, minus_m0=True, **kw)) <= RING_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", SPINS)
 def test_fallback_lowering_matches_native(spin):
     """The cuda/rocm/tpu lowering (JAX ring stage) on a batch, against the native kernels."""
     from jht import _native_ring as NR
@@ -117,7 +121,7 @@ def test_fallback_lowering_matches_native(spin):
 
 
 @pytest.mark.parametrize("nside,lmax", CASES)
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", SWEEP_SPINS)
 def test_transpose_identities(nside, lmax, spin):
     from jht import _native_ring as NR
 
@@ -135,7 +139,7 @@ def test_transpose_identities(nside, lmax, spin):
     assert abs(lhs - rhs) <= ADJ_TOL * jnp.sum(jnp.abs(a * d))
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", SPINS)
 def test_batch_and_repeat_bitwise(spin):
     from jht import _native_ring as NR
 
@@ -187,7 +191,7 @@ def test_thread_count_bitwise(tmp_path):
         np.testing.assert_array_equal(res["1"][k], res[None][k])
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", SPINS)
 def test_transposes_of_transforms_native_vs_jax(spin):
     """The transposes of synthesis and of adjoint_synthesis (the adjoint's transpose runs the
     synthesis kernel with minus_m0), through ``jax.vjp``, native vs JAX. (``jax.vjp``, not
@@ -209,7 +213,7 @@ def test_transposes_of_transforms_native_vs_jax(spin):
         assert _rel(got, want) <= RING_TOL
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", SPINS)
 def test_native_ignores_fft_mode_bitwise(spin):
     nside, lmax = 16, 23
     rng = np.random.default_rng(15)
@@ -257,7 +261,7 @@ def test_cpu_program_does_not_trace_the_jax_ring_stage():
     assert "jht_native_ring" in text and " fft[" not in text  # the FFT op, not fft_mode=...
 
 
-@pytest.mark.parametrize("spin", [0, 2])
+@pytest.mark.parametrize("spin", SPINS)
 def test_adjoint_takes_any_real_map_dtype(spin):
     """A float32 or integer map goes through the native ring stage as float64, as under JAX."""
     nside, lmax = 4, 6

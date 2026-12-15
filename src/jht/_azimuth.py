@@ -241,14 +241,14 @@ def _bluestein_scan(
 
 
 # --------------------------------------------------------------------------- #
-# cap synthesis / adjoint (spin 0 and 2 unified via +2 / -2 channels)
+# cap synthesis / adjoint (spin 0 and s > 0 unified via +s / -s channels)
 # --------------------------------------------------------------------------- #
 def cap_synth(plan: CapPlan, Fp: jax.Array, Fm: jax.Array) -> jax.Array:
     """Cap contribution to ``synthesis``. ``Fp, Fm`` are ``(M, nrings)`` spectra, already
     multiplied by the azimuth phase; spin 0 passes ``Fp == Fm == G``.
 
     Returns the complex ring samples ``qu`` of the cap pixels, ``(npix_cap,)`` in
-    assembly-buffer order: spin 0 takes the real part, spin 2 splits ``Re`` / ``Im``.
+    assembly-buffer order: spin 0 takes the real part, spin s > 0 splits ``Re`` / ``Im``.
     """
     M, n_out = plan.M, plan.n_out
     m_nonzero = np.arange(M) > 0  # channel B (the -m half) excludes m=0

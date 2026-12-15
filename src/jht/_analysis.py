@@ -37,7 +37,7 @@ def _wvec(nside: int, spin: int, use_weights: bool) -> np.ndarray:
     when read from a later trace.
     """
     wv = pixel_weights(nside, use_weights)
-    return wv if spin == 0 else wv[None, :]  # (Npix,) for spin 0, (1, Npix) for spin 2
+    return wv if spin == 0 else wv[None, :]  # (Npix,) for spin 0, (1, Npix) for spin > 0
 
 
 def bare_analysis(
@@ -46,7 +46,7 @@ def bare_analysis(
     """Bare (non-iterated) estimator ``A0 = S^T W``: quadrature-weighted adjoint synthesis.
 
     ``maps``: real, ``(12 nside**2,)`` for ``spin=0`` or ``(2, 12 nside**2)`` (Q, U) for
-    ``spin=2``, RING order. ``use_weights``: ring weights
+    ``spin`` 1, 2 or 3, RING order. ``use_weights``: ring weights
     (:func:`jht.weights.pixel_weights`) if True, uniform ``4pi/Npix`` if False.
     ``tables``: optional :func:`jht.legendre_tables` for ``(nside, lmax, spin)``.
     Returns healpy-packed complex a_lm, ``(alm_size(lmax),)`` or ``(2, alm_size(lmax))``

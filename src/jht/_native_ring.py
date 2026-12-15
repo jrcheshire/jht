@@ -12,12 +12,12 @@ traced only when lowering for those platforms, so a CPU program does not pay its
 Python trace.
 
 Two primitives carry the kernels. ``synth_p``: spectra ``(*batch, nch, 2, M, T)`` complex ->
-map ``(*batch, npix)`` (spin 0) or ``(*batch, 2, npix)`` (spin 2); ``adj_p``: map -> spectra.
+map ``(*batch, npix)`` (spin 0) or ``(*batch, 2, npix)`` (spin s > 0); ``adj_p``: map -> spectra.
 Both are real-linear (they conjugate the ``-m`` half and take real parts), so their transposes
 in JAX's pairing ``Re sum x y`` are not each other:
 
 * ``transpose(synth)(c) = D * conj(adj(c))``, ``D`` a static per-(channel, m) weight: spin 0
-  ``2 - delta_m0``, spin 2 ``1`` (+2 channel) and ``[m >= 1]`` (-2 channel);
+  ``2 - delta_m0``, spin s > 0 ``1`` (+s channel) and ``[m >= 1]`` (-s channel);
 * ``transpose(adj)(d) = synth(conj(d))`` with the ``m = 0`` term of the ``-m`` half included
   (``minus_m0=True``), times 1/2 for spin 0; with ``minus_m0=True``, ``D`` is 2 (spin 0) or 1.
 

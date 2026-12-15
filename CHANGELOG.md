@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **On-grid spins 1 and 3.** `synthesis`, `adjoint_synthesis`, `analysis` /
+  `bare_analysis`, `legendre_tables`, the real-DOF and `*_vjp` wrappers and the masked
+  solvers take `spin` 0, 1, 2 or 3 (before: 0 and 2), on the JAX implementation and the
+  native CPU and CUDA kernels. Spin s > 0 has the shapes of spin 2: aₗₘ `(2, K)` (E, B),
+  maps `(2, Npix)` (the real and imaginary parts of the spin-s field). The −s channel
+  carries `(−1)^s` (`−s a = −(−1)^s (a_E − i a_B)`), as the off-grid transforms, ducc0 and
+  healpy's `alm2map_spin`. Gated against healpy and ducc0 (`docs/validation.md`).
+
+### Changed
+- Kernel interface versions: native CPU 4, CUDA 3 (the ring stages accept spins 1 and 3). A
+  development build of the kernels from an earlier jht is refused until rebuilt
+  (`pixi run build-native`, `pixi run -e gpu build-native-cuda`).
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

@@ -40,6 +40,11 @@ rings (1.9e-10 for the whole map), where ducc0 is the less accurate. jht's seeds
 against exact values instead (`tests/test_seeds.py`). healpy has not been compared at these
 sizes.
 
+Spins 1 and 3 follow spin 2 (the same seed form). At nside 4096, lmax 6143, relative to the
+whole map's largest value: 3.0e-10 / 1.5e-10 (spin 1 / 3) for the whole map, on the first
+ring at either pole, against 1.6–4.3e-11 with the 16 polar rings on each side left out
+(spin 2 with the same aₗₘ: 3.2e-10 / 1.8e-11).
+
 ## Legendre recursion near the poles: rounding grows ~ℓ³
 
 Against 50-digit values at the same float64 `x = cos θ` (`scripts/exploratory/lambda_mpmath_ref.py`,
