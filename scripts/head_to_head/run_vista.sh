@@ -87,7 +87,14 @@ build_torch() {
 # is a source build with nvcc and CUDA_HOME
 build_s2fft_cuda() {
   cuda_env
-  pipi venv-jax --no-binary s2fft --reinstall-package s2fft "s2fft==$S2FFT_VERSION"
+  # it links cuFFT, cudart and culibos statically: conda-forge ships those separately
+  if ! grep -q libcufft-static "$ROOT/toolchain/pixi.toml"; then
+    (cd "$ROOT/toolchain" && "$PIXI" add libcufft-static cuda-culibos-static cuda-cudart-static)
+  fi
+  # its CMake keeps a cached CMAKE_CUDA_ARCHITECTURES (the compiler's default, sm_52) over its own
+  # list: name the GH200's explicitly
+  pipi venv-jax --no-binary s2fft --reinstall-package s2fft \
+    -C cmake.define.CMAKE_CUDA_ARCHITECTURES=90 "s2fft==$S2FFT_VERSION"
   "$ROOT/venv-jax/bin/python" -c "
 import jax; jax.config.update('jax_enable_x64', True)
 import numpy as np, s2fft
@@ -123,6 +130,9 @@ gxx = "13.*"
 cmake = "*"
 ninja = "*"
 fftw = "*"
+libcufft-static = "*"
+cuda-culibos-static = "*"
+cuda-cudart-static = "*"
 EOF
   (cd "$ROOT/toolchain" && "$PIXI" install)
   local tc=$ROOT/toolchain/.pixi/envs/default
@@ -161,8 +171,12 @@ build_cunusht() {
   cuda_env
   rm -rf "$ROOT/venv-cunusht"   # a retry starts clean
   venv venv-cunusht 3.11
+  # cunuSHT (2024) uses names NumPy 2 removed (np.longfloat, np.longcomplex): hold every install
+  # in this venv to NumPy 1
+  echo "numpy<2" > "$ROOT/cunusht-constraints.txt"
+  pipi() { local env=$1; shift; uv pip install -q --python "$ROOT/$env/bin/python" -c "$ROOT/cunusht-constraints.txt" "$@"; }
   local maj; maj=$("$ROOT/cudaroot/bin/nvcc" --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p')
-  pipi venv-cunusht numpy "cupy-cuda${maj}x" ducc0 healpy lenspyx jax nanobind \
+  pipi venv-cunusht numpy scipy numexpr "cupy-cuda${maj}x" ducc0 healpy lenspyx jax nanobind \
     "scikit-build-core>=0.5" line_profiler logdecorator setuptools wheel
   # cufinufft: the binary wheel where one exists, else built from source with the toolkit above
   pipi venv-cunusht cufinufft || pipi venv-cunusht --no-binary cufinufft cufinufft
