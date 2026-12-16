@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-15
+
 ### Fixed
 - **Native CPU adjoint at high thread counts.** The ring stage of `adjoint_synthesis` (and so
   of gradients through `synthesis`, `analysis` and the masked solvers) spent most of its time
@@ -407,7 +409,8 @@ the name `jht` is unavailable on PyPI). GitHub repo and import package stay `jht
   ring assembly) make the adjoint and off-grid forward fast and let nside=2048 compile.
   Parity + diagnostic harnesses `scripts/gpu_check.py`, `scripts/gpu_diagnostic.py`.
 
-[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/jrcheshire/jht/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/jrcheshire/jht/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jrcheshire/jht/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jrcheshire/jht/compare/v0.5.0...v0.6.0
