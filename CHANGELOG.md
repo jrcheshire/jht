@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-16
+
 ### Fixed
 - **Native CPU off-grid transforms at high thread counts.** The same page-fault contention as
   the 0.8.1 ring-stage fix, in the off-grid grid stage (`synthesis_general`, `sky_to_grid`:
@@ -419,7 +421,8 @@ the name `jht` is unavailable on PyPI). GitHub repo and import package stay `jht
   ring assembly) make the adjoint and off-grid forward fast and let nside=2048 compile.
   Parity + diagnostic harnesses `scripts/gpu_check.py`, `scripts/gpu_diagnostic.py`.
 
-[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/jrcheshire/jht/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/jrcheshire/jht/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/jrcheshire/jht/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jrcheshire/jht/compare/v0.6.0...v0.7.0

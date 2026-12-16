@@ -84,7 +84,7 @@ from .offgrid import (
 )
 from .weights import pixel_weights, ring_weights
 
-__version__ = "0.8.1"  # the single source; hatch reads it for pyproject
+__version__ = "0.8.2"  # the single source; hatch reads it for pyproject
 __author__ = "James Cheshire"
 __email__ = "cheshire@caltech.edu"
 
