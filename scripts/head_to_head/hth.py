@@ -677,7 +677,7 @@ def matrix(name):
             out += [(lib, "grad", n, None) for n in LADDER]
         for lib in ["jht-cpu", "ducc0", "healpy"]:
             out += [(lib, "analysis", n, None) for n in LADDER]
-        out += [("ducc0", "offgrid", lm, p) for lm, p in OFFGRID]
+        out += [(lib, "offgrid", lm, p) for lib in ("jht-cpu", "ducc0") for lm, p in OFFGRID]
         out += [(lib, "gauss", n, None) for lib in ("shtns-cpu", "ducc0") for n in LADDER]
     if name == "smoke":  # small sizes, every library and variant its environments provide
         small = [32, 64]

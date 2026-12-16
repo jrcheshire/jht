@@ -14,7 +14,8 @@
 #
 # envs   builds the environments once into $HTH_ROOT (default $WORK/hth); a finished build is
 #        skipped on later runs, a failed one is logged (envs/<name>.log) and retried next time.
-#          venv-jax      jaxht[cuda12]==0.8.0, s2fft 1.5.0 (rebuilt with CUDA), ducc0, healpy
+#          venv-jax      jaxht[native,cuda12]==$JHT_VERSION, s2fft 1.5.0 (rebuilt with CUDA), ducc0,
+#                        healpy; the jht-<version> step installs that version into an existing env
 #          venv-torch    torch (CUDA wheel); then torch-harmonics at a pinned commit (HEALPix support)
 #          venv-cuhpx    torch, cuHPX at a pinned commit (built with nvcc)
 #          venv-cunusht  cupy, cufinufft, SHTns (GPU), lenspyx, cunuSHT at a pinned commit
@@ -38,6 +39,7 @@ PIXI=${PIXI:-$HOME/.pixi/bin/pixi}
 PHASES=${*:-envs inputs smoke gate gpu cpu}
 
 TORCH_INDEX=https://download.pytorch.org/whl/cu128
+JHT_VERSION=0.8.1        # the jaxht release benchmarked (PyPI)
 S2FFT_VERSION=1.5.0
 TH_COMMIT=4a1c0165b      # torch-harmonics main, 2026-12-14 (HEALPix grids, unreleased v1.0.0)
 CUHPX_COMMIT=d354672     # cuHPX main, 2026-11-16
@@ -56,7 +58,7 @@ echo "cores $(nproc), memory $(free -g | awk '/Mem/{print $2}') GB"
 # run a build step once, under a time limit: its output goes to envs/<name>.log; success leaves
 # envs/<name>.ok. The step runs in a fresh bash (set -e) holding this script's functions.
 STEP_TIMEOUT=${HTH_STEP_TIMEOUT:-2700}
-export ROOT PIXI PY TORCH_INDEX S2FFT_VERSION TH_COMMIT CUHPX_COMMIT CUNUSHT_COMMIT SHTNS_COMMIT
+export ROOT PIXI PY TORCH_INDEX JHT_VERSION S2FFT_VERSION TH_COMMIT CUHPX_COMMIT CUNUSHT_COMMIT SHTNS_COMMIT
 step() {
   local name=$1; shift
   if [ -f "$ROOT/envs/$name.ok" ]; then echo "$name: built"; return 0; fi
@@ -73,7 +75,7 @@ pipi() { local env=$1; shift; uv pip install -q --python "$ROOT/$env/bin/python"
 
 build_jax() {
   venv venv-jax
-  pipi venv-jax "jaxht[native,cuda12]==0.8.0" "jax[cuda12]" "s2fft==$S2FFT_VERSION" ducc0 healpy numpy
+  pipi venv-jax "jaxht[native,cuda12]==$JHT_VERSION" "jax[cuda12]" "s2fft==$S2FFT_VERSION" ducc0 healpy numpy
   "$ROOT/venv-jax/bin/python" -c "import jax, jht, s2fft; print(jax.devices(), jht.__version__)"
 }
 
@@ -84,6 +86,26 @@ build_jht_native() {
 from jht import _native
 assert _native.available(), _native.why_unavailable
 print('jht native CPU kernels load')"
+}
+
+# jaxht at $JHT_VERSION (the step's name carries the version, so a new pin reinstalls it in an
+# env built for an older one), its CPU and CUDA kernels at the same version, JAX unchanged;
+# require the version, the CPU kernels and jht's CUDA kernels to load
+build_jht() {
+  local jv; jv=$("$ROOT/venv-jax/bin/python" -c "import jax; print(jax.__version__)")
+  pipi venv-jax "jaxht[native,cuda12]==$JHT_VERSION" "jaxht-native==$JHT_VERSION" \
+    "jaxht-native-cuda12==$JHT_VERSION" "jax[cuda12]==$jv"
+  "$ROOT/venv-jax/bin/python" -c "
+from importlib.metadata import version
+import jax, jht
+from jht import _native, _native_cuda
+v = {p: version(p) for p in ('jaxht', 'jaxht-native', 'jaxht-native-cuda12')}
+print(v, 'jax', jax.__version__, jax.devices())
+assert set(v.values()) == {'$JHT_VERSION'} and jht.__version__ == '$JHT_VERSION', v
+assert _native.available(), _native.why_unavailable
+assert jax.devices()[0].platform == 'gpu', jax.devices()
+assert _native_cuda.covers('legendre_synth', 0), 'jht CUDA kernels not loaded'
+print('jht', jht.__version__, 'CPU and CUDA kernels load')"
 }
 
 # jaxht's cuda12 extra installs jht's CUDA kernels, not a CUDA build of JAX
@@ -284,6 +306,7 @@ for phase in $PHASES; do
       step jax build_jax
       step jaxcuda build_jax_cuda
       step jhtnative build_jht_native
+      step "jht-$JHT_VERSION" build_jht
       step torch build_torch
       step toolchain build_toolchain
       step th build_th
@@ -350,7 +373,13 @@ EOF
 import ducc0; n = ducc0.misc.thread_pool_size(); print('ducc0 thread pool', n); assert n >= 64"; then
         echo "PREFLIGHT FAILED: ducc0 thread pool"; exit 1
       fi
-      if [ ! -f "$ROOT/envs/jhtnative.ok" ]; then echo "PREFLIGHT FAILED: jht native CPU kernels"; exit 1; fi
+      if ! JAX_PLATFORMS=cpu "$ROOT/venv-jax/bin/python" -c "
+import jht
+from jht import _native
+print('jht', jht.__version__, 'native CPU kernels', _native.available())
+assert jht.__version__ == '$JHT_VERSION' and _native.available()"; then
+        echo "PREFLIGHT FAILED: jht $JHT_VERSION with its native CPU kernels"; exit 1
+      fi
       echo "preflight ok" ;;
     redo)
       stamp "redo matrix"
