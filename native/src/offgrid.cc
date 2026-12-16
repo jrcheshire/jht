@@ -216,9 +216,11 @@ inline void patch_read(const double* grid, int64_t B, int64_t plane, int64_t k0,
 // Points in grid-tile order: perm[k] is the k-th point in order of the kTile x kTile tile
 // of its stencil base (stable within a tile), xs and ys its coordinates. Neighbouring
 // points then touch neighbouring grid memory. A parallel counting sort; deterministic.
+// The points in tile order (perm: original index). Allocated uninitialized and first touched
+// in parallel, since tile_order writes them scattered: each chunk into every tile's range.
 struct Order {
-  std::vector<int32_t> perm;
-  std::vector<double> xs, ys;
+  std::unique_ptr<int32_t[]> perm;
+  std::unique_ptr<double[]> xs, ys;
 };
 
 constexpr int64_t kTile = 16;
@@ -233,7 +235,7 @@ bool tile_order(ffi::ThreadPool& pool, const double* x, const double* y, int64_t
   const int64_t nchunks = std::max<int64_t>(
       1, std::min<int64_t>({64, (npts + 65535) / 65536, (int64_t{1} << 22) / ntiles}));
   const int64_t per = (npts + nchunks - 1) / nchunks;
-  std::vector<uint32_t> key(npts);
+  std::unique_ptr<uint32_t[]> key(new uint32_t[npts]);  // written below, chunk by chunk
   std::vector<int64_t> count(nchunks * ntiles, 0);
   parallel_for(pool, nchunks, [&](int64_t c) {
     int64_t* cnt = count.data() + c * ntiles;
@@ -253,9 +255,12 @@ bool tile_order(ffi::ThreadPool& pool, const double* x, const double* y, int64_t
       count[c * ntiles + t] = run;
       run += n;
     }
-  order.perm.resize(npts);
-  order.xs.resize(npts);
-  order.ys.resize(npts);
+  order.perm.reset(new int32_t[npts]);
+  order.xs.reset(new double[npts]);
+  order.ys.reset(new double[npts]);
+  jht_native::first_touch(pool, order.perm.get(), npts * int64_t{sizeof(int32_t)});
+  jht_native::first_touch(pool, order.xs.get(), npts * int64_t{sizeof(double)});
+  jht_native::first_touch(pool, order.ys.get(), npts * int64_t{sizeof(double)});
   parallel_for(pool, nchunks, [&](int64_t c) {
     int64_t* off = count.data() + c * ntiles;
     for (int64_t i = c * per, hi = std::min(npts, i + per); i < hi; ++i) {
@@ -277,10 +282,12 @@ void read(ffi::ThreadPool& pool, const double* grid, const double* x, const doub
           const Kernel& k) {
   Order order;
   const bool sorted = tile_order<W>(pool, x, y, npts, ak, am, order);
-  const double* xs = sorted ? order.xs.data() : x;
-  const double* ys = sorted ? order.ys.data() : y;
+  const double* xs = sorted ? order.xs.get() : x;
+  const double* ys = sorted ? order.ys.get() : y;
   const int64_t plane = C * ak.n * am.n;
   const int64_t ntasks = (npts + kReadChunk - 1) / kReadChunk;
+  // sorted, each task writes its points' values scattered over the whole output
+  if (sorted) jht_native::first_touch(pool, out, B * C * npts * int64_t{sizeof(double)});
   parallel_for(pool, ntasks, [&](int64_t t) {
     alignas(64) double wk[W], wm[W];
     for (int64_t i = t * kReadChunk, hi = std::min(npts, i + kReadChunk); i < hi; ++i) {
@@ -330,7 +337,7 @@ void spread(ffi::ThreadPool& pool, const double* vals, const double* x, const do
   const int64_t nk = ak.n, nm = am.n;
   Order order;
   const bool sorted = tile_order<W>(pool, x, y, npts, ak, am, order);
-  if (sorted) x = order.xs.data(), y = order.ys.data();
+  if (sorted) x = order.xs.get(), y = order.ys.get();
   const int64_t max_chunks =
       std::max<int64_t>(kSpreadMinChunks, nk / (kSpreadMinTileRows * kTile));
   const int64_t nchunks =

@@ -26,7 +26,9 @@
 // Work: the synthesis writes the theta pass's values straight into the grid rows' m slots
 // (no intermediate), the adjoint stages the rows' m values in a (B, R, nr) buffer. Tasks are
 // blocks of kRowBlock m rows or grid rows on XLA's pool; each output element is written by one
-// task, so results do not depend on the thread count. FFTs: pocketfft, one plan per (length,
+// task, so results do not depend on the thread count. The synthesis's theta pass and the
+// adjoint's phi pass write a few entries in every row of the grid / staging buffer per task,
+// so both are first touched in contiguous chunks beforehand (jht_native::first_touch). FFTs: pocketfft, one plan per (length,
 // kind), cached for the process.
 
 #include <algorithm>
@@ -239,7 +241,12 @@ template <bool REAL>
 void adjoint(ffi::ThreadPool& pool, const Geom& g, const double* grid, const double* ts,
              const double* rs, cplx* V) {
   // phi pass: per grid row, the forward FFT; the m values staged as Z (B, R, nr)
-  std::vector<cplx> Z(static_cast<size_t>(g.B * g.R * g.nr));
+  // every entry is written below: allocated uninitialized (value-initializing would zero it on
+  // one thread) and first touched in parallel
+  const int64_t nz = g.B * g.R * g.nr;
+  std::unique_ptr<double[]> zbuf(new double[2 * nz]);
+  cplx* const Z = reinterpret_cast<cplx*>(zbuf.get());
+  jht_native::first_touch(pool, Z, nz * int64_t{sizeof(cplx)});
   const auto pr_held = REAL ? rplan(g.nm) : nullptr;
   const auto pc_held = REAL ? nullptr : cplan(g.nm);
   const auto* pr = pr_held.get();
@@ -252,7 +259,7 @@ void adjoint(ffi::ThreadPool& pool, const Geom& g, const double* grid, const dou
     const int64_t j1 = std::min(g.nr, j0 + kRowBlock);
     std::vector<double> buf(2 * g.nm);
     for (int64_t j = j0; j < j1; ++j) {
-      cplx* zb = Z.data() + b * g.R * g.nr + j;
+      cplx* zb = Z + b * g.R * g.nr + j;
       if (REAL) {
         const double* row = grid + (b * g.nr + j) * g.nm;
         std::copy(row, row + g.nm, buf.data());
@@ -277,7 +284,7 @@ void adjoint(ffi::ThreadPool& pool, const Geom& g, const double* grid, const dou
     const int64_t r1 = std::min(g.R, r0 + kRowBlock);
     std::vector<cplx> P(g.nk), D(g.nd);
     for (int64_t r = r0; r < r1; ++r) {
-      const cplx* z = Z.data() + (b * g.R + r) * g.nr;
+      const cplx* z = Z + (b * g.R + r) * g.nr;
       std::fill(P.begin(), P.end(), cplx(0.0, 0.0));
       for (int64_t j = 0; j < g.nr; ++j) P[g.prow(j)] += z[j];
       cfft(pk, P.data(), true);
@@ -315,6 +322,7 @@ ffi::Error SynthImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::C128, 5> legs,
     return ffi::Error::InvalidArgument("the spin-0 grid is real, spin s complex");
   const auto* L = reinterpret_cast<const cplx*>(legs.typed_data());
   auto* out = reinterpret_cast<double*>(grid->typed_data());
+  jht_native::first_touch(pool, out, gd[0] * gd[1] * gd[2] * int64_t{DT == ffi::F64 ? 8 : 16});
   synth<DT == ffi::F64>(pool, g, L, ts.typed_data(), rs.typed_data(), out);
   return ffi::Error::Success();
   });

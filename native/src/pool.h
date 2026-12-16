@@ -80,6 +80,22 @@ inline void parallel_for(Pool& pool, int64_t n, const std::function<void(int64_t
   if (st->error) std::rethrow_exception(st->error);
 }
 
+// Writes one byte per 4 KiB of [p, p + bytes), in contiguous 1 MiB chunks on the pool, so each
+// page of fresh memory is mapped once, by one task. A kernel whose tasks each write a short run
+// in every row of a large output (or staging buffer) calls it first: otherwise every task
+// faults every page at about the same time and the faults serialize in the kernel (on Grace,
+// 64 KiB pages, this dominated such stages and grew with the thread count). The caller
+// overwrites the memory afterwards; the bytes written here are not meant to be read.
+template <class Pool>
+inline void first_touch(Pool& pool, void* p, int64_t bytes) {
+  constexpr int64_t kStride = 4096, kChunk = int64_t{1} << 20;
+  auto* c = static_cast<volatile char*>(p);
+  parallel_for(pool, (bytes + kChunk - 1) / kChunk, [&](int64_t k) {
+    const int64_t end = std::min(bytes, (k + 1) * kChunk);
+    for (int64_t i = k * kChunk; i < end; i += kStride) c[i] = 0;
+  });
+}
+
 // A handler's body with its exceptions (an allocation failure, in practice) returned as an
 // error: nothing may unwind into XLA.
 template <class F>
