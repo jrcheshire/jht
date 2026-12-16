@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **Native CPU adjoint at high thread counts.** The ring stage of `adjoint_synthesis` (and so
+  of gradients through `synthesis`, `analysis` and the masked solvers) spent most of its time
+  in page faults on a freshly allocated output, every thread faulting every page; it grew
+  with the thread count (on a 72-core Grace node from nside 512 on, ~100 ms of a 125 ms
+  adjoint at nside 1024). The output is now first touched in contiguous chunks; results
+  are unchanged bit for bit.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added
