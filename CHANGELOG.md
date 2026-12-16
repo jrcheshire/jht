@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **Native CPU off-grid transforms at high thread counts.** The same page-fault contention as
+  the 0.8.1 ring-stage fix, in the off-grid grid stage (`synthesis_general`, `sky_to_grid`:
+  each theta-pass task wrote into every row of a fresh grid) and in the read at the points
+  (values written back in the points' order, scattered over a fresh output). On a 72-core
+  Grace node `synthesis_general` took 3.6–9.5× ducc0's time at lmax 1000–4000 and 10⁶–10⁷
+  points; now 1.4–1.9×. The grid, the read's output and the point-sort
+  buffers are first touched in contiguous chunks, and the adjoint's staging buffer is no
+  longer zero-filled on one thread. Results are unchanged bit for bit.
+
 ## [0.8.1] - 2026-12-15
 
 ### Fixed
