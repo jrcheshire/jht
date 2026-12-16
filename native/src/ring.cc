@@ -23,7 +23,8 @@
 // process. Tasks are blocks of kBlock adjacent north rings with their south mirrors, on XLA's
 // pool, largest rings first; within a block the m loop runs across the rings, so the spectra
 // are read and written in contiguous runs. Each output element is written by one task, so
-// results do not depend on the thread count.
+// results do not depend on the thread count. The adjoint first touches its output in
+// contiguous chunks (first_touch), since its tasks each write a short run in every row.
 
 #include <algorithm>
 #include <cmath>
@@ -299,6 +300,21 @@ void adjoint_block(const Shape& sh, const double* map, cplx* V, const BlockRings
   }
 }
 
+// Writes one element per 4 KiB of v[0, n), in contiguous 1 MiB chunks on the pool, so each page
+// of a freshly allocated output is mapped once, by one task. Without it every adjoint task
+// faults every page of the output at about the same time (each writes a short run in every
+// (m) row), and the faults serialize in the kernel: on Grace (64 KiB pages) this took most
+// of the adjoint's time from nside 512 and grew with the thread count. The caller overwrites
+// every element afterwards.
+void first_touch(ffi::ThreadPool& pool, cplx* v, int64_t n) {
+  constexpr int64_t kStride = 4096 / static_cast<int64_t>(sizeof(cplx));
+  constexpr int64_t kChunk = (int64_t{1} << 20) / static_cast<int64_t>(sizeof(cplx));
+  parallel_for(pool, (n + kChunk - 1) / kChunk, [&](int64_t c) {
+    const int64_t end = std::min(n, (c + 1) * kChunk);
+    for (int64_t i = c * kChunk; i < end; i += kStride) v[i] = cplx(0.0, 0.0);
+  });
+}
+
 // --------------------------------------------------------------------------- //
 // FFI handlers
 // --------------------------------------------------------------------------- //
@@ -360,6 +376,7 @@ ffi::Error AdjointImpl(ffi::ThreadPool pool, ffi::Buffer<ffi::F64, 3> map,
   const std::vector<const LengthPlan*>& plans = held.at;
   const double* in = map.typed_data();
   auto* v = reinterpret_cast<cplx*>(out->typed_data());
+  first_touch(pool, v, sh.B * sh.nch * 2 * sh.M * sh.T);
   const int64_t nb = n_blocks(sh.T);
   parallel_for(pool, nb, [&](int64_t k) {
     Scratch s(4 * nside);
