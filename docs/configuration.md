@@ -21,10 +21,10 @@ Parts of the transforms have compiled implementations next to the JAX one:
 
 | part | native CPU (`jaxht-native`) | native CUDA (`jaxht-native-cuda12/13`) |
 |---|---|---|
-| Legendre contraction, on-grid (spin 0, 2) and off-grid harmonic stage (spin 0–3) | yes | yes |
+| Legendre contraction, on-grid and off-grid harmonic stage (spin 0–3) | yes | yes |
 | on-grid ring stage (assembly, phase, per-ring FFTs) | yes | yes (FFTs by XLA) |
 | off-grid grid stage (θ and φ passes) | yes | no: JAX |
-| off-grid stencil read and spread | yes | no: JAX |
+| off-grid stencil read and spread | yes | yes |
 
 `jht.set_backend` chooses:
 
@@ -33,8 +33,8 @@ Parts of the transforms have compiled implementations next to the JAX one:
 - **`"jax"`**: always the JAX implementation.
 - **`"native"`**: as `"auto"`, but raises where the native kernels do not cover a call
   (the cases below; `RuntimeError`, or `NotImplementedError` for second derivatives in the
-  points), and at `set_backend` if no native library loaded. On a GPU, parts without CUDA
-  kernels (the off-grid grid stage and stencil) run the JAX implementation.
+  points), and at `set_backend` if no native library loaded. On a GPU, the off-grid grid
+  stage, which has no CUDA kernels, runs the JAX implementation.
 
 What the native kernels cover; outside it `"auto"` runs the JAX implementation:
 

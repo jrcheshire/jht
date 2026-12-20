@@ -10,7 +10,15 @@ Kinds (spin 0 unless ``--spins``):
 * ``synthesis`` / ``adjoint``: the whole ``jht.synthesis`` / ``jht.adjoint_synthesis`` under
   ``set_backend("auto")`` and ``("jax")``;
 * ``offgrid`` / ``offgrid_adj``: ``jht.synthesis_general`` / ``adjoint_synthesis_general`` at
-  ``--npts`` random points, same lmax, both backends.
+  ``--npts`` uniform random points (an argument of the compiled call, as a caller's pointing
+  would be), both backends;
+* ``read`` / ``spread``: the off-grid stencil alone on a grid of the transforms' shape (real for
+  spin 0, complex otherwise): the primitive (``jht._native.read`` / ``spread``: native kernels)
+  against the JAX stencil the transforms use there (``_nufft._interp_points_jax`` /
+  ``_spread_points_jax``).
+
+The off-grid and stencil kinds run at ``--lmax`` (default: the on-grid ``3 nside / 2 - 1`` of
+each ``--nside``) and each ``--npts``.
 
 ``peak_gb`` is the device's peak memory in use so far in the process (where reported): run one
 nside per process for per-size peaks.
@@ -22,6 +30,8 @@ the CUDA kernels.
 
     pixi run -e gpu python scripts/bench_cuda.py --nside 256 512 1024 2048 --batch 1 8 \\
         --out bench_cuda.jsonl
+    pixi run -e gpu python scripts/bench_cuda.py --kinds offgrid offgrid_adj read spread \\
+        --lmax 1000 2000 4000 --npts 1000000 10000000 --spins 0 2
     JAX_PLATFORMS=cpu pixi run python scripts/bench_cuda.py --kinds synthesis ...  # CPU reference
 """
 
@@ -40,6 +50,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
 import jht  # noqa: E402
+from jht import _native, _nufft, offgrid  # noqa: E402
 from jht import _native_legendre as NL  # noqa: E402
 from jht import _native_ring as NR  # noqa: E402
 from jht.healpix import RingInfo, _ring_stage, alm_size  # noqa: E402
@@ -61,9 +72,18 @@ def _rand(rng, shape):
     return jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
 
 
-def cases(kind, nside, spin, batch, fft_mode, rng, npts=10**6):
+OFFGRID_KINDS = ("offgrid", "offgrid_adj", "read", "spread")
+
+
+def _loc(rng, npts):
+    return jnp.asarray(np.stack([np.arccos(rng.uniform(-1, 1, npts)),
+                                 rng.uniform(0, 2 * np.pi, npts)], axis=1))
+
+
+def cases(kind, nside, spin, batch, fft_mode, rng, npts=10**6, lmax=None):
     """(path, jitted fn, args) for one case."""
-    lmax = 3 * nside // 2 - 1 if nside > 1 else 1
+    if lmax is None:
+        lmax = 3 * nside // 2 - 1 if nside > 1 else 1
     if kind == "contraction":
         geo = RingInfo(nside)
         x = geo.z[: 2 * nside]
@@ -104,23 +124,38 @@ def cases(kind, nside, spin, batch, fft_mode, rng, npts=10**6):
             yield path, jax.jit(jax.vmap(op)), (x,)
         jht.set_backend("auto")
     elif kind in ("offgrid", "offgrid_adj"):
-        loc = jnp.asarray(np.stack([np.arccos(rng.uniform(-1, 1, npts)),
-                                    rng.uniform(0, 2 * np.pi, npts)], axis=1))
+        loc = _loc(rng, npts)
         if kind == "offgrid":
             shape = (batch, alm_size(lmax)) if spin == 0 else (batch, 2, alm_size(lmax))
             x = _rand(rng, shape)
 
-            def op(a):
+            def op(a, loc):
                 return jht.synthesis_general(a, loc, spin=spin, lmax=lmax)
         else:
             x = jnp.asarray(rng.standard_normal((batch, npts) if spin == 0 else (batch, 2, npts)))
 
-            def op(f):
+            def op(f, loc):
                 return jht.adjoint_synthesis_general(f, loc, spin=spin, lmax=lmax)
         for path, backend in (("native", "auto"), ("jax", "jax")):
             jht.set_backend(backend)
-            yield path, jax.jit(jax.vmap(op)), (x,)
+            yield path, jax.jit(jax.vmap(op, (0, None))), (x, loc)
         jht.set_backend("auto")
+    elif kind in ("read", "spread"):
+        loc = _loc(rng, npts)
+        plan = offgrid._prepare(lmax, spin, 1e-10).nplan
+        grid_shape = (batch, plan.nr, plan.nm)
+        if kind == "read":
+            data = (jnp.asarray(rng.standard_normal(grid_shape)) if spin == 0
+                    else _rand(rng, grid_shape))
+            native = lambda g, loc: _native.read(plan, g, loc[:, 0], loc[:, 1])  # noqa: E731
+            ref = lambda g, loc: _nufft._interp_points_jax(plan, g, loc[:, 0], loc[:, 1])  # noqa: E731
+        else:
+            data = (jnp.asarray(rng.standard_normal((batch, npts))) if spin == 0
+                    else _rand(rng, (batch, npts)))
+            native = lambda v, loc: _native.spread(plan, v, loc[:, 0], loc[:, 1])  # noqa: E731
+            ref = lambda v, loc: _nufft._spread_points_jax(plan, v, loc[:, 0], loc[:, 1])  # noqa: E731
+        yield "native", jax.jit(jax.vmap(native, (0, None))), (data, loc)
+        yield "jax", jax.jit(jax.vmap(ref, (0, None))), (data, loc)
     else:
         raise ValueError(kind)
 
@@ -133,7 +168,10 @@ def main():
     ap.add_argument("--spins", nargs="+", type=int, default=[0])
     ap.add_argument("--batch", nargs="+", type=int, default=[1])
     ap.add_argument("--reps", type=int, default=10)
-    ap.add_argument("--npts", type=int, default=10**6, help="points of the off-grid kinds")
+    ap.add_argument("--npts", nargs="+", type=int, default=[10**6],
+                    help="points of the off-grid and stencil kinds")
+    ap.add_argument("--lmax", nargs="+", type=int, default=None,
+                    help="band limits of the off-grid and stencil kinds (default: from --nside)")
     ap.add_argument("--fft-mode", default="looped", choices=["looped", "unrolled"])
     ap.add_argument("--paths", nargs="+", default=["native", "jax"], choices=["native", "jax"],
                     help="paths to time (e.g. native only: the JAX path on CPU at large nside)")
@@ -143,14 +181,18 @@ def main():
     dev = jax.devices()[0]
     rng = np.random.default_rng(0)
     for kind in args.kinds:
-        for nside in args.nside:
+        sizes = [(n, 3 * n // 2 - 1, None) for n in args.nside]
+        if kind in OFFGRID_KINDS:
+            lmaxs = args.lmax or [lm for _, lm, _ in sizes]
+            sizes = [(None, lm, p) for lm in lmaxs for p in args.npts]
+        for nside, lmax, npts in sizes:
             for spin in args.spins:
                 for batch in args.batch:
                     for path, fn, fargs in cases(kind, nside, spin, batch, args.fft_mode, rng,
-                                                     args.npts):
+                                                 npts, lmax):
                         if path not in args.paths:
                             continue
-                        rec = dict(kind=kind, nside=nside, lmax=3 * nside // 2 - 1, spin=spin,
+                        rec = dict(kind=kind, nside=nside, lmax=lmax, npts=npts, spin=spin,
                                    batch=batch, path=path, fft_mode=args.fft_mode,
                                    device=dev.device_kind, platform=dev.platform,
                                    backend=jht.get_backend())

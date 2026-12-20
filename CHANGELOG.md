@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Native CUDA off-grid stencil.** The read at the points and its transpose, the spread, run
+  as CUDA kernels on a GPU where `jaxht-native-cuda12` / `-cuda13` is installed: in
+  `synthesis_general`, `adjoint_synthesis_general`, `grid_to_points`, `points_to_grid` (with
+  `loc`), their real-DOF wrappers and their gradients, including first derivatives in the
+  points. Before, only the off-grid Legendre step ran in CUDA and the stencil in JAX, whose
+  read spilled per-point intermediates to GPU memory and whose spread was an fp64
+  scatter-add. The kernels match the CPU kernels' results to rounding (≤ 1.6e-15 relative)
+  and the JAX stencil's (≤ 4.3e-15); the read is bitwise repeatable, the spread (atomic
+  adds) repeatable to rounding. The CUDA kernel-interface version is now 4: a CUDA library
+  built from an older checkout is refused with a message to rebuild it.
+
+### Changed
+- On a GPU, `set_backend("native")` now runs the off-grid stencil on the CUDA kernels; only
+  the off-grid grid stage (θ and φ passes) still runs the JAX implementation there.
+
 ## [0.8.2] - 2026-12-16
 
 ### Fixed

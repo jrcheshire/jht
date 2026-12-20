@@ -159,7 +159,8 @@ pixi run typecheck
   runner (several GB each). `pixi run test` runs them in parallel with the rest; where
   memory is short, run `pixi run test -m "not heavy"` and then the heavy tests one at a time
   (`pixi run pytest -m heavy -p no:xdist`).
-- The CUDA gates (`tests/test_cuda_legendre.py`, `tests/test_cuda_ring.py`) run in the
+- The CUDA gates (`tests/test_cuda_legendre.py`, `tests/test_cuda_ring.py`,
+  `tests/test_cuda_offgrid.py`) run in the
   `gpu` / `gpu13` environments on an NVIDIA GPU with the CUDA library built, and skip
   elsewhere.
 

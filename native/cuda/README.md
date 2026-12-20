@@ -2,7 +2,8 @@
 
 Native CUDA kernels for [jaxht](https://github.com/jrcheshire/jht) (`import jht`): the
 half-grid Legendre contraction of the on-grid and off-grid transforms (spin 0–3, synthesis and
-adjoint) and the on-grid ring stage, through the XLA FFI. jht loads them when this package is
+adjoint), the on-grid ring stage and the off-grid stencil (read at the points and its
+transpose), through the XLA FFI. jht loads them when this package is
 installed and JAX has a CUDA backend; the transforms then run them on the GPU under
 `jht.set_backend("auto")` (the default) or `"native"`. Without them, the same transforms run
 jht's JAX implementation.

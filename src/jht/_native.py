@@ -1,10 +1,13 @@
-"""Native CPU off-grid kernels (``native/src/offgrid.cc``) through the XLA FFI.
+"""Native off-grid stencil kernels through the XLA FFI: CPU (``native/src/offgrid.cc``) and
+CUDA (``native/cuda/offgrid.cu``, loaded by :mod:`jht._native_cuda`).
 
 ``read(plan, g, x, y)`` and ``spread(plan, vals, x, y)`` compute what
-``_nufft._interp_points`` and ``_nufft._spread_points`` compute, on CPU, from a shared
-library: the ``jaxht-native`` package, ``$JHT_NATIVE_LIB``, or ``native/build/`` of a
-source checkout (``native/build.sh``). ``available()`` says whether it loaded; not on a
-CPU the build does not support, or with a ``jaxht-native`` of another version.
+``_nufft._interp_points`` and ``_nufft._spread_points`` compute. The CPU library is the
+``jaxht-native`` package, ``$JHT_NATIVE_LIB``, or ``native/build/`` of a source checkout
+(``native/build.sh``); this module also loads it and registers every CPU FFI target.
+``available()`` says whether it loaded; not on a CPU the build does not support, or with a
+``jaxht-native`` of another version. :func:`cuda_stencil` says whether the CUDA kernels are
+loaded.
 
 The read and spread are JAX primitives, linear in the grid / the point values, with rules for
 forward and reverse differentiation and for ``vmap``. First derivatives with respect to the
@@ -15,9 +18,11 @@ Under ``vmap`` over grids or values at fixed points, one kernel call handles the
 computes the weights once per point; one grid at several point sets is one call over the
 concatenated points; batched data at batched points loops.
 
-On CPU the primitives run the kernels; elsewhere, compiled or eager, the JAX implementation.
-The other native primitives choose per platform in the same way, through :func:`eager_rule`
-and per-platform lowerings. Callers choose them through :mod:`jht._backend`.
+On CPU and on a CUDA GPU the primitives run that platform's kernels where they are loaded;
+elsewhere, compiled or eager, the JAX implementation. The other native primitives choose per
+platform in the same way, through :func:`eager_rule` and per-platform lowerings. Callers
+choose them through :mod:`jht._backend`, and :func:`stencil_branches` gives the
+``platform_dependent`` branches of a stencil call.
 """
 
 from __future__ import annotations
@@ -37,7 +42,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from jax.interpreters import ad, batching, mlir
 
-from . import _backend
+from . import _backend, _native_cuda
 from ._nufft import TWO_PI, NufftPlan
 
 _TARGETS = ("jht_read_f64", "jht_read_c128", "jht_spread_f64", "jht_spread_c128",
@@ -178,14 +183,32 @@ def _chebfit_mono(nodes: np.ndarray, f: np.ndarray, D: int) -> np.ndarray:
     return out
 
 
-def _degrees(W: int) -> tuple[int, int]:
-    """The library's polynomial degrees (interior, edge) at stencil width ``W``."""
-    _require()
-    assert _lib is not None
+def _cpu_degrees(W: int) -> tuple[int, int] | None:
+    """The CPU library's polynomial degrees (interior, edge) at stencil width ``W``; None if
+    it is not loaded or does not support ``W``."""
+    if not available() or _lib is None:
+        return None
     D, De = ctypes.c_int64(), ctypes.c_int64()
     if _lib.jht_kernel_degrees(ctypes.c_int64(W), ctypes.byref(D), ctypes.byref(De)):
-        raise ValueError(f"native kernels do not support stencil width {W}")
+        return None
     return D.value, De.value
+
+
+def _stencil_degrees(W: int) -> tuple[int, int] | None:
+    """The polynomial degrees (interior, edge) at stencil width ``W`` of whichever library is
+    loaded (both carry the same table); None if neither is or ``W`` is unsupported."""
+    if available():
+        return _cpu_degrees(W)
+    return _native_cuda.kernel_degrees(W)
+
+
+def _degrees(W: int) -> tuple[int, int]:
+    """:func:`_stencil_degrees`, raising if there are none."""
+    _require_stencil()
+    d = _stencil_degrees(W)
+    if d is None:
+        raise ValueError(f"native kernels do not support stencil width {W}")
+    return d
 
 
 @lru_cache(maxsize=None)
@@ -240,19 +263,41 @@ def _edge_poly(W: int, beta: float, De: int) -> np.ndarray:
 
 
 def supports(plan: NufftPlan) -> bool:
-    """Whether the kernels cover ``plan``: a supported stencil width no wider than the
-    grid, one kernel shape on both axes."""
-    if (not available() or plan.beta_k != plan.beta_m
-            or plan.W > min(plan.nr, plan.nm)):
+    """Whether the stencil kernels (CPU or CUDA, whichever is loaded) cover ``plan``: a
+    supported stencil width no wider than the grid, one kernel shape on both axes."""
+    if plan.beta_k != plan.beta_m or plan.W > min(plan.nr, plan.nm):
         return False
-    D, De = ctypes.c_int64(), ctypes.c_int64()
-    assert _lib is not None
-    return _lib.jht_kernel_degrees(ctypes.c_int64(plan.W), ctypes.byref(D), ctypes.byref(De)) == 0
+    return _stencil_degrees(plan.W) is not None
+
+
+def cuda_stencil(kind: str = "stencil_read") -> bool:
+    """Whether the CUDA library is loaded and implements the stencil's ``kind``
+    (``"stencil_read"`` or ``"stencil_spread"``)."""
+    return _native_cuda.covers(kind, 0)
+
+
+def stencil_branches(fn, kind: str) -> dict:
+    """``platform_dependent`` branches running ``fn`` (a native stencil call) on the platforms
+    whose kernels are loaded and implement ``kind`` (CPU: both; CUDA: :func:`cuda_stencil`), so
+    that no branch traces a call into a library that is not there."""
+    branches = {}
+    if available():
+        branches["cpu"] = fn
+    if cuda_stencil(kind):
+        branches["cuda"] = fn
+    return branches
 
 
 def _require():
     if not available():
         raise RuntimeError(f"jht native kernels unavailable: {why_unavailable}")
+
+
+def _require_stencil():
+    """Raise unless the CPU or the CUDA stencil kernels are loaded."""
+    if not (available() or cuda_stencil()):
+        raise RuntimeError(f"jht native kernels unavailable: CPU: {why_unavailable}; "
+                           f"CUDA: {_native_cuda.why_unavailable}")
 
 
 def _params(plan: NufftPlan) -> dict:
@@ -329,6 +374,38 @@ def _spread_impl(v, x, y, *, nr, nm, **p):
     return out.reshape(batch + (nr, nm))
 
 
+def _cuda_ffi(kind: str, data, x, y, out_shape, *, nk, nr, k0, window, W, nm, beta, order, **_):
+    """The CUDA FFI call (``native/cuda/offgrid.cu``) on batch-major ``data``; its second
+    output, the sort's scratch, is dropped."""
+    D, De = _degrees(W)
+    name = f"jht_cuda_{kind}_{'c128' if jnp.iscomplexobj(data) else 'f64'}"
+    scratch = _native_cuda.stencil_scratch_bytes(x.shape[0], nr, nm)
+    out, _scratch = jax.ffi.ffi_call(name, (jax.ShapeDtypeStruct(out_shape, data.dtype),
+                                            jax.ShapeDtypeStruct((scratch,), jnp.uint8)))(
+        data, x, y,
+        jnp.asarray(_kernel_poly(W, beta, D)), jnp.asarray(_edge_poly(W, beta, De)),
+        jnp.asarray(_kernel_poly(W, beta, D + 1, derivative=True)),
+        W=np.int64(W), scale_k=np.float64(nk / TWO_PI), scale_m=np.float64(nm / TWO_PI),
+        beta=np.float64(beta), order=np.int64(order), k0=np.int64(k0),
+        window=np.int64(window),
+    )
+    return out
+
+
+def _read_cuda(g, x, y, *, nr, nm, **p):
+    batch = g.shape[:-2]
+    B = math.prod(batch)
+    out = _cuda_ffi("read", g.reshape((B, nr, nm)), x, y, (B, x.shape[0]), nr=nr, nm=nm, **p)
+    return out.reshape(batch + x.shape)
+
+
+def _spread_cuda(v, x, y, *, nr, nm, **p):
+    batch = v.shape[:-1]
+    B = math.prod(batch)
+    out = _cuda_ffi("spread", v.reshape((B, x.shape[0])), x, y, (B, nr, nm), nr=nr, nm=nm, **p)
+    return out.reshape(batch + (nr, nm))
+
+
 read_p = Primitive("jht_native_read")  # (*batch, nr, nm) grids, (N,) points -> (*batch, N)
 spread_p = Primitive("jht_native_spread")  # (*batch, N) values, (N,) points -> (*batch, nr, nm)
 read_p.def_abstract_eval(lambda g, x, y, **p: ShapedArray(g.shape[:-2] + x.shape, g.dtype))
@@ -381,17 +458,26 @@ def _spread_jax(v, x, y, *, nr, nm, order, **p):
     return out.reshape(batch + (nr, nm))
 
 
-read_p.def_impl(eager_rule(_read_impl, _read_jax))
-spread_p.def_impl(eager_rule(_spread_impl, _spread_jax))
+def _cuda_ok(kind):
+    return lambda **_: cuda_stencil(kind)
 
-# CPU: the native kernels. Elsewhere the JAX implementation, so that a program holding
-# these primitives (a platform_dependent branch never taken there) lowers on every
-# platform, e.g. for multi-platform export.
-mlir.register_lowering(read_p, mlir.lower_fun(_read_impl, multiple_results=False),
+
+read_p.def_impl(eager_rule(_read_impl, _read_jax, _cuda_ok("stencil_read"), _read_cuda))
+spread_p.def_impl(eager_rule(_spread_impl, _spread_jax, _cuda_ok("stencil_spread"), _spread_cuda))
+
+# CPU and CUDA: the native kernels where they are loaded (chosen when the program is lowered).
+# Elsewhere the JAX implementation, so that a program holding these primitives (a
+# platform_dependent branch never taken there) lowers on every platform, e.g. for
+# multi-platform export.
+mlir.register_lowering(read_p, platform_lowering(_read_impl, _read_jax, cpu_ok), platform="cpu")
+mlir.register_lowering(spread_p, platform_lowering(_spread_impl, _spread_jax, cpu_ok),
                        platform="cpu")
-mlir.register_lowering(spread_p, mlir.lower_fun(_spread_impl, multiple_results=False),
-                       platform="cpu")
-for _platform in ("cuda", "rocm", "tpu"):
+mlir.register_lowering(read_p, platform_lowering(_read_cuda, _read_jax, _cuda_ok("stencil_read")),
+                       platform="cuda")
+mlir.register_lowering(spread_p,
+                       platform_lowering(_spread_cuda, _spread_jax, _cuda_ok("stencil_spread")),
+                       platform="cuda")
+for _platform in ("rocm", "tpu"):
     mlir.register_lowering(read_p, mlir.lower_fun(_read_jax, multiple_results=False),
                            platform=_platform)
     mlir.register_lowering(spread_p, mlir.lower_fun(_spread_jax, multiple_results=False),
@@ -523,11 +609,11 @@ def read(plan: NufftPlan, g, x, y, order: int = 0):
     """Stencil read of the grid ``g`` ``(*batch, nr, nm)`` (float64 or complex128) at the
     points ``x, y`` ``(N,)``: ``(*batch, N)``. ``order`` 1 / 2: with the kernel's d/dx /
     d/dy weights. On a windowed plan a point whose stencil leaves the window reads NaN in the
-    CPU kernel, as does a point with a non-finite coordinate; the JAX implementation run on
-    other platforms clamps its rows to the window (and reads 0 at a non-finite coordinate)
-    instead, so callers reject such points themselves (``_nufft.in_window``,
+    CPU and CUDA kernels, as does a point with a non-finite coordinate; the JAX implementation
+    run on other platforms clamps its rows to the window (and reads 0 at a non-finite
+    coordinate) instead, so callers reject such points themselves (``_nufft.in_window``,
     ``_nufft.coord_ok``)."""
-    _require()
+    _require_stencil()
     g = jnp.asarray(g)
     if g.shape[-2:] != (plan.nr, plan.nm):
         raise ValueError(f"grid must end in ({plan.nr}, {plan.nm}); got {g.shape}")
@@ -536,10 +622,10 @@ def read(plan: NufftPlan, g, x, y, order: int = 0):
 
 def spread(plan: NufftPlan, vals, x, y, order: int = 0):
     """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nr, nm)`` grids. On a
-    windowed plan a point whose stencil leaves the window adds nothing in the CPU kernel (on
-    other platforms it is clamped to the window, as in :func:`read`); a point with a
-    non-finite coordinate adds nothing on any platform."""
-    _require()
+    windowed plan a point whose stencil leaves the window adds nothing in the CPU and CUDA
+    kernels (on other platforms it is clamped to the window, as in :func:`read`); a point
+    with a non-finite coordinate adds nothing on any platform."""
+    _require_stencil()
     vals = jnp.asarray(vals)
     x, y = _points(x, y)
     if vals.shape[-1:] != x.shape:

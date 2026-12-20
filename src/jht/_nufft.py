@@ -258,14 +258,15 @@ def _stencil_sum(wk, wm, gg):
 def _interp_points(plan: NufftPlan, g, x, y):
     """Stencil interpolation of the grid ``g`` at the points: ``sum_ab wk_a wm_b g[a, b]``.
 
-    On CPU the native kernel when :mod:`jht._backend` selects it, else
-    :func:`_interp_points_jax`; the platform is chosen when the program is lowered."""
+    On CPU and CUDA the native kernels when :mod:`jht._backend` selects them and they are
+    loaded there, else :func:`_interp_points_jax`; the platform is chosen when the program is
+    lowered."""
     if _backend.use_native("the off-grid read", plan, g, x, y):
         from . import _native
 
         return jax.lax.platform_dependent(
             g, x, y,
-            cpu=lambda g, x, y: _native.read(plan, g, x, y),
+            **_native.stencil_branches(lambda g, x, y: _native.read(plan, g, x, y), "stencil_read"),
             default=lambda g, x, y: _interp_points_jax(plan, g, x, y),
         )
     return _interp_points_jax(plan, g, x, y)
@@ -353,14 +354,16 @@ def _spread_points(plan: NufftPlan, vals, x, y):
     """Transpose of :func:`_interp_points`: spread point values onto the grid. Real
     ``vals`` give a real grid.
 
-    On CPU the native kernel when :mod:`jht._backend` selects it, else
-    :func:`_spread_points_jax`; the platform is chosen when the program is lowered."""
+    On CPU and CUDA the native kernels when :mod:`jht._backend` selects them and they are
+    loaded there, else :func:`_spread_points_jax`; the platform is chosen when the program is
+    lowered."""
     if _backend.use_native("the off-grid spread", plan, vals, x, y):
         from . import _native
 
         return jax.lax.platform_dependent(
             vals, x, y,
-            cpu=lambda v, x, y: _native.spread(plan, v, x, y),
+            **_native.stencil_branches(lambda v, x, y: _native.spread(plan, v, x, y),
+                                       "stencil_spread"),
             default=lambda v, x, y: _spread_points_jax(plan, v, x, y),
         )
     return _spread_points_jax(plan, vals, x, y)

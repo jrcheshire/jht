@@ -8,8 +8,8 @@ JAX-native spherical harmonic transforms for fields of **spin 0–3** on the **H
 RING** grid and at arbitrary pointings: GPU-capable, fully differentiable, JAX + NumPy at
 runtime (no third-party SHT library). Optional native CPU kernels (`native/`, XLA FFI) replace the
 Legendre contraction, the on-grid ring stage and the off-grid stencil step on CPU, and
-optional native CUDA kernels (`native/cuda/`) the Legendre contraction and the on-grid ring
-stage on NVIDIA GPUs; everything works without them. Validated to nside ≤ 4096 /
+optional native CUDA kernels (`native/cuda/`) the Legendre contraction, the on-grid ring
+stage and the off-grid stencil step on NVIDIA GPUs; everything works without them. Validated to nside ≤ 4096 /
 ℓ_max ≲ 6000. Published on PyPI as `jaxht`; the import name is `jht`.
 
 Out of scope: arbitrary spin, non-HEALPix samplings, and drop-in replacement of a
@@ -29,14 +29,15 @@ nothing in `src/` should assume a particular downstream pipeline.
 | `masked.py` | `pseudo_alm`, `deconvolve`, `wiener`, `constrained_realization`, `wiener_preconditioner`, `SolveInfo` |
 | `_cache.py` | opt-in persistent compilation cache |
 | `_backend.py` | `set_backend` / `get_backend`: JAX or native kernels (each platform its own: CPU, CUDA), decided at trace time |
-| `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread (periodic or theta-windowed grid): FFI primitives with derivative, transpose and batching rules; kernel polynomial fits; loads and registers every FFI target |
+| `_native.py`, `native/src/offgrid.cc` | native off-grid read / spread (periodic or theta-windowed grid): FFI primitives with derivative, transpose and batching rules, lowered per platform (CPU `offgrid.cc`, CUDA `offgrid.cu`); kernel polynomial fits; `stencil_branches` for `platform_dependent` call sites; loads and registers every CPU FFI target |
 | `_native_grid.py`, `native/src/sphere_grid.cc` | native off-grid grid stage: Legendre output <-> oversampled grid (north / south assembly, theta and phi passes, pocketfft) and its transpose; real-linear primitives whose non-CPU lowering is `offgrid._legs_to_grid_jax` / `_grid_to_legs_jax` |
 | `_native_legendre.py`, `native/src/legendre.cc`, `legendre_kernels.inc` | native half-grid Legendre / Wigner-d contraction (spin 0–3, on-grid and the off-grid harmonic stage); dispatch via `platform_dependent`; the `.inc` holds the vector-width-dependent kernels, compiled once per width (AVX-512: 8 doubles for spin s and the fused spin-0 synthesis, 4 for the rest of spin 0); a ready block runs fused (recursion + contraction in registers) for one map where measured faster per ISA (`kFusedByDefault` in legendre.cc), else buffered (`JHT_NATIVE_LEGENDRE_KERNEL=fused\|buffered` forces one) |
 | `_native_ring.py`, `native/src/ring.cc` | native on-grid ring stage (assembly, exact phase, m-fold, per-ring FFTs); real-linear primitives whose non-CPU lowering is `healpix._ring_stage` |
 | `native/third_party/pocketfft/` | vendored pocketfft C++ header (BSD-3-Clause), used by `ring.cc` and `sphere_grid.cc` |
-| `_native_cuda.py` | loads the CUDA library (`$JHT_NATIVE_CUDA_LIB`, package `jht_native_cuda`, or `native/build/`) when JAX has a CUDA backend and the driver supports its CUDA major; registers its Legendre handlers under the CPU targets' names for platform CUDA and the ring stage's pre / post kernels under their own; `covers(kind, spin)` gates the primitives' CUDA lowerings |
+| `_native_cuda.py` | loads the CUDA library (`$JHT_NATIVE_CUDA_LIB`, package `jht_native_cuda`, or `native/build/`) when JAX has a CUDA backend and the driver supports its CUDA major; registers its Legendre handlers under the CPU targets' names for platform CUDA and the ring stage's pre / post kernels and the stencil's read / spread under their own; `covers(kind, spin)` gates the primitives' CUDA lowerings |
 | `native/cuda/common.cuh`, `legendre.cu` | CUDA Legendre contraction (spin 0–3, synthesis + adjoint): thread per ring, recursion in registers, coefficients staged per 32 l; synthesis batch tiles 1/2/4 (bitwise across batch); adjoint block per m, warp butterfly, 4 rings per thread, atomics when rings split over blocks (`$JHT_CUDA_ADJOINT=BT,R` picks a variant) |
 | `native/cuda/ring.cu` | CUDA on-grid ring stage: pre / post kernels around XLA FFTs (belt batched; polar caps by Bluestein at ~log2 nside lengths); the ring primitives' CUDA lowering is `_native_ring._synth_cuda` / `_adj_cuda` |
+| `native/cuda/offgrid.cu` | CUDA off-grid stencil read / spread (the CPU stencil's contract): points counting-sorted by 32 x 32 grid tile per call (CUB scan), read a thread per point (bitwise repeatable), spread a block per tile slice into shared memory then atomics onto the grid; scratch is an extra FFI output sized by `jht_cuda_stencil_scratch_bytes`; lowered from `_native.read_p` / `spread_p` (`_read_cuda` / `_spread_cuda`) |
 
 Docs, one owner per topic (organized for lookup, current state only; history goes in
 `CHANGELOG.md` and git): `docs/getting_started.md` (install, first transforms, tests),
@@ -103,8 +104,9 @@ kernels), `docs/performance.md` (every timing, with its machine and script),
   the pixi env, never `[project.dependencies]`.
 - GPU envs: `pixi run -e gpu ...` (CUDA 12.9) or `-e gpu13` (CUDA 13) on an NVIDIA machine
   (`docs/configuration.md`); `pixi run -e gpu build-native-cuda` builds the CUDA kernels into
-  `native/build/libjht_native_cuda.so`. The CUDA gates are `tests/test_cuda_legendre.py` and
-  `tests/test_cuda_ring.py` (skipped without a GPU and the library); no CI has a GPU, so
+  `native/build/libjht_native_cuda.so`. The CUDA gates are `tests/test_cuda_legendre.py`,
+  `tests/test_cuda_ring.py` and `tests/test_cuda_offgrid.py` (skipped without a GPU and the
+  library); no CI has a GPU, so
   they run on a GPU host before a merge. Lock the CUDA envs from macOS with `osx-arm64` in
   their features' platforms (pixi needs one host-runnable platform per env).
 - Scripts + `ipython %run` for exploration; no notebooks.

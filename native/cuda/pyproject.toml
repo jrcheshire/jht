@@ -9,7 +9,7 @@ build-backend = "scikit_build_core.build"
 # (same sources, built with nvcc 13). Install one of them, matching your JAX's CUDA.
 name = "jaxht-native-cuda12"
 dynamic = ["version"]
-description = "Native CUDA kernels for jaxht: the Legendre contraction and the on-grid ring stage, through the XLA FFI."
+description = "Native CUDA kernels for jaxht: the Legendre contraction, the on-grid ring stage and the off-grid stencil, through the XLA FFI."
 authors = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 maintainers = [{ name = "James Cheshire", email = "cheshire@caltech.edu" }]
 requires-python = ">=3.12"
