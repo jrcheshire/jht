@@ -88,6 +88,11 @@ map. Its adjoint splits an order's rings over several thread blocks when there a
 orders and adds their sums with atomics, so repeated calls agree to rounding (≤ 1e-13), not
 bitwise. Through the ring stage's FFTs a batch and a single map agree to rounding.
 
+The CUDA stencil's read is bitwise repeatable, and a batch equals a loop of single calls. Its
+spread adds into the grid with atomics, so repeated calls, and a batch against single calls,
+agree to rounding (≤ 1e-13), not bitwise; so do the adjoint off-grid transforms and the
+gradients in the aₗₘ that run through it.
+
 ### FFT plan cache
 
 The native CPU ring stage keeps one FFT plan and phase table per ring length for the life
