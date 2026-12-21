@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-21
+
 ### Added
 - **Native CUDA off-grid stencil.** The read at the points and its transpose, the spread, run
   as CUDA kernels on a GPU where `jaxht-native-cuda12` / `-cuda13` is installed: in
@@ -450,7 +452,8 @@ the name `jht` is unavailable on PyPI). GitHub repo and import package stay `jht
   ring assembly) make the adjoint and off-grid forward fast and let nside=2048 compile.
   Parity + diagnostic harnesses `scripts/gpu_check.py`, `scripts/gpu_diagnostic.py`.
 
-[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/jrcheshire/jht/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/jrcheshire/jht/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/jrcheshire/jht/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/jrcheshire/jht/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/jrcheshire/jht/compare/v0.7.0...v0.8.0

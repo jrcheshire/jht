@@ -12724,12 +12724,12 @@ packages:
   requires_dist:
   - jax>=0.12.1
   - numpy>=1.24
-  - jaxht-native-cuda12==0.8.2 ; extra == 'cuda12'
-  - jaxht-native-cuda13==0.8.2 ; extra == 'cuda13'
+  - jaxht-native-cuda12==0.8.3 ; extra == 'cuda12'
+  - jaxht-native-cuda13==0.8.3 ; extra == 'cuda13'
   - mypy ; extra == 'dev'
   - pytest ; extra == 'dev'
   - ruff ; extra == 'dev'
-  - jaxht-native==0.8.2 ; extra == 'native'
+  - jaxht-native==0.8.3 ; extra == 'native'
   - ducc0 ; extra == 'validation'
   - healpy ; extra == 'validation'
   requires_python: '>=3.12'
