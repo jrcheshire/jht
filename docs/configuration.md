@@ -21,10 +21,10 @@ Parts of the transforms have compiled implementations next to the JAX one:
 
 | part | native CPU (`jaxht-native`) | native CUDA (`jaxht-native-cuda12/13`) |
 |---|---|---|
-| Legendre contraction, on-grid (spin 0, 2) and off-grid harmonic stage (spin 0–3) | yes | yes |
+| Legendre contraction, on-grid and off-grid harmonic stage (spin 0–3) | yes | yes |
 | on-grid ring stage (assembly, phase, per-ring FFTs) | yes | yes (FFTs by XLA) |
 | off-grid grid stage (θ and φ passes) | yes | no: JAX |
-| off-grid stencil read and spread | yes | no: JAX |
+| off-grid stencil read and spread | yes | yes |
 
 `jht.set_backend` chooses:
 
@@ -33,8 +33,8 @@ Parts of the transforms have compiled implementations next to the JAX one:
 - **`"jax"`**: always the JAX implementation.
 - **`"native"`**: as `"auto"`, but raises where the native kernels do not cover a call
   (the cases below; `RuntimeError`, or `NotImplementedError` for second derivatives in the
-  points), and at `set_backend` if no native library loaded. On a GPU, parts without CUDA
-  kernels (the off-grid grid stage and stencil) run the JAX implementation.
+  points), and at `set_backend` if no native library loaded. On a GPU, the off-grid grid
+  stage, which has no CUDA kernels, runs the JAX implementation.
 
 What the native kernels cover; outside it `"auto"` runs the JAX implementation:
 
@@ -88,6 +88,11 @@ map. Its adjoint splits an order's rings over several thread blocks when there a
 orders and adds their sums with atomics, so repeated calls agree to rounding (≤ 1e-13), not
 bitwise. Through the ring stage's FFTs a batch and a single map agree to rounding.
 
+The CUDA stencil's read is bitwise repeatable, and a batch equals a loop of single calls. Its
+spread adds into the grid with atomics, so repeated calls, and a batch against single calls,
+agree to rounding (≤ 1e-13), not bitwise; so do the adjoint off-grid transforms and the
+gradients in the aₗₘ that run through it.
+
 ### FFT plan cache
 
 The native CPU ring stage keeps one FFT plan and phase table per ring length for the life
@@ -138,6 +143,8 @@ at its exact length, and the CUDA kernels use their own Bluestein grouping.
 | `JHT_NATIVE_THREADS` | CPU kernels, once | caps the threads of the native CPU kernels |
 | `JHT_NATIVE_LEGENDRE_KERNEL` | CPU kernels, per call | `fused` or `buffered` forces one form of the Legendre contraction (testing and benchmarking) |
 | `JHT_CUDA_ADJOINT` | CUDA kernels, per compiled program | `"BT,R"`: the adjoint contraction's batch tile (1, 2; 4 for spin 0) and rings per thread (1, 2, 4) (testing and tuning; set before the first call) |
+| `JHT_CUDA_READ_PATCH_MIN` | CUDA kernels, per compiled program | fewest points of a 32 × 32 grid tile that the off-grid read reads through shared memory (default 64; `0`: every tile); sparser tiles read the grid directly (testing and tuning; set before the first call) |
+| `JHT_CUDA_SPREAD_PATCH_MIN` | CUDA kernels, per compiled program | fewest points of a 32 × 32 grid tile that the off-grid spread adds through shared memory (default 128 for real data, 8 for complex; `0`: every tile); sparser tiles add onto the grid directly (testing and tuning; set before the first call) |
 | `JHT_TEST_BACKEND` | `tests/conftest.py` | `jax` or `native`: run the test session on that backend |
 | `JHT_CUDA_ARCH` | `native/cuda/build.sh` | nvcc GPU targets (default `-arch=native`) |
 | `JHT_CUDA_MIN_CAPABILITY` | `native/cuda/build.sh` | lowest compute capability (e.g. `80`) recorded in the library and checked at load |

@@ -19,5 +19,5 @@ mkdir -p "$(dirname "$out")"
 nvcc -O3 -std=c++17 -shared -Xcompiler -fPIC --cudart=static -Xcompiler -static-libstdc++,-static-libgcc ${CXX:+-ccbin "$CXX"} $arch \
   ${JHT_CUDA_MIN_CAPABILITY:+-DJHT_CUDA_MIN_CAPABILITY=$JHT_CUDA_MIN_CAPABILITY} \
   -Xlinker --version-script="$here/exports.map" \
-  -I"$inc" -I"$here" "$here/legendre.cu" "$here/ring.cu" -o "$out"
+  -I"$inc" -I"$here" "$here/legendre.cu" "$here/ring.cu" "$here/offgrid.cu" -o "$out"
 echo "built $out with $(nvcc --version | tail -1) ($arch)"

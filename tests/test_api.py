@@ -181,21 +181,29 @@ def test_native_unloadable_library_falls_back(monkeypatch):
 
 
 def test_native_backend_on_a_cuda_only_install(monkeypatch):
-    """With the CUDA kernels alone, under "native" the off-grid stencil (no CUDA kernels) runs
-    the JAX implementation on a GPU and raises on CPU."""
+    """With the CUDA kernels alone, under "native" the off-grid stencil takes the native branch
+    on a GPU (its CUDA branch only: nothing traces into the absent CPU library) and raises on
+    CPU; with no library at all it raises on a GPU too."""
     import pytest
 
-    from jht import _backend, _native, offgrid
+    from jht import _backend, _native, _native_cuda, offgrid
 
     monkeypatch.setattr(_native, "available", lambda: False)
     monkeypatch.setattr(_native, "why_unavailable", "not installed")
+    monkeypatch.setattr(_native, "cuda_stencil", lambda kind="stencil_read": True)
+    monkeypatch.setattr(_native_cuda, "kernel_degrees", lambda W: (13, 18))
     monkeypatch.setattr(_backend, "_cuda_available", lambda: True)
     monkeypatch.setattr(_backend, "_BACKEND", "native")
     plan = offgrid._prepare(8, 0, 1e-10).nplan
     g, x = jnp.zeros((plan.nr, plan.nm)), jnp.zeros(3)
     monkeypatch.setattr(_backend, "default_platform", lambda: "gpu")
-    assert _backend.use_native("the off-grid read", plan, g, x, x) is False
+    assert _backend.use_native("the off-grid read", plan, g, x, x) is True
+    assert set(_native.stencil_branches(lambda *a: None, "stencil_read")) == {"cuda"}
     monkeypatch.setattr(_backend, "default_platform", lambda: "cpu")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _backend.use_native("the off-grid read", plan, g, x, x)
+    monkeypatch.setattr(_native, "cuda_stencil", lambda kind="stencil_read": False)
+    monkeypatch.setattr(_backend, "default_platform", lambda: "gpu")
     with pytest.raises(RuntimeError, match="unavailable"):
         _backend.use_native("the off-grid read", plan, g, x, x)
 

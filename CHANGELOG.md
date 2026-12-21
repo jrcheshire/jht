@@ -6,6 +6,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Native CUDA off-grid stencil.** The read at the points and its transpose, the spread, run
+  as CUDA kernels on a GPU where `jaxht-native-cuda12` / `-cuda13` is installed: in
+  `synthesis_general`, `adjoint_synthesis_general`, `grid_to_points`, `points_to_grid` (with
+  `loc`), their real-DOF wrappers and their gradients, including first derivatives in the
+  points. Before, only the off-grid Legendre step ran in CUDA and the stencil in JAX, whose
+  read spilled per-point intermediates to GPU memory and whose spread was an fp64
+  scatter-add. The kernels sort the points by grid tile, stage dense tiles of the grid in
+  shared memory and give each point a group of lanes, one per stencil column. On a GH200 at
+  10⁷ points and lmax 1000 / 2000 / 4000 the off-grid synthesis takes 1.8 / 1.8 / 1.2× less
+  time than in 0.8.2 (spin 0; spin 2: 2.1 / 2.1 / 1.2×) and the adjoint 2.7 / 2.6 / 1.6× less
+  (spin 2: 2.6 / 2.5 / 1.5×); at 10⁶ points 1.0–1.7× less (unchanged at lmax 4000). Results
+  match the CPU kernels' to rounding (≤ 1.6e-15 relative) and the JAX stencil's (≤ 4.3e-15);
+  the read is bitwise repeatable, the spread (atomic adds) repeatable to rounding.
+- **Prepared points carry the GPU point order.** `prepare_points` also stores the points'
+  order by grid tile (4 B per point), and `grid_to_points` / `points_to_grid` pass it to the
+  CUDA stencil, which then skips its per-call sort (~0.4 ms at 10⁷ points; spin-0 synthesis
+  through `sky_to_grid` + `grid_to_points` at 10⁷ points, lmax 1000: 5.35 ms against 5.76 ms
+  for `synthesis_general`). A point that has moved out of its prepared tile is still
+  computed exactly.
+- `JHT_CUDA_READ_PATCH_MIN` / `JHT_CUDA_SPREAD_PATCH_MIN`: the CUDA stencil's tile-density
+  thresholds for its shared-memory paths (tuning; [configuration.md](docs/configuration.md)).
+- The CUDA kernel-interface version is now 5: a CUDA library built from an older checkout is
+  refused with a message to rebuild it.
+
+### Changed
+- On a GPU, `set_backend("native")` now runs the off-grid stencil on the CUDA kernels; only
+  the off-grid grid stage (θ and φ passes) still runs the JAX implementation there.
+
 ## [0.8.2] - 2026-12-16
 
 ### Fixed

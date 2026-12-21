@@ -20,7 +20,7 @@ piece in [validation.md](validation.md).
 | `_native_legendre.py`, `_native_ring.py`, `_native_grid.py` | primitives for the Legendre contraction, the on-grid ring stage and the off-grid grid stage |
 | `_native_cuda.py` | loads the CUDA library and registers its handlers |
 | `native/src/` | CPU kernels: `legendre.cc` + `legendre_kernels.inc`, `ring.cc`, `offgrid.cc`, `sphere_grid.cc`, `pool.h` (thread pool), `cpu_check.cc` |
-| `native/cuda/` | CUDA kernels: `legendre.cu`, `ring.cu`, `common.cuh` |
+| `native/cuda/` | CUDA kernels: `legendre.cu`, `ring.cu`, `offgrid.cu`, `common.cuh` |
 
 ## On-grid synthesis
 
@@ -190,7 +190,7 @@ gradient; the cell is checked against `loc`, and a point that left it raises `Va
   alongside the weights.
 - **Platform lowering.** Each native primitive lowers per platform: the CPU kernels on CPU,
   the CUDA kernels on a CUDA GPU for the parts they cover (Legendre contraction, on-grid
-  ring stage), the JAX implementation elsewhere. The choice is made when the program is
+  ring stage, off-grid stencil), the JAX implementation elsewhere. The choice is made when the program is
   lowered, by per-platform lowering rules and `jax.lax.platform_dependent`. Eager calls
   dispatch on the device of the first operand.
 
@@ -232,7 +232,10 @@ XLA's CPU thread pool (`pool.h`). The library exports a kernel-interface version
 ## Native CUDA kernels
 
 CUDA C++ through the XLA FFI (`native/cuda/`). The library registers its Legendre handlers
-under the CPU targets' names for platform CUDA, so the same primitives lower to either.
+under the CPU targets' names for platform CUDA, so the same primitives lower to either; the
+ring stage's and the stencil's handlers have targets of their own. Every handler is
+command-buffer compatible: scratch memory is an extra output of the call, never allocated
+inside it.
 
 - **Legendre contraction** (`legendre.cu`, recursion in `common.cuh`). One thread follows
   one ring through every ℓ with its recursion state and sums in registers; only the
@@ -248,6 +251,26 @@ under the CPU targets' names for platform CUDA, so the same primitives lower to 
   Belt rings take one batched FFT; the cap rings go through Bluestein convolutions at
   ~log₂ nside common lengths, so the FFTs are O(log nside) batched calls. Chirp arguments
   are reduced exactly (`n² mod 2N` in integers).
+- **Stencil** (`offgrid.cu`). The CPU stencil's arguments, kernel polynomials and handling of
+  unusable points; the window base and the edge taps' distances are formed with
+  uncontracted operations (`__dmul_rn`, `__dadd_rn`) so they round as in jht. Each call
+  first sorts the points by 32 × 32 grid tile (tile keys and ranks with atomics, a CUB scan
+  of the tile counts, a scatter), ~12 B per point of scratch, unless it is given the order
+  `prepare_points` computed (`grid_to_points` / `points_to_grid`; the `*_sorted` targets).
+  The kernels read the points through that order and check each point's tile, so any order
+  gives the same values.
+  Both kernels give a point a group of 8 or 16 lanes of a warp, one per stencil column, so a
+  group's load or add covers a contiguous stretch of a grid row; each lane evaluates its own
+  column's weights and takes the row weights from the others by shuffles. Both give a block
+  to each tile, or to each slice of up to 1024 of a dense tile's points.
+  - Read: a tile of at least `JHT_CUDA_READ_PATCH_MIN` points (default 64) first copies the
+    tile and its halo of the grid into shared memory and reads from there; a sparser tile
+    reads the grid directly. Each lane sums its column over the stencil rows; the group adds
+    the lanes' terms in a fixed shuffle tree. Bitwise repeatable.
+  - Spread: a tile of at least `JHT_CUDA_SPREAD_PATCH_MIN` points (default 128 for real data,
+    8 for complex) is added into the tile and its halo in shared memory, then that patch onto
+    the grid; a sparser tile's points are added onto the grid directly. Atomics throughout:
+    repeatable to rounding.
 - **Loading** (`_native_cuda.py`). The library is used when JAX has a CUDA backend, the
   driver supports the library's CUDA major version, and every visible GPU meets the
   library's minimum compute capability (`jht_cuda_required_capability`). The runtime and

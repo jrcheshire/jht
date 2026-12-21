@@ -614,13 +614,17 @@ def grid_to_points(grid, points: PreparedPoints, loc=None, *, spin: int = 0):
         from . import _native
 
         x, y, ok = _point_loc(points, plan, loc)
+        tiles = (points.tile_order, points.tile_start)  # the CUDA kernels skip their sort
 
         def read_jax(g, x, y):
             wk, wm = _prepared_weights(points, plan, x, y)
             return _nufft._interp_prepared(plan, g, wk, wm, points.base)
 
         f = jax.lax.platform_dependent(
-            grid, x, y, cpu=lambda g, x, y: _native.read(plan, g, x, y), default=read_jax)
+            grid, x, y,
+            **_native.stencil_branches(lambda g, x, y: _native.read(plan, g, x, y, tiles=tiles),
+                                       "stencil_read"),
+            default=read_jax)
     else:
         wk, wm, ok = _point_weights(points, plan, loc)
         f = _nufft._interp_prepared(plan, grid, wk, wm, points.base)
@@ -647,13 +651,17 @@ def points_to_grid(field, points: PreparedPoints, loc=None, *, spin: int = 0):
         from . import _native
 
         x, y, ok = _point_loc(points, plan, loc)
+        tiles = (points.tile_order, points.tile_start)
 
         def spread_jax(v, x, y):
             wk, wm = _prepared_weights(points, plan, x, y)
             return _nufft._spread_prepared(plan, v, wk, wm, points.base, points.buckets)
 
         g = jax.lax.platform_dependent(
-            v, x, y, cpu=lambda v, x, y: _native.spread(plan, v, x, y), default=spread_jax)
+            v, x, y,
+            **_native.stencil_branches(
+                lambda v, x, y: _native.spread(plan, v, x, y, tiles=tiles), "stencil_spread"),
+            default=spread_jax)
         return _poison(g, ok)
     wk, wm, ok = _point_weights(points, plan, loc)
     return _poison(_nufft._spread_prepared(plan, v, wk, wm, points.base, points.buckets), ok)

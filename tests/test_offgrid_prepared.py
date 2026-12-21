@@ -304,6 +304,31 @@ def test_empty_and_single_point(spin):
     assert _rel(grid_to_sky(points_to_grid(v1, p1, one, spin=spin), spin=spin, lmax=lmax), ref) <= ALG_TOL
 
 
+def test_tile_order():
+    """The CUDA kernels' point order, computed on the host: a permutation of the points,
+    stably sorted by the CUDA_TILE x CUDA_TILE tile of their stencil base on the stored grid,
+    and each tile's first point."""
+    from jht import _nufft
+
+    lmax = 300
+    loc = _mixed_loc(lmax, 3000, 28)
+    pts = prepare_points(loc, lmax=lmax)
+    plan = pts.plan
+    T = _nufft.CUDA_TILE
+    order, start = np.asarray(pts.tile_order), np.asarray(pts.tile_start)
+    ntm = -(-plan.nm // T)
+    assert order.dtype == start.dtype == np.int32
+    assert start.shape == (-(-plan.nr // T) * ntm + 1,) and start[0] == 0
+    np.testing.assert_array_equal(np.sort(order), np.arange(pts.npts))
+    base = np.asarray(pts.base).astype(np.int64)
+    sk = base[:, 0] - plan.k0 if plan.window else base[:, 0] % plan.nk
+    key = (sk // T) * ntm + (base[:, 1] % plan.nm) // T
+    np.testing.assert_array_equal(key[order], np.sort(key, kind="stable"))
+    np.testing.assert_array_equal(start, np.r_[0, np.cumsum(np.bincount(key, minlength=start.size - 1))])
+    same = key[order][1:] == key[order][:-1]
+    assert np.all(order[1:][same] > order[:-1][same])  # stable: in point order within a tile
+
+
 def test_input_validation():
     lmax = 24
     loc = _mixed_loc(lmax, 50, 27)

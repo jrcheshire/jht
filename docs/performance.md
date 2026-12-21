@@ -24,7 +24,8 @@ threads on the M4 Max, times vary by up to ~20% between processes (the efficienc
 - **CPU without it, or `set_backend("jax")`**: the JAX implementation, several times
   slower than the native kernels and with compile times that grow with nside.
 - **NVIDIA GPU with `jaxht[cuda12]` / `[cuda13]`**: CUDA kernels for the Legendre
-  contraction and the on-grid ring stage, the JAX implementation for the rest.
+  contraction, the on-grid ring stage and the off-grid stencil (read and spread), the JAX
+  implementation for the rest (the off-grid grid stage).
 - **GPU without them**: the JAX implementation throughout.
 
 ## On-grid transforms
@@ -166,13 +167,37 @@ scan points run at the same speed to within ~30%. The JAX spread forms `(npts, W
 
 ### GPU
 
-`synthesis_general` at 10⁶ random points, CUDA kernels / JAX implementation on the same GH200
-(the grid stage and stencil are JAX in both), ms:
+Milliseconds, ε = 1e-10, uniform random points, one GH200: the CUDA kernels (Legendre
+contraction and stencil; the grid stage is JAX) / the JAX implementation
+(`scripts/bench_cuda.py --kinds offgrid offgrid_prepared offgrid_adj offgrid_prepared_adj
+--lmax 1000 2000 4000 --npts 1000000 10000000 --spins 0 2`). "Prepared" is the two-stage
+interface on points prepared once (`prepare_points`, outside the timed call), whose CUDA
+stencil skips the per-call point sort.
 
-| | lmax 767, spin 0 | spin 2 | lmax 1535, spin 0 | spin 2 |
-|---|---:|---:|---:|---:|
-| `synthesis_general` | 1.4 / 7.8 | 2.2 / 12.7 | 3.2 / 51 | 5.4 / 103 |
-| `adjoint_synthesis_general` | 2.2 / 7.8 | 3.9 / 14.2 | 4.9 / 51 | 9.7 / 106 |
+| 10⁷ points | lmax 1000 | 2000 | 4000 |
+|---|---:|---:|---:|
+| `synthesis_general`, spin 0 | 5.76 / 22.5 | 8.94 / 86.6 | 28.6 / 679 |
+| `synthesis_general`, spin 2 | 7.21 / 35.6 | 13.4 / 184 | 52.9 / 1476 |
+| `grid_to_points(sky_to_grid(·))`, prepared, spin 0 | 5.35 / 23.2 | 8.59 / 87.0 | 28.1 / 676 |
+| `grid_to_points(sky_to_grid(·))`, prepared, spin 2 | 6.74 / 36.3 | 12.9 / 184 | 52.3 / 1473 |
+| `adjoint_synthesis_general`, spin 0 | 7.69 / 32.7 | 12.2 / 98.9 | 34.8 / 700 |
+| `adjoint_synthesis_general`, spin 2 | 14.6 / 58.7 | 24.0 / 213 | 73.4 / 1610 |
+| `grid_to_sky(points_to_grid(·))`, prepared, spin 0 | 7.32 / 33.4 | 11.9 / 101 | 35.0 / 708 |
+| `grid_to_sky(points_to_grid(·))`, prepared, spin 2 | 14.2 / 59.4 | 23.9 / 214 | 74.7 / 1604 |
+
+| 10⁶ points | lmax 1000 | 2000 | 4000 |
+|---|---:|---:|---:|
+| `synthesis_general`, spin 0 | 1.42 / 13.8 | 4.67 / 74.9 | 23.9 / 666 |
+| `synthesis_general`, spin 2 | 2.20 / 24.1 | 8.46 / 165 | 47.8 / 1468 |
+| `adjoint_synthesis_general`, spin 0 | 1.77 / 14.9 | 6.26 / 75.9 | 28.8 / 673 |
+| `adjoint_synthesis_general`, spin 2 | 3.52 / 26.2 | 13.0 / 169 | 61.6 / 1559 |
+
+- At 10⁶ points the prepared forms take within 3% of the one-call transforms.
+- The stencil alone at 10⁷ points (`--kinds read spread`), ns per point, CUDA / JAX: read
+  0.49–0.57 / 0.99–1.29 (real grid), 0.56–0.65 / 1.33–1.66 (complex); spread 0.66–0.75 /
+  2.0–2.8 (real), 1.24–1.47 / 3.6–5.4 (complex), lmax 1000–4000.
+- At lmax 4000 the Legendre contraction and the grid stage are most of the time (spin 0,
+  10⁷ points: ~15 and ~8 of ~28 ms; `scripts/profile_offgrid_stages.py`).
 
 ## Compile time
 

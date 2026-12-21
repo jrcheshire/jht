@@ -717,7 +717,7 @@ extern "C" int jht_cuda_lowest_device_capability() {
 
 // The kernels' interface version (FFI arguments and their meaning): jht loads a library only
 // if it matches jht._native_cuda._ABI. Bump both when a handler's signature or semantics change.
-extern "C" int jht_cuda_abi() { return 3; }
+extern "C" int jht_cuda_abi() { return 5; }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_legendre_lambda, LambdaImpl, lambda_binding(),
                               {ffi::Traits::kCmdBufferCompatible});

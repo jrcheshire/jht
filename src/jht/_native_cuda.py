@@ -3,7 +3,9 @@
 The library registers its Legendre handlers under the CPU library's target names
 (``jht_legendre_synth`` etc.) for the CUDA platform, so those primitives' implementations are
 shared and the platform being compiled for picks the handler; the ring stage's pre / post
-kernels have targets of their own (``jht_ring_pre_synth`` etc.). It is found as
+kernels and the off-grid stencil's read / spread (``native/cuda/offgrid.cu``, whose calls carry
+a scratch output) have targets of their own (``jht_ring_pre_synth``, ``jht_cuda_read_f64``
+etc.). It is found as
 ``$JHT_NATIVE_CUDA_LIB``, the installed ``jht_native_cuda`` package (pinned to jht's version),
 or ``native/build/libjht_native_cuda.so`` of a source checkout (``native/cuda/build.sh``), and
 loaded only when JAX has a CUDA backend.
@@ -28,13 +30,23 @@ _TARGETS = (("jht_cuda_legendre_lambda", "jht_legendre_lambda"),
             ("jht_cuda_ring_pre_synth", "jht_ring_pre_synth"),
             ("jht_cuda_ring_post_synth", "jht_ring_post_synth"),
             ("jht_cuda_ring_pre_adjoint", "jht_ring_pre_adjoint"),
-            ("jht_cuda_ring_post_adjoint", "jht_ring_post_adjoint"))
+            ("jht_cuda_ring_post_adjoint", "jht_ring_post_adjoint"),
+            ("jht_cuda_read_f64", "jht_cuda_read_f64"),
+            ("jht_cuda_read_c128", "jht_cuda_read_c128"),
+            ("jht_cuda_spread_f64", "jht_cuda_spread_f64"),
+            ("jht_cuda_spread_c128", "jht_cuda_spread_c128"),
+            ("jht_cuda_read_sorted_f64", "jht_cuda_read_sorted_f64"),
+            ("jht_cuda_read_sorted_c128", "jht_cuda_read_sorted_c128"),
+            ("jht_cuda_spread_sorted_f64", "jht_cuda_spread_sorted_f64"),
+            ("jht_cuda_spread_sorted_c128", "jht_cuda_spread_sorted_c128"))
 # (primitive kind, spin) pairs the kernels implement
 _COVERED = frozenset({(k, s) for k in ("legendre_synth", "legendre_adjoint") for s in range(4)}
-                     | {(k, s) for k in ("ring_synth", "ring_adjoint") for s in range(4)})
+                     | {(k, s) for k in ("ring_synth", "ring_adjoint") for s in range(4)}
+                     | {(k, s) for k in ("stencil_read", "stencil_spread") for s in range(4)})
 
-_ABI = 3  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
+_ABI = 5  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
 _state: dict[str, bool] = {}
+_lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages
 
 
@@ -74,7 +86,7 @@ def _capability_problem(need: int, have: int) -> str | None:
 
 
 def _load() -> bool:
-    global why_unavailable
+    global why_unavailable, _lib
     try:
         path = _library_path()
     except RuntimeError as e:
@@ -121,6 +133,9 @@ def _load() -> bool:
     for symbol, target in _TARGETS:
         jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(getattr(lib, symbol)),
                                     platform="CUDA")
+    lib.jht_cuda_stencil_scratch_bytes.restype = ctypes.c_int64
+    lib.jht_cuda_stencil_scratch_bytes.argtypes = [ctypes.c_int64] * 3
+    _lib = lib
     why_unavailable = ""
     return True
 
@@ -142,3 +157,26 @@ def covers(kind: str, spin: int) -> bool:
 def require() -> None:
     if not available():
         raise RuntimeError(f"jht native CUDA kernels unavailable: {why_unavailable}")
+
+
+def kernel_degrees(W: int) -> tuple[int, int] | None:
+    """The stencil kernel's polynomial degrees (interior, edge) at width ``W``, or None if the
+    library is not loaded or does not support ``W``."""
+    if not available() or _lib is None:
+        return None
+    D, De = ctypes.c_int64(), ctypes.c_int64()
+    if _lib.jht_cuda_kernel_degrees(ctypes.c_int64(W), ctypes.byref(D), ctypes.byref(De)):
+        return None
+    return D.value, De.value
+
+
+def stencil_scratch_bytes(npts: int, nrows: int, nm: int) -> int:
+    """Bytes of scratch (the sort buffers) a stencil call of ``npts`` points on an ``nrows x nm``
+    grid needs; raises ``ValueError`` where the kernels cannot take the call."""
+    require()
+    assert _lib is not None
+    n = int(_lib.jht_cuda_stencil_scratch_bytes(npts, nrows, nm))
+    if n < 0:
+        raise ValueError(f"the CUDA stencil kernels cannot take {npts} points on a {nrows} x {nm} "
+                         "grid (at most 2^31 - 1 points)")
+    return n

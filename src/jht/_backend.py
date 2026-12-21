@@ -10,8 +10,9 @@ Some kernels have compiled implementations next to the JAX one.
   ``adjoint_synthesis_general``, ``grid_to_points``, ``points_to_grid`` and their real-DOF
   wrappers).
 * CUDA (``jht._native_cuda``, built from ``native/cuda/``, packages ``jaxht-native-cuda12`` /
-  ``-cuda13``): the Legendre contraction of the on-grid and off-grid transforms and the
-  on-grid ring stage. The off-grid grid stage and stencil run the JAX implementation on GPU.
+  ``-cuda13``): the Legendre contraction of the on-grid and off-grid transforms, the on-grid
+  ring stage and the off-grid stencil read and spread. The off-grid grid stage runs the JAX
+  implementation on GPU.
 
 :func:`set_backend` chooses between the native kernels and the JAX implementation; which
 platform a program runs on is JAX's device placement, and each platform runs its own kernels.
@@ -103,18 +104,20 @@ def get_backend() -> str:
 
 
 def use_native(what: str, plan, data, *coords) -> bool:
-    """Whether a kernel for ``plan`` (a NUFFT plan) on ``data`` at points ``coords`` takes
-    the native CPU branch: a plan the kernels cover, float64 / complex128 data, float64
-    coordinates. Under ``"native"``, raises where it cannot (``what`` names the call),
-    except on a GPU without the CPU kernels: the stencil has no CUDA kernels and runs the JAX
-    implementation there."""
+    """Whether a stencil call for ``plan`` (a NUFFT plan) on ``data`` at points ``coords``
+    takes the native branch (each platform then runs its kernels where they are loaded, the
+    JAX implementation elsewhere): stencil kernels are loaded (on a CPU default device the CPU
+    kernels, on a GPU the CPU or the CUDA ones) and cover the plan, float64 / complex128 data,
+    float64 coordinates. Under ``"native"``, raises where it cannot (``what`` names the
+    call)."""
     if _BACKEND == "jax":
         return False
     _native = _native_module()
     reason = None
-    if _native is None or not _native.available():
-        if _cuda_available() and default_platform() == "gpu":
-            return False
+    if _native is None or not (
+        _native.available()
+        or (default_platform() != "cpu" and _native.cuda_stencil("stencil_read"))
+    ):
         reason = f"are unavailable ({_why()})"
     elif not _native.supports(plan):
         reason = f"do not cover stencil width {plan.W} on a {plan.nk} x {plan.nm} grid"

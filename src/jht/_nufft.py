@@ -258,14 +258,15 @@ def _stencil_sum(wk, wm, gg):
 def _interp_points(plan: NufftPlan, g, x, y):
     """Stencil interpolation of the grid ``g`` at the points: ``sum_ab wk_a wm_b g[a, b]``.
 
-    On CPU the native kernel when :mod:`jht._backend` selects it, else
-    :func:`_interp_points_jax`; the platform is chosen when the program is lowered."""
+    On CPU and CUDA the native kernels when :mod:`jht._backend` selects them and they are
+    loaded there, else :func:`_interp_points_jax`; the platform is chosen when the program is
+    lowered."""
     if _backend.use_native("the off-grid read", plan, g, x, y):
         from . import _native
 
         return jax.lax.platform_dependent(
             g, x, y,
-            cpu=lambda g, x, y: _native.read(plan, g, x, y),
+            **_native.stencil_branches(lambda g, x, y: _native.read(plan, g, x, y), "stencil_read"),
             default=lambda g, x, y: _interp_points_jax(plan, g, x, y),
         )
     return _interp_points_jax(plan, g, x, y)
@@ -353,14 +354,16 @@ def _spread_points(plan: NufftPlan, vals, x, y):
     """Transpose of :func:`_interp_points`: spread point values onto the grid. Real
     ``vals`` give a real grid.
 
-    On CPU the native kernel when :mod:`jht._backend` selects it, else
-    :func:`_spread_points_jax`; the platform is chosen when the program is lowered."""
+    On CPU and CUDA the native kernels when :mod:`jht._backend` selects them and they are
+    loaded there, else :func:`_spread_points_jax`; the platform is chosen when the program is
+    lowered."""
     if _backend.use_native("the off-grid spread", plan, vals, x, y):
         from . import _native
 
         return jax.lax.platform_dependent(
             vals, x, y,
-            cpu=lambda v, x, y: _native.spread(plan, v, x, y),
+            **_native.stencil_branches(lambda v, x, y: _native.spread(plan, v, x, y),
+                                       "stencil_spread"),
             default=lambda v, x, y: _spread_points_jax(plan, v, x, y),
         )
     return _spread_points_jax(plan, vals, x, y)
@@ -410,15 +413,19 @@ class PreparedPoints:
       group size ``K``.  A group is up to ``K`` points sharing one base cell; ``slots``
       index the points (``N`` pads a short group: it addresses an appended zero row),
       ``starts`` is the cell on the stored grid (:func:`_block_starts`);
-    * ``wk``, ``wm`` ``(N, W)`` float64 kernel weights, or ``None`` unless stored.
+    * ``wk``, ``wm`` ``(N, W)`` float64 kernel weights, or ``None`` unless stored;
+    * ``tile_order`` ``(N,)`` int32 and ``tile_start`` ``(ntiles + 1,)`` int32: the points
+      in order of their :data:`CUDA_TILE` x :data:`CUDA_TILE` tile of the stored grid
+      (the CUDA stencil kernels' sort, done once here) and each tile's first point.
 
     Static: ``plan_key = (Nk, Nm, eps, window)`` of the :func:`nufft_plan` it was prepared
     for, and ``npts``.
     """
 
-    def __init__(self, base, buckets, wk, wm, *, plan_key: tuple[int, int, float, bool],
-                 npts: int):
+    def __init__(self, base, buckets, wk, wm, tile_order, tile_start, *,
+                 plan_key: tuple[int, int, float, bool], npts: int):
         self.base, self.buckets, self.wk, self.wm = base, buckets, wk, wm
+        self.tile_order, self.tile_start = tile_order, tile_start
         self.plan_key, self.npts = plan_key, npts
 
     @property
@@ -430,7 +437,8 @@ class PreparedPoints:
         return self.wk is not None
 
     def tree_flatten(self):
-        return (self.base, self.buckets, self.wk, self.wm), (self.plan_key, self.npts)
+        return ((self.base, self.buckets, self.wk, self.wm, self.tile_order, self.tile_start),
+                (self.plan_key, self.npts))
 
     @classmethod
     def tree_unflatten(cls, aux, children):
@@ -508,12 +516,32 @@ def prepare_points_plan(
         for _, slots, p in _group_cells(sk * plan.nm + sm, group_size)
     )
     base = jnp.asarray(np.stack([bk, bm], axis=1).astype(np.int32))
+    tile_order, tile_start = _tile_order(sk, sm, plan.nr, plan.nm)
     wk = wm = None
     if store_weights:
         weights = jax.jit(_weights_from_base, static_argnums=(2, 3, 4))
         wk = weights(jnp.asarray(x), base[:, 0], plan.nk, W, plan.beta_k)
         wm = weights(jnp.asarray(y), base[:, 1], plan.nm, W, plan.beta_m)
-    return PreparedPoints(base, buckets, wk, wm, plan_key=plan_key, npts=x.size)
+    return PreparedPoints(base, buckets, wk, wm, jnp.asarray(tile_order), jnp.asarray(tile_start),
+                          plan_key=plan_key, npts=x.size)
+
+
+CUDA_TILE = 32  # tile edge of the CUDA stencil kernels' point order (kTile, native/cuda/offgrid.cu)
+
+
+def _tile_order(sk, sm, nr: int, nm: int):
+    """The CUDA stencil kernels' point order, on the host: points stably sorted by the
+    :data:`CUDA_TILE` tile of their stencil base ``(sk, sm)`` on the stored grid, and each
+    tile's first point, ``((N,), (ntiles + 1,))`` int32. The kernels check the tile size
+    against the grid and read a point in the wrong tile directly, so a mismatch costs speed
+    only."""
+    ntm = -(-nm // CUDA_TILE)
+    ntiles = -(-nr // CUDA_TILE) * ntm
+    key = (sk // CUDA_TILE) * ntm + sm // CUDA_TILE
+    order = np.argsort(key, kind="stable").astype(np.int32)
+    start = np.zeros(ntiles + 1, np.int64)
+    np.cumsum(np.bincount(key, minlength=ntiles), out=start[1:])
+    return order, start.astype(np.int32)
 
 
 def _weights_from_base(coord, base, n: int, W: int, beta: float):

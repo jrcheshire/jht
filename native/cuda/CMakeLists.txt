@@ -10,7 +10,7 @@ execute_process(
   OUTPUT_VARIABLE XLA_FFI_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE
   COMMAND_ERROR_IS_FATAL ANY)
 
-add_library(jht_native_cuda SHARED legendre.cu ring.cu)
+add_library(jht_native_cuda SHARED legendre.cu ring.cu offgrid.cu)
 set_target_properties(jht_native_cuda PROPERTIES
   PREFIX "lib" SUFFIX ".so"
   CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
