@@ -255,12 +255,22 @@ inside it.
   unusable points; the window base and the edge taps' distances are formed with
   uncontracted operations (`__dmul_rn`, `__dadd_rn`) so they round as in jht. Each call
   first sorts the points by 32 × 32 grid tile (tile keys and ranks with atomics, a CUB scan
-  of the tile counts, a scatter), ~28 B per point of scratch.
-  - Read: a thread per point (in tile order), its row sums in a fixed order; bitwise
-    repeatable.
-  - Spread: a block per tile, or per slice of up to 1024 of a dense tile's points, adds the
-    points' windows into the tile and its halo in shared memory, then that patch onto the
-    grid, both with atomics: repeatable to rounding.
+  of the tile counts, a scatter), ~12 B per point of scratch, unless it is given the order
+  `prepare_points` computed (`grid_to_points` / `points_to_grid`; the `*_sorted` targets).
+  The kernels read the points through that order and check each point's tile, so any order
+  gives the same values.
+  Both kernels give a point a group of 8 or 16 lanes of a warp, one per stencil column, so a
+  group's load or add covers a contiguous stretch of a grid row; each lane evaluates its own
+  column's weights and takes the row weights from the others by shuffles. Both give a block
+  to each tile, or to each slice of up to 1024 of a dense tile's points.
+  - Read: a tile of at least `JHT_CUDA_READ_PATCH_MIN` points (default 64) first copies the
+    tile and its halo of the grid into shared memory and reads from there; a sparser tile
+    reads the grid directly. Each lane sums its column over the stencil rows; the group adds
+    the lanes' terms in a fixed shuffle tree. Bitwise repeatable.
+  - Spread: a tile of at least `JHT_CUDA_SPREAD_PATCH_MIN` points (default 128 for real data,
+    8 for complex) is added into the tile and its halo in shared memory, then that patch onto
+    the grid; a sparser tile's points are added onto the grid directly. Atomics throughout:
+    repeatable to rounding.
 - **Loading** (`_native_cuda.py`). The library is used when JAX has a CUDA backend, the
   driver supports the library's CUDA major version, and every visible GPU meets the
   library's minimum compute capability (`jht_cuda_required_capability`). The runtime and

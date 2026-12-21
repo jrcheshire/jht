@@ -360,31 +360,34 @@ def _ffi(kind: str, data, x, y, out_shape, *, nk, k0, window, W, nm, beta, order
     )
 
 
-def _read_impl(g, x, y, *, nr, nm, **p):
+def _read_impl(g, x, y, *_tiles, nr, nm, **p):
     batch = g.shape[:-2]
     B = math.prod(batch)
     out = _ffi("read", g.reshape((B, nr, nm)), x, y, (B, x.shape[0]), nm=nm, **p)
     return out.reshape(batch + x.shape)
 
 
-def _spread_impl(v, x, y, *, nr, nm, **p):
+def _spread_impl(v, x, y, *_tiles, nr, nm, **p):
     batch = v.shape[:-1]
     B = math.prod(batch)
     out = _ffi("spread", v.reshape((B, x.shape[0])), x, y, (B, nr, nm), nm=nm, **p)
     return out.reshape(batch + (nr, nm))
 
 
-def _cuda_ffi(kind: str, data, x, y, out_shape, *, nk, nr, k0, window, W, nm, beta, order, **_):
+def _cuda_ffi(kind: str, data, x, y, tiles, out_shape, *, nk, nr, k0, window, W, nm, beta, order,
+              **_):
     """The CUDA FFI call (``native/cuda/offgrid.cu``) on batch-major ``data``; its second
-    output, the sort's scratch, is dropped."""
+    output, the scratch, is dropped. ``tiles``: ``()`` (the call sorts the points) or a
+    prepared tile order ``(perm, tile_start)`` (the ``*_sorted`` targets)."""
     D, De = _degrees(W)
-    name = f"jht_cuda_{kind}_{'c128' if jnp.iscomplexobj(data) else 'f64'}"
+    name = (f"jht_cuda_{kind}{'_sorted' if tiles else ''}_"
+            f"{'c128' if jnp.iscomplexobj(data) else 'f64'}")
     scratch = _native_cuda.stencil_scratch_bytes(x.shape[0], nr, nm)
     out, _scratch = jax.ffi.ffi_call(name, (jax.ShapeDtypeStruct(out_shape, data.dtype),
                                             jax.ShapeDtypeStruct((scratch,), jnp.uint8)))(
         data, x, y,
         jnp.asarray(_kernel_poly(W, beta, D)), jnp.asarray(_edge_poly(W, beta, De)),
-        jnp.asarray(_kernel_poly(W, beta, D + 1, derivative=True)),
+        jnp.asarray(_kernel_poly(W, beta, D + 1, derivative=True)), *tiles,
         W=np.int64(W), scale_k=np.float64(nk / TWO_PI), scale_m=np.float64(nm / TWO_PI),
         beta=np.float64(beta), order=np.int64(order), k0=np.int64(k0),
         window=np.int64(window),
@@ -392,25 +395,30 @@ def _cuda_ffi(kind: str, data, x, y, out_shape, *, nk, nr, k0, window, W, nm, be
     return out
 
 
-def _read_cuda(g, x, y, *, nr, nm, **p):
+def _read_cuda(g, x, y, *tiles, nr, nm, **p):
     batch = g.shape[:-2]
     B = math.prod(batch)
-    out = _cuda_ffi("read", g.reshape((B, nr, nm)), x, y, (B, x.shape[0]), nr=nr, nm=nm, **p)
+    out = _cuda_ffi("read", g.reshape((B, nr, nm)), x, y, tiles, (B, x.shape[0]), nr=nr, nm=nm,
+                    **p)
     return out.reshape(batch + x.shape)
 
 
-def _spread_cuda(v, x, y, *, nr, nm, **p):
+def _spread_cuda(v, x, y, *tiles, nr, nm, **p):
     batch = v.shape[:-1]
     B = math.prod(batch)
-    out = _cuda_ffi("spread", v.reshape((B, x.shape[0])), x, y, (B, nr, nm), nr=nr, nm=nm, **p)
+    out = _cuda_ffi("spread", v.reshape((B, x.shape[0])), x, y, tiles, (B, nr, nm), nr=nr, nm=nm,
+                    **p)
     return out.reshape(batch + (nr, nm))
 
 
+# Operands: data, x, y and optionally a prepared tile order (perm (N,), tile_start
+# (ntiles + 1,) int32: PreparedPoints.tile_order / tile_start), which only the CUDA kernels use
+# (they skip their sort); the CPU kernels and the JAX implementation ignore it.
 read_p = Primitive("jht_native_read")  # (*batch, nr, nm) grids, (N,) points -> (*batch, N)
 spread_p = Primitive("jht_native_spread")  # (*batch, N) values, (N,) points -> (*batch, nr, nm)
-read_p.def_abstract_eval(lambda g, x, y, **p: ShapedArray(g.shape[:-2] + x.shape, g.dtype))
+read_p.def_abstract_eval(lambda g, x, y, *t, **p: ShapedArray(g.shape[:-2] + x.shape, g.dtype))
 spread_p.def_abstract_eval(
-    lambda v, x, y, *, nr, nm, **p: ShapedArray(v.shape[:-1] + (nr, nm), v.dtype))
+    lambda v, x, y, *t, nr, nm, **p: ShapedArray(v.shape[:-1] + (nr, nm), v.dtype))
 
 
 class _Shape(NamedTuple):
@@ -426,7 +434,7 @@ class _Shape(NamedTuple):
     nr: int
 
 
-def _read_jax(g, x, y, *, nk, nr, k0, window, nm, W, beta, order):
+def _read_jax(g, x, y, *_tiles, nk, nr, k0, window, nm, W, beta, order):
     """:func:`_read_impl` in JAX (``_nufft._interp_points_jax``; derivative orders by
     ``jvp`` in the points: each output depends on its own point only)."""
     from ._nufft import _interp_points_jax
@@ -445,7 +453,7 @@ def _read_jax(g, x, y, *, nk, nr, k0, window, nm, W, beta, order):
     return out.reshape(batch + x.shape)
 
 
-def _spread_jax(v, x, y, *, nr, nm, order, **p):
+def _spread_jax(v, x, y, *_tiles, nr, nm, order, **p):
     """:func:`_spread_impl` in JAX: the exact transpose of :func:`_read_jax`."""
     batch = v.shape[:-1]
     zero = jnp.zeros((nr, nm), v.dtype)
@@ -503,40 +511,41 @@ def _second_order(order: int, dx, dy) -> bool:
 
 
 def _jax_jvp(jax_fn, primals, tangents, p):
-    """The JVP of a primitive through its JAX implementation ``jax_fn``."""
-    tangents = tuple(ad.instantiate_zeros(t) if _zero(t) else t for t in tangents)
-    return jax.jvp(lambda *a: jax_fn(*a, **p), primals, tangents)
+    """The JVP of a primitive through its JAX implementation ``jax_fn`` (data and points; a
+    tile order does not change the value)."""
+    tangents = tuple(ad.instantiate_zeros(t) if _zero(t) else t for t in tangents[:3])
+    return jax.jvp(lambda *a: jax_fn(*a, **p), primals[:3], tangents)
 
 
 def _read_jvp(primals, tangents, **p):
-    g, x, y = primals
-    dg, dx, dy = tangents
+    g, x, y, *t = primals
+    dg, dx, dy = tangents[:3]
     if _second_order(p["order"], dx, dy):
         return _jax_jvp(_read_jax, primals, tangents, p)
-    out = read_p.bind(g, x, y, **p)
+    out = read_p.bind(g, x, y, *t, **p)
     terms = []
     if not _zero(dg):
-        terms.append(read_p.bind(dg, x, y, **p))
+        terms.append(read_p.bind(dg, x, y, *t, **p))
     if not _zero(dx):
-        terms.append(read_p.bind(g, x, y, **{**p, "order": 1}) * dx)
+        terms.append(read_p.bind(g, x, y, *t, **{**p, "order": 1}) * dx)
     if not _zero(dy):
-        terms.append(read_p.bind(g, x, y, **{**p, "order": 2}) * dy)
+        terms.append(read_p.bind(g, x, y, *t, **{**p, "order": 2}) * dy)
     return out, (sum(terms[1:], terms[0]) if terms else jnp.zeros_like(out))
 
 
 def _spread_jvp(primals, tangents, **p):
-    v, x, y = primals
-    dv, dx, dy = tangents
+    v, x, y, *t = primals
+    dv, dx, dy = tangents[:3]
     if _second_order(p["order"], dx, dy):
         return _jax_jvp(_spread_jax, primals, tangents, p)
-    out = spread_p.bind(v, x, y, **p)
+    out = spread_p.bind(v, x, y, *t, **p)
     terms = []
     if not _zero(dv):
-        terms.append(spread_p.bind(dv, x, y, **p))
+        terms.append(spread_p.bind(dv, x, y, *t, **p))
     if not _zero(dx):
-        terms.append(spread_p.bind(v * dx, x, y, **{**p, "order": 1}))
+        terms.append(spread_p.bind(v * dx, x, y, *t, **{**p, "order": 1}))
     if not _zero(dy):
-        terms.append(spread_p.bind(v * dy, x, y, **{**p, "order": 2}))
+        terms.append(spread_p.bind(v * dy, x, y, *t, **{**p, "order": 2}))
     return out, (sum(terms[1:], terms[0]) if terms else jnp.zeros_like(out))
 
 
@@ -545,18 +554,20 @@ def _linear_in_data(x, y) -> None:
         raise NotImplementedError("the native read and spread are linear in the data only")
 
 
-def _read_transpose(ct, g, x, y, **p):
+def _read_transpose(ct, g, x, y, *t, **p):
     _linear_in_data(x, y)
+    rest = (None,) * (2 + len(t))
     if _zero(ct):
-        return ad.Zero(g.aval), None, None
-    return spread_p.bind(ct, x, y, **p), None, None
+        return (ad.Zero(g.aval),) + rest
+    return (spread_p.bind(ct, x, y, *t, **p),) + rest
 
 
-def _spread_transpose(ct, v, x, y, **p):
+def _spread_transpose(ct, v, x, y, *t, **p):
     _linear_in_data(x, y)
+    rest = (None,) * (2 + len(t))
     if _zero(ct):
-        return ad.Zero(v.aval), None, None
-    return read_p.bind(ct, x, y, **p), None, None
+        return (ad.Zero(v.aval),) + rest
+    return (read_p.bind(ct, x, y, *t, **p),) + rest
 
 
 def _batched_points(x, y, dx, dy):
@@ -568,10 +579,14 @@ def _batched_points(x, y, dx, dy):
 
 
 def _read_batch(args, dims, **p):
-    g, x, y = args
-    dg, dx, dy = dims
+    g, x, y, *t = args
+    dg, dx, dy, *dt = dims
+    keep = t if all(d is None for d in dt) else ()  # a batched tile order is dropped
     if dx is None and dy is None:  # grids batched at fixed points: one kernel call
-        return read_p.bind(jnp.moveaxis(g, dg, 0), x, y, **p), 0
+        if dg is None:
+            return read_p.bind(g, x, y, **p), batching.not_mapped
+        return read_p.bind(jnp.moveaxis(g, dg, 0), x, y, *keep, **p), 0
+    # batched points: a tile order no longer describes them; it is dropped
     size, x, y = _batched_points(x, y, dx, dy)
     if dg is None:  # one grid at several point sets: the sets concatenated
         out = read_p.bind(g, x.reshape(-1), y.reshape(-1), **p)
@@ -581,10 +596,14 @@ def _read_batch(args, dims, **p):
 
 
 def _spread_batch(args, dims, **p):
-    v, x, y = args
-    dv, dx, dy = dims
+    v, x, y, *t = args
+    dv, dx, dy, *dt = dims
+    keep = t if all(d is None for d in dt) else ()  # a batched tile order is dropped
     if dx is None and dy is None:  # values batched at fixed points: one kernel call
-        return spread_p.bind(jnp.moveaxis(v, dv, 0), x, y, **p), 0
+        if dv is None:
+            return spread_p.bind(v, x, y, **p), batching.not_mapped
+        return spread_p.bind(jnp.moveaxis(v, dv, 0), x, y, *keep, **p), 0
+    # batched points: a tile order no longer describes them; it is dropped
     size, x, y = _batched_points(x, y, dx, dy)
     v = jnp.moveaxis(v, dv, 0) if dv is not None else jnp.broadcast_to(v, (size,) + v.shape)
     return jax.lax.map(lambda a: spread_p.bind(*a, **p), (v, x, y)), 0
@@ -605,11 +624,25 @@ def _points(x, y):
     return x, y
 
 
-def read(plan: NufftPlan, g, x, y, order: int = 0):
+def _tiles(tiles, npts: int) -> tuple:
+    """A prepared tile order as primitive operands: ``()`` or ``(perm, tile_start)``."""
+    if tiles is None:
+        return ()
+    perm, start = (jnp.asarray(a, jnp.int32) for a in tiles)
+    if perm.shape != (npts,) or start.ndim != 1:
+        raise ValueError(f"tile order must be ({npts},) and (ntiles + 1,); got {perm.shape}, "
+                         f"{start.shape}")
+    return perm, start
+
+
+def read(plan: NufftPlan, g, x, y, order: int = 0, tiles=None):
     """Stencil read of the grid ``g`` ``(*batch, nr, nm)`` (float64 or complex128) at the
     points ``x, y`` ``(N,)``: ``(*batch, N)``. ``order`` 1 / 2: with the kernel's d/dx /
-    d/dy weights. On a windowed plan a point whose stencil leaves the window reads NaN in the
-    CPU and CUDA kernels, as does a point with a non-finite coordinate; the JAX implementation
+    d/dy weights. ``tiles``: a prepared tile order ``(perm, tile_start)``
+    (:class:`jht._nufft.PreparedPoints`), with which the CUDA kernels skip their sort; it
+    affects speed only (a point not in the tile it is listed under is read directly). On a
+    windowed plan a point whose stencil leaves the window reads NaN in the CPU and CUDA
+    kernels, as does a point with a non-finite coordinate; the JAX implementation
     run on other platforms clamps its rows to the window (and reads 0 at a non-finite
     coordinate) instead, so callers reject such points themselves (``_nufft.in_window``,
     ``_nufft.coord_ok``)."""
@@ -617,11 +650,13 @@ def read(plan: NufftPlan, g, x, y, order: int = 0):
     g = jnp.asarray(g)
     if g.shape[-2:] != (plan.nr, plan.nm):
         raise ValueError(f"grid must end in ({plan.nr}, {plan.nm}); got {g.shape}")
-    return read_p.bind(g, *_points(x, y), **_params(plan), order=order)
+    x, y = _points(x, y)
+    return read_p.bind(g, x, y, *_tiles(tiles, x.shape[0]), **_params(plan), order=order)
 
 
-def spread(plan: NufftPlan, vals, x, y, order: int = 0):
-    """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nr, nm)`` grids. On a
+def spread(plan: NufftPlan, vals, x, y, order: int = 0, tiles=None):
+    """Transpose of :func:`read`: values ``(*batch, N)`` onto ``(*batch, nr, nm)`` grids
+    (``tiles`` as in :func:`read`). On a
     windowed plan a point whose stencil leaves the window adds nothing in the CPU and CUDA
     kernels (on other platforms it is clamped to the window, as in :func:`read`); a point
     with a non-finite coordinate adds nothing on any platform."""
@@ -630,4 +665,4 @@ def spread(plan: NufftPlan, vals, x, y, order: int = 0):
     x, y = _points(x, y)
     if vals.shape[-1:] != x.shape:
         raise ValueError(f"values must end in ({x.shape[0]},); got {vals.shape}")
-    return spread_p.bind(vals, x, y, **_params(plan), order=order)
+    return spread_p.bind(vals, x, y, *_tiles(tiles, x.shape[0]), **_params(plan), order=order)

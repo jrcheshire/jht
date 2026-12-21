@@ -93,8 +93,10 @@ alm2 = jht.grid_to_sky(g, spin=spin, lmax=lmax)      # == adjoint_synthesis_gene
 `prepare_points` runs on the host (NumPy) outside `jit`. It fixes each point's stencil cell
 and groups the points by cell, so the JAX spread in `points_to_grid` on CPU writes one
 `(W, W)` block per group instead of one per point (on GPU the JAX spread is a per-cell
-scatter-add; the native CPU and CUDA kernels use their own spread). A set is valid for every spin at its
-`(lmax, epsilon)`.
+scatter-add; the native CPU and CUDA kernels use their own spread). It also stores the
+points' order by grid tile, with which the CUDA stencil in `grid_to_points` /
+`points_to_grid` skips the sort it does in every one-call transform. A set is valid for
+every spin at its `(lmax, epsilon)`.
 
 - **Matching grid.** Prepare the points with the grid's `lmax` and `epsilon`. The grid
   shape is checked; it depends on `lmax` and `W`, so an `epsilon` that selects another
@@ -138,8 +140,9 @@ with the number of points:
   W = 14. The memory is quadratic in W, so a looser `epsilon` reduces it (W = 10 at
   ε = 1e-8 halves it). On CPU the grouped spread of `points_to_grid` holds one `(W, W)`
   block per group and so needs less on dense point sets.
-- **Native CPU and CUDA kernels.** No `(npts, W, W)` arrays; ~24 B (CPU) or ~28 B (CUDA)
-  per point while a call runs (the points are sorted by grid tile).
+- **Native CPU and CUDA kernels.** No `(npts, W, W)` arrays; ~24 B (CPU) or ~12 B (CUDA)
+  per point while a call runs (the points are sorted by grid tile). Prepared points hold
+  the CUDA kernels' point order, 4 B per point.
 
 ## References
 

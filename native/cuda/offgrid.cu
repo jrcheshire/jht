@@ -10,12 +10,18 @@
 // Each call first puts the points in grid-tile order (kTile x kTile tiles of stencil bases),
 // a counting sort: per-point tile keys and ranks (atomics), an exclusive scan of the tile
 // counts (CUB), a scatter into tile order. Neighbouring threads then touch neighbouring grid
-// memory. The read gives one thread to each point: each output is one thread's sum in a fixed
-// order, so the read is bitwise repeatable. The spread gives one thread block to each tile, or
-// to each slice of at most kSlice of a tile's points: the block adds its points' stencils into
-// the tile and its halo in shared memory, then that patch onto the grid, both with atomic adds,
-// so its sums are repeatable to rounding only. The scratch memory (sort buffers, scan storage,
-// the spread's slice table) is an extra output of the call, sized by
+// memory. Both kernels give each point a group of 8 or 16 lanes of a warp, one lane per stencil
+// column, so that a load or add of the group covers a contiguous stretch of a grid row; each
+// lane computes its own column's weight on both axes and takes the row weights from the other
+// lanes by shuffles. Both give one thread block to each tile, or to each slice of at most kSlice
+// of a tile's points. In the read a tile of enough points first copies its patch of the grid
+// (the tile and its halo) into shared memory; each lane sums its column over the stencil rows
+// and the group adds the lanes' terms in a fixed shuffle tree, so the read is bitwise
+// repeatable. In the spread a tile of enough points is added into such a patch in shared memory,
+// then the patch onto the grid; a sparser tile's points are added onto the grid directly (the
+// patch would cost more than they do). Both paths add with atomics, so the spread's sums are
+// repeatable to rounding only. The scratch memory (sort buffers, scan storage,
+// the slice table) is an extra output of the call, sized by
 // jht_cuda_stencil_scratch_bytes, so the handlers allocate nothing and can be captured in
 // command buffers.
 //
@@ -28,7 +34,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <utility>
 
 #include "xla/ffi/api/ffi.h"
 
@@ -38,7 +46,12 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int64_t kTile = 32;  // tile edge (grid cells) of the point order and the spread
-constexpr int64_t kSlice = 1024;  // most points of one spread block
+constexpr int64_t kSlice = 1024;  // most points of one read or spread block
+constexpr int32_t kPatchMinReal = 128, kPatchMinComplex = 8;  // default patch_min(): see there
+constexpr int32_t kReadPatchMin = 64;  // default of $JHT_CUDA_READ_PATCH_MIN
+// Blocks per SM the read is compiled for: caps its registers at 64 (none spilled), the fastest of
+// 1 - 5 on a GH200 (the read is latency-bound; more resident warps hide it).
+constexpr int kReadBlocks = 4;
 constexpr double kMaxCoord = 4503599627370496.0;  // 2^52: larger grid positions are unusable
 
 ffi::Error cuda_error(cudaError_t e) {
@@ -143,45 +156,44 @@ __device__ __forceinline__ double edge_derivative(double d, double sign, double 
   return -sign * exp(beta * (r - 1.0)) * beta * (1.0 - a) / r * (2.0 / W);
 }
 
-// The W kernel weights of one axis at coordinate c (DER: their derivatives in c); returns the
-// stencil base. offgrid.cc's axis_weights.
+// Kernel weight q (0 .. W-1) of one axis (DER: its derivative in the coordinate), from base_of's
+// u and edge distances; offgrid.cc's axis_weights, one tap at a time.
 template <int W, bool DER>
-__device__ __forceinline__ int64_t axis_weights(double c, double scale, const Kernel& k,
-                                                double* w) {
+__device__ __forceinline__ double tap_weight(int q, double u, double delta0, double delta1,
+                                             double scale, const Kernel& k) {
   constexpr int I = W - 2;
-  constexpr int D = DER ? Degrees<W>::Dd : Degrees<W>::D;
-  constexpr int De = Degrees<W>::De;
-  double u, delta, delta1;
-  const int64_t base = base_of<W>(c, scale, &u, &delta, &delta1);
-  const double* __restrict__ pc = DER ? k.cd : k.c;
-  double acc[I];
+  if (q == 0 || q == W - 1) {
+    const double d = q == 0 ? delta0 : delta1;
+    if constexpr (DER) {
+      return scale * edge_derivative<W>(d, q == 0 ? 1.0 : -1.0, k.beta);
+    } else {
+      constexpr int De = Degrees<W>::De;
+      const double s = __dsub_rn(__dmul_rn(2.0, sqrt(d)), 1.0);
+      double e = __ldg(k.e + De);
 #pragma unroll
-  for (int j = 0; j < I; ++j) acc[j] = __ldg(pc + D * I + j);
-#pragma unroll
-  for (int d = D - 1; d >= 0; --d)
-#pragma unroll
-    for (int j = 0; j < I; ++j) acc[j] = fma(acc[j], u, __ldg(pc + d * I + j));
-  if constexpr (DER) {  // dt/dc = scale
-#pragma unroll
-    for (int j = 0; j < I; ++j) w[j + 1] = scale * acc[j];
-    w[0] = scale * edge_derivative<W>(delta, 1.0, k.beta);
-    w[W - 1] = scale * edge_derivative<W>(delta1, -1.0, k.beta);
-  } else {
-    const double s0 = __dsub_rn(__dmul_rn(2.0, sqrt(delta)), 1.0);
-    const double s1 = __dsub_rn(__dmul_rn(2.0, sqrt(delta1)), 1.0);
-    double e0 = __ldg(k.e + De), e1 = e0;
-#pragma unroll
-    for (int d = De - 1; d >= 0; --d) {
-      const double ed = __ldg(k.e + d);
-      e0 = fma(e0, s0, ed);
-      e1 = fma(e1, s1, ed);
+      for (int j = De - 1; j >= 0; --j) e = fma(e, s, __ldg(k.e + j));
+      return d > 0.0 ? e : 0.0;
     }
-#pragma unroll
-    for (int j = 0; j < I; ++j) w[j + 1] = acc[j];
-    w[0] = delta > 0.0 ? e0 : 0.0;
-    w[W - 1] = delta1 > 0.0 ? e1 : 0.0;
   }
-  return base;
+  constexpr int D = DER ? Degrees<W>::Dd : Degrees<W>::D;
+  const double* __restrict__ pc = (DER ? k.cd : k.c) + (q - 1);
+  double acc = __ldg(pc + D * I);
+#pragma unroll
+  for (int d = D - 1; d >= 0; --d) acc = fma(acc, u, __ldg(pc + d * I));
+  if constexpr (DER) return scale * acc;
+  return acc;
+}
+
+// Lanes per point in the read and the spread: one per stencil column.
+template <int W>
+__host__ __device__ constexpr int group_of() {
+  return W <= 8 ? 8 : 16;
+}
+
+// The lanes of the calling thread's group: G consecutive lanes of its warp (G divides 32).
+template <int G>
+__device__ __forceinline__ unsigned group_mask() {
+  return ((1u << G) - 1u) << (threadIdx.x % 32 / G * G);
 }
 
 // --------------------------------------------------------------------------- //
@@ -191,8 +203,6 @@ struct Scratch {
   int32_t* key;    // (N,) tile of each point
   int32_t* rank;   // (N,) its place among its tile's points
   int32_t* perm;   // (N,) original index of the k-th point in tile order
-  double* xs;      // (N,) coordinates in tile order
-  double* ys;
   int32_t* count;  // (ntiles + 1,) points per tile (last: 0)
   int32_t* start;  // (ntiles + 1,) first point of each tile in tile order (last: N)
   int32_t* nsub;       // (ntiles + 1,) spread slices per tile (last: 0)
@@ -203,7 +213,7 @@ struct Scratch {
 };
 
 struct Layout {
-  size_t key, rank, perm, xs, ys, count, start, nsub, sub_start, sub_tile, temp, temp_bytes, total;
+  size_t key, rank, perm, count, start, nsub, sub_start, sub_tile, temp, temp_bytes, total;
 };
 
 // An upper bound on the spread's slices: ceil(c / kSlice) <= c / kSlice + 1 per tile.
@@ -226,8 +236,6 @@ Layout layout(int64_t npts, int64_t ntiles) {
   L.key = take(n * sizeof(int32_t));
   L.rank = take(n * sizeof(int32_t));
   L.perm = take(n * sizeof(int32_t));
-  L.xs = take(n * sizeof(double));
-  L.ys = take(n * sizeof(double));
   L.count = take(t * sizeof(int32_t));
   L.start = take(t * sizeof(int32_t));
   L.nsub = take(t * sizeof(int32_t));
@@ -246,8 +254,6 @@ Scratch carve(uint8_t* base, const Layout& L) {
   return Scratch{reinterpret_cast<int32_t*>(base + L.key),
                  reinterpret_cast<int32_t*>(base + L.rank),
                  reinterpret_cast<int32_t*>(base + L.perm),
-                 reinterpret_cast<double*>(base + L.xs),
-                 reinterpret_cast<double*>(base + L.ys),
                  reinterpret_cast<int32_t*>(base + L.count),
                  reinterpret_cast<int32_t*>(base + L.start),
                  reinterpret_cast<int32_t*>(base + L.nsub),
@@ -274,16 +280,26 @@ __global__ void key_kernel(const double* __restrict__ x, const double* __restric
   rank[i] = atomicAdd(count + t, 1);
 }
 
-__global__ void place_kernel(const double* __restrict__ x, const double* __restrict__ y,
-                             int64_t npts, const int32_t* __restrict__ key,
+__global__ void place_kernel(int64_t npts, const int32_t* __restrict__ key,
                              const int32_t* __restrict__ rank, const int32_t* __restrict__ start,
-                             int32_t* perm, double* xs, double* ys) {
+                             int32_t* perm) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= npts) return;
-  const int32_t at = start[key[i]] + rank[i];
-  perm[at] = static_cast<int32_t>(i);
-  xs[at] = x[i];
-  ys[at] = y[i];
+  perm[start[key[i]] + rank[i]] = static_cast<int32_t>(i);
+}
+
+// A caller's tile order (prepared points): the tiles' first points, clamped into [0, npts] and
+// made non-decreasing, and their counts. Any permutation is then safe to use: a point outside
+// the tile it is listed under is read or spread directly (see the kernels).
+__global__ void given_order_kernel(const int32_t* __restrict__ given, int64_t ntiles,
+                                   int64_t npts, int32_t* start, int32_t* count) {
+  const int64_t t = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (t > ntiles) return;
+  auto clamp = [npts](int64_t v) { return v < 0 ? int64_t{0} : (v > npts ? npts : v); };
+  const int64_t s0 = clamp(given[t]);
+  const int64_t s1 = t < ntiles ? clamp(given[t + 1]) : s0;
+  start[t] = static_cast<int32_t>(s0);
+  count[t] = static_cast<int32_t>(s1 > s0 ? s1 - s0 : 0);
 }
 
 template <int W>
@@ -300,60 +316,109 @@ ffi::Error sort_points(cudaStream_t stream, const double* x, const double* y, in
                                                           static_cast<int>(ntiles + 1), stream);
       e != cudaSuccess)
     return cuda_error(e);
-  place_kernel<<<blocks(npts), kThreads, 0, stream>>>(x, y, npts, s.key, s.rank, s.start, s.perm,
-                                                      s.xs, s.ys);
+  place_kernel<<<blocks(npts), kThreads, 0, stream>>>(npts, s.key, s.rank, s.start, s.perm);
   return launch_status();
 }
 
 // --------------------------------------------------------------------------- //
-// read: out[b, i] = sum_ab wk_a(x_i) wm_b(y_i) grid[b, ...], one thread per (sorted) point
+// read: out[b, i] = sum_ab wk_a(x_i) wm_b(y_i) grid[b, ...], one block per tile slice, a group
+// of G lanes per point (points by perm): lane q sums column q over the rows, taking each row
+// weight from lane a by a shuffle, and the group sums wm_q times those in a shuffle tree. A tile
+// of at least patch_min points first copies its patch of the grid (stored rows r0 .. r0 + S - 1,
+// columns c0 .. c0 + S - 1, wrapped as the stencils wrap) into shared memory, and its points
+// read from there; a sparser tile's points, and any point not in the tile it is listed under (a
+// caller's order), read the grid directly. Both read the same values in the same order, so the
+// read is bitwise repeatable.
 // --------------------------------------------------------------------------- //
 template <int C, int W, bool DX, bool DY>
-__global__ void read_kernel(const double* __restrict__ grid, const double* __restrict__ xs,
-                            const double* __restrict__ ys, const int32_t* __restrict__ perm,
-                            int64_t npts, int64_t B, Axis ak, Axis am, Kernel k,
-                            double* __restrict__ out) {
-  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= npts) return;
-  const double x = xs[i], y = ys[i];
-  const int64_t dst = perm[i];
+__global__ void __launch_bounds__(kThreads, kReadBlocks)
+    read_kernel(const double* __restrict__ grid, const double* __restrict__ px,
+                const double* __restrict__ py, const int32_t* __restrict__ perm,
+                const int32_t* __restrict__ start, const int32_t* __restrict__ count,
+                const int32_t* __restrict__ sub_start, const int32_t* __restrict__ sub_tile,
+                int64_t ntiles, int64_t ntm, int64_t npts, int64_t B, Axis ak, Axis am, Kernel k,
+                int32_t patch_min, double* __restrict__ out) {
+  constexpr int S = static_cast<int>(kTile) + W - 1;
+  constexpr int G = group_of<W>();
+  extern __shared__ double patch[];  // (S, S) x C
+  const int64_t s = blockIdx.x;
+  if (s >= sub_start[ntiles]) return;
+  const int64_t t = sub_tile[s];
+  const int64_t lo = start[t] + (s - sub_start[t]) * kSlice;
+  const int64_t end = static_cast<int64_t>(start[t]) + count[t];
+  const int64_t hi = lo + kSlice < end ? lo + kSlice : end;
+  const int64_t r0 = (t / ntm) * kTile, c0 = (t % ntm) * kTile;
   const int64_t nk = ak.n, nm = am.n, plane = C * nk * nm;
-  double wk[W], wm[W];
-  const int64_t bk = axis_weights<W, DX>(x, ak.scale, k, wk);
-  const int64_t bm = axis_weights<W, DY>(y, am.scale, k, wm);
-  const int64_t ks = row_start(ak, bk);
-  if (!in_grid(ak, ks, W) || !valid_coord(x, ak.scale) || !valid_coord(y, am.scale)) {
-    for (int64_t b = 0; b < B; ++b)
-#pragma unroll
-      for (int c = 0; c < C; ++c) out[b * C * npts + C * dst + c] = quiet_nan();
-    return;
-  }
-  const int64_t m0 = wrap(bm, nm);
+  const bool shared = count[t] >= patch_min;  // the same for the whole block
+  const int q = static_cast<int>(threadIdx.x % G);
+  const bool tap = q < W;
+  const unsigned mask = group_mask<G>();
   for (int64_t b = 0; b < B; ++b) {
     const double* g0 = grid + b * plane;
-    double acc[C];
+    if (shared) {
+      for (int e = threadIdx.x; e < S * S; e += blockDim.x) {
+        int64_t gr = r0 + e / S;
+        const bool row = ak.periodic || gr < nk;  // rows beyond a window: never read
+        if (ak.periodic) gr %= nk;
+        const int64_t gc = (c0 + e % S) % nm;
 #pragma unroll
-    for (int c = 0; c < C; ++c) acc[c] = 0.0;
+        for (int c = 0; c < C; ++c)
+          patch[C * e + c] = row ? __ldg(g0 + C * (gr * nm + gc) + c) : 0.0;
+      }
+      __syncthreads();
+    }
+    for (int64_t i = lo + threadIdx.x / G; i < hi; i += blockDim.x / G) {
+      const int64_t dst = perm[i];
+      if (dst < 0 || dst >= npts) continue;  // the whole group (a caller's order)
+      const double x = px[dst], y = py[dst];
+      double uk, dk0, dk1, um, dm0, dm1;
+      const int64_t ks = row_start(ak, base_of<W>(x, ak.scale, &uk, &dk0, &dk1));
+      const int64_t bm = base_of<W>(y, am.scale, &um, &dm0, &dm1);
+      if (!in_grid(ak, ks, W) || !valid_coord(x, ak.scale) || !valid_coord(y, am.scale)) {
+        if (q == 0)
 #pragma unroll
-    for (int a = 0; a < W; ++a) {
-      int64_t r = ks + a;
-      if (ak.periodic && r >= nk) r -= nk;
-      const double* row = g0 + C * r * nm;
-      double s[C];
+          for (int c = 0; c < C; ++c) out[b * C * npts + C * dst + c] = quiet_nan();
+        continue;  // the whole group
+      }
+      const double wkq = tap ? tap_weight<W, DX>(q, uk, dk0, dk1, ak.scale, k) : 0.0;
+      const double wmq = tap ? tap_weight<W, DY>(q, um, dm0, dm1, am.scale, k) : 0.0;
+      const int64_t m0 = wrap(bm, nm);
+      double acc[C];
 #pragma unroll
-      for (int c = 0; c < C; ++c) s[c] = 0.0;
+      for (int c = 0; c < C; ++c) acc[c] = 0.0;
+      const int64_t lk = ks - r0, lm = m0 - c0;  // in [0, kTile): the point is in this tile
+      if (shared && lk >= 0 && lk < kTile && lm >= 0 && lm < kTile) {
+        const double* p = patch + C * (lk * S + lm + q);
 #pragma unroll
-      for (int q = 0; q < W; ++q) {
+        for (int a = 0; a < W; ++a) {
+          const double wa = __shfl_sync(mask, wkq, a, G);
+          if (tap)
+#pragma unroll
+            for (int c = 0; c < C; ++c) acc[c] = fma(wa, p[C * a * S + c], acc[c]);
+        }
+      } else {
         int64_t col = m0 + q;
         if (col >= nm) col -= nm;
+        const int aw = ak.periodic && nk - ks < W ? static_cast<int>(nk - ks) : W;
+        const double* p = g0 + C * (ks * nm + col);
 #pragma unroll
-        for (int c = 0; c < C; ++c) s[c] = fma(wm[q], __ldg(row + C * col + c), s[c]);
+        for (int a = 0; a < W; ++a) {
+          const double wa = __shfl_sync(mask, wkq, a, G);
+          if (tap)
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+              acc[c] = fma(wa, __ldg(p + C * a * nm - (a >= aw ? plane : 0) + c), acc[c]);
+        }
       }
 #pragma unroll
-      for (int c = 0; c < C; ++c) acc[c] = fma(wk[a], s[c], acc[c]);
-    }
+      for (int c = 0; c < C; ++c) {
+        double v = wmq * acc[c];
 #pragma unroll
-    for (int c = 0; c < C; ++c) out[b * C * npts + C * dst + c] = acc[c];
+        for (int o = G / 2; o > 0; o /= 2) v += __shfl_down_sync(mask, v, o, G);
+        if (q == 0) out[b * C * npts + C * dst + c] = v;
+      }
+    }
+    if (shared) __syncthreads();  // before the next batch's patch
   }
 }
 
@@ -375,20 +440,23 @@ __global__ void slice_fill_kernel(const int32_t* __restrict__ nsub,
   for (int32_t j = 0; j < nsub[t]; ++j) sub_tile[sub_start[t] + j] = static_cast<int32_t>(t);
 }
 
-// Block s: slice j of tile t = sub_tile[s], its points [lo, hi) in tile order. The patch in
-// shared memory holds stored rows r0 .. r0 + S - 1 and columns c0 .. c0 + S - 1 (S = kTile + W -
-// 1: every stencil starting in the tile), un-wrapped; it is added onto the grid wrapping the
-// columns (and the rows on a periodic axis) and dropping rows beyond a window. Blocks past the
-// slice count (the launch takes an upper bound) return at once.
+// Block s: slice j of tile t = sub_tile[s], its points [lo, hi) in tile order, a group of G lanes
+// per point, lane q adding the point's column q. A tile of at least patch_min points goes through
+// the patch in shared memory: it holds stored rows r0 .. r0 + S - 1 and columns c0 .. c0 + S - 1
+// (S = kTile + W - 1: every stencil starting in the tile), un-wrapped, and is added onto the grid
+// wrapping the columns (and the rows on a periodic axis) and dropping rows beyond a window. A
+// sparser tile's points add onto the grid directly. Blocks past the slice count (the launch
+// takes an upper bound) return at once.
 template <int C, int W, bool DX, bool DY>
-__global__ void spread_kernel(const double* __restrict__ vals, const double* __restrict__ xs,
-                              const double* __restrict__ ys, const int32_t* __restrict__ perm,
+__global__ void spread_kernel(const double* __restrict__ vals, const double* __restrict__ px,
+                              const double* __restrict__ py, const int32_t* __restrict__ perm,
                               const int32_t* __restrict__ start, const int32_t* __restrict__ count,
                               const int32_t* __restrict__ sub_start,
                               const int32_t* __restrict__ sub_tile, int64_t ntiles, int64_t ntm,
                               int64_t npts, int64_t B, Axis ak, Axis am, Kernel k,
-                              double* __restrict__ grid) {
+                              int32_t patch_min, double* __restrict__ grid) {
   constexpr int S = static_cast<int>(kTile) + W - 1;
+  constexpr int G = group_of<W>();
   extern __shared__ double patch[];  // (S, S) x C
   const int64_t s = blockIdx.x;
   if (s >= sub_start[ntiles]) return;
@@ -398,31 +466,55 @@ __global__ void spread_kernel(const double* __restrict__ vals, const double* __r
   const int64_t hi = lo + kSlice < end ? lo + kSlice : end;
   const int64_t r0 = (t / ntm) * kTile, c0 = (t % ntm) * kTile;
   const int64_t nk = ak.n, nm = am.n, plane = C * nk * nm;
+  const bool shared = count[t] >= patch_min;  // the same for the whole block
+  const int q = static_cast<int>(threadIdx.x % G);
+  const bool tap = q < W;
+  const unsigned mask = group_mask<G>();
   for (int64_t b = 0; b < B; ++b) {
-    for (int e = threadIdx.x; e < C * S * S; e += blockDim.x) patch[e] = 0.0;
-    __syncthreads();
-    for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
-      const double x = xs[i], y = ys[i];
-      double wk[W], wm[W];
-      const int64_t ks = row_start(ak, axis_weights<W, DX>(x, ak.scale, k, wk));
+    if (shared) {
+      for (int e = threadIdx.x; e < C * S * S; e += blockDim.x) patch[e] = 0.0;
+      __syncthreads();
+    }
+    for (int64_t i = lo + threadIdx.x / G; i < hi; i += blockDim.x / G) {
+      const int64_t src = perm[i];
+      if (src < 0 || src >= npts) continue;  // the whole group (a caller's order)
+      const double x = px[src], y = py[src];
+      double uk, dk0, dk1, um, dm0, dm1;
+      const int64_t ks = row_start(ak, base_of<W>(x, ak.scale, &uk, &dk0, &dk1));
+      const int64_t bm = base_of<W>(y, am.scale, &um, &dm0, &dm1);
       if (!in_grid(ak, ks, W) || !valid_coord(x, ak.scale) || !valid_coord(y, am.scale)) continue;
-      const int64_t lm = wrap(axis_weights<W, DY>(y, am.scale, k, wm), nm) - c0;
-      const int64_t lk = ks - r0;  // both in [0, kTile): the tile the point was sorted into
-      const double* v = vals + b * C * npts + C * static_cast<int64_t>(perm[i]);
+      const double wkq = tap ? tap_weight<W, DX>(q, uk, dk0, dk1, ak.scale, k) : 0.0;
+      const double wmq = tap ? tap_weight<W, DY>(q, um, dm0, dm1, am.scale, k) : 0.0;
+      double wk[W];
+#pragma unroll
+      for (int a = 0; a < W; ++a) wk[a] = __shfl_sync(mask, wkq, a, G);
+      if (!tap) continue;
+      const int64_t m0 = wrap(bm, nm);
+      const double* v = vals + b * C * npts + C * src;
       double vv[C];
 #pragma unroll
       for (int c = 0; c < C; ++c) vv[c] = v[c];
+      const int64_t lk = ks - r0, lm = m0 - c0;  // in [0, kTile): the point is in this tile
+      if (shared && lk >= 0 && lk < kTile && lm >= 0 && lm < kTile) {
+        double* p = patch + C * (lk * S + lm + q);
 #pragma unroll
-      for (int a = 0; a < W; ++a) {
-        double* row = patch + C * ((lk + a) * S + lm);
+        for (int a = 0; a < W; ++a)
 #pragma unroll
-        for (int c = 0; c < C; ++c) {
-          const double f = wk[a] * vv[c];
+          for (int c = 0; c < C; ++c) atomicAdd(p + C * a * S + c, wmq * (wk[a] * vv[c]));
+      } else {
+        int64_t col = m0 + q;
+        if (col >= nm) col -= nm;
+        double* g0 = grid + b * plane + C * col;
 #pragma unroll
-          for (int q = 0; q < W; ++q) atomicAdd(row + C * q + c, wm[q] * f);
+        for (int a = 0; a < W; ++a) {
+          int64_t r = ks + a;
+          if (ak.periodic && r >= nk) r -= nk;
+#pragma unroll
+          for (int c = 0; c < C; ++c) atomicAdd(g0 + C * r * nm + c, wmq * (wk[a] * vv[c]));
         }
       }
     }
+    if (!shared) continue;
     __syncthreads();
     for (int e = threadIdx.x; e < S * S; e += blockDim.x) {
       int64_t gr = r0 + e / S;
@@ -445,6 +537,8 @@ __global__ void spread_kernel(const double* __restrict__ vals, const double* __r
 // --------------------------------------------------------------------------- //
 struct Call {
   cudaStream_t stream;
+  const int32_t* given_perm;   // a caller's tile order (prepared points), or null: sort
+  const int32_t* given_start;
   const double* data;  // grids (read) or values (spread), batch-major, re/im interleaved
   const double* x;
   const double* y;
@@ -455,11 +549,58 @@ struct Call {
   Scratch s;
 };
 
+// The points in tile order: sorted here, or the caller's order (perm and tiles' first points).
+template <int W>
+ffi::Error order_points(Call& a, int64_t ntiles) {
+  if (a.given_perm == nullptr) return sort_points<W>(a.stream, a.x, a.y, a.npts, a.ak, a.am, a.s);
+  a.s.perm = const_cast<int32_t*>(a.given_perm);  // read only
+  given_order_kernel<<<blocks(ntiles + 1), kThreads, 0, a.stream>>>(a.given_start, ntiles, a.npts,
+                                                                   a.s.start, a.s.count);
+  return launch_status();
+}
+
+// The slice table of the read and the spread: tiles cut into slices of at most kSlice points
+// (after sort_points).
+ffi::Error slice_points(const Call& a, int64_t ntiles) {
+  slice_count_kernel<<<blocks(ntiles + 1), kThreads, 0, a.stream>>>(a.s.count, ntiles, a.s.nsub);
+  size_t temp_bytes = a.s.temp_bytes;
+  if (const cudaError_t e = cub::DeviceScan::ExclusiveSum(a.s.temp, temp_bytes, a.s.nsub,
+                                                          a.s.sub_start,
+                                                          static_cast<int>(ntiles + 1), a.stream);
+      e != cudaSuccess)
+    return cuda_error(e);
+  slice_fill_kernel<<<blocks(ntiles), kThreads, 0, a.stream>>>(a.s.nsub, a.s.sub_start, ntiles,
+                                                               a.s.sub_tile);
+  return launch_status();
+}
+
+// A non-negative integer from the environment variable name, else fallback.
+int32_t env_count(const char* name, int32_t fallback) {
+  if (const char* e = std::getenv(name)) {
+    char* end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    if (end != e && *end == '\0' && v >= 0)
+      return v > INT32_MAX ? INT32_MAX : static_cast<int32_t>(v);
+  }
+  return fallback;
+}
+
+// The fewest points of a tile read through shared memory: $JHT_CUDA_READ_PATCH_MIN if set
+// (tuning, tests; 0: every tile), else kReadPatchMin, the fastest of 0, 4, 16, 64 and never on
+// a GH200. Read when the handler runs; a compiled program keeps the value it first ran with
+// (command buffers), as JHT_CUDA_ADJOINT.
 template <int C, int W, bool DX, bool DY>
-ffi::Error run_read(const Call& a) {
-  if (auto e = sort_points<W>(a.stream, a.x, a.y, a.npts, a.ak, a.am, a.s); e.failure()) return e;
-  read_kernel<C, W, DX, DY><<<blocks(a.npts), kThreads, 0, a.stream>>>(
-      a.data, a.s.xs, a.s.ys, a.s.perm, a.npts, a.B, a.ak, a.am, a.k, a.out);
+ffi::Error run_read(Call a) {
+  const int64_t ntm = tiles_of(a.am.n), ntiles = tiles_of(a.ak.n) * ntm;
+  if (auto e = order_points<W>(a, ntiles); e.failure()) return e;
+  if (auto e = slice_points(a, ntiles); e.failure()) return e;
+  constexpr int S = static_cast<int>(kTile) + W - 1;
+  const size_t shared = static_cast<size_t>(C) * S * S * sizeof(double);
+  read_kernel<C, W, DX, DY>
+      <<<static_cast<unsigned>(max_slices(a.npts, ntiles)), kThreads, shared, a.stream>>>(
+          a.data, a.x, a.y, a.s.perm, a.s.start, a.s.count, a.s.sub_start, a.s.sub_tile,
+          ntiles, ntm, a.npts, a.B, a.ak, a.am, a.k,
+          env_count("JHT_CUDA_READ_PATCH_MIN", kReadPatchMin), a.out);
   return launch_status();
 }
 
@@ -486,29 +627,30 @@ ffi::Error read_width(const Call& a, int64_t W, int64_t order) {
   }
 }
 
+// Fewest points of a tile that the spread adds through the shared-memory patch (sparser tiles
+// add onto the grid directly): $JHT_CUDA_SPREAD_PATCH_MIN if set (tuning, tests; 0: every tile),
+// else 128 for real data and 8 for complex (C = 2: twice the direct atomics per point), the
+// fastest of 0 .. 512 on a GH200 at lmax 1000 - 4000 and 1e6 - 1e7 points. Read when the handler
+// runs, as the read's threshold.
+int32_t patch_min(int C) {
+  return env_count("JHT_CUDA_SPREAD_PATCH_MIN", C == 2 ? kPatchMinComplex : kPatchMinReal);
+}
+
 template <int C, int W, bool DX, bool DY>
-ffi::Error run_spread(const Call& a, int64_t nk) {
+ffi::Error run_spread(Call a, int64_t nk) {
   const int64_t ntm = tiles_of(a.am.n), ntiles = tiles_of(nk) * ntm;
   if (const cudaError_t e = cudaMemsetAsync(a.out, 0, a.B * C * nk * a.am.n * sizeof(double),
                                             a.stream);
       e != cudaSuccess)
     return cuda_error(e);
-  if (auto e = sort_points<W>(a.stream, a.x, a.y, a.npts, a.ak, a.am, a.s); e.failure()) return e;
-  slice_count_kernel<<<blocks(ntiles + 1), kThreads, 0, a.stream>>>(a.s.count, ntiles, a.s.nsub);
-  size_t temp_bytes = a.s.temp_bytes;
-  if (const cudaError_t e = cub::DeviceScan::ExclusiveSum(a.s.temp, temp_bytes, a.s.nsub,
-                                                          a.s.sub_start,
-                                                          static_cast<int>(ntiles + 1), a.stream);
-      e != cudaSuccess)
-    return cuda_error(e);
-  slice_fill_kernel<<<blocks(ntiles), kThreads, 0, a.stream>>>(a.s.nsub, a.s.sub_start, ntiles,
-                                                               a.s.sub_tile);
+  if (auto e = order_points<W>(a, ntiles); e.failure()) return e;
+  if (auto e = slice_points(a, ntiles); e.failure()) return e;
   constexpr int S = static_cast<int>(kTile) + W - 1;
   const size_t shared = static_cast<size_t>(C) * S * S * sizeof(double);
   spread_kernel<C, W, DX, DY>
       <<<static_cast<unsigned>(max_slices(a.npts, ntiles)), kThreads, shared, a.stream>>>(
-          a.data, a.s.xs, a.s.ys, a.s.perm, a.s.start, a.s.count, a.s.sub_start, a.s.sub_tile,
-          ntiles, ntm, a.npts, a.B, a.ak, a.am, a.k, a.out);
+          a.data, a.x, a.y, a.s.perm, a.s.start, a.s.count, a.s.sub_start, a.s.sub_tile,
+          ntiles, ntm, a.npts, a.B, a.ak, a.am, a.k, patch_min(C), a.out);
   return launch_status();
 }
 
@@ -561,13 +703,30 @@ ffi::Error scratch_of(int64_t npts, int64_t nk, int64_t nm, ffi::ResultBuffer<ff
   return ffi::Error::Success();
 }
 
+// A caller's tile order (the *_sorted handlers): perm (N,) and the tiles' first points
+// (ntiles + 1,); null pointers: sort in the call.
+struct GivenOrder {
+  const int32_t* perm = nullptr;
+  const int32_t* start = nullptr;
+  int64_t nperm = 0, nstart = 0;
+};
+
+ffi::Error take_order(const GivenOrder& o, int64_t npts, int64_t nk, int64_t nm, Call* a) {
+  if (o.perm == nullptr) return ffi::Error::Success();
+  if (o.nperm != npts || o.nstart != tiles_of(nk) * tiles_of(nm) + 1)
+    return ffi::Error::InvalidArgument("tile order does not match the points and the grid");
+  a->given_perm = o.perm;
+  a->given_start = o.start;
+  return ffi::Error::Success();
+}
+
 template <ffi::DataType T>
-ffi::Error ReadImpl(cudaStream_t stream, ffi::Buffer<T, 3> grid, ffi::Buffer<ffi::F64, 1> x,
-                    ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
-                    ffi::Buffer<ffi::F64, 1> edge, ffi::Buffer<ffi::F64, 2> dcoef,
-                    ffi::ResultBuffer<T, 2> out, ffi::ResultBuffer<ffi::U8, 1> scratch, int64_t W,
-                    double scale_k, double scale_m, double beta, int64_t order, int64_t k0,
-                    int64_t window) {
+ffi::Error read_call(cudaStream_t stream, ffi::Buffer<T, 3>& grid, ffi::Buffer<ffi::F64, 1>& x,
+                     ffi::Buffer<ffi::F64, 1>& y, ffi::Buffer<ffi::F64, 2>& coef,
+                     ffi::Buffer<ffi::F64, 1>& edge, ffi::Buffer<ffi::F64, 2>& dcoef,
+                     const GivenOrder& given, ffi::ResultBuffer<T, 2>& out,
+                     ffi::ResultBuffer<ffi::U8, 1>& scratch, int64_t W, double scale_k,
+                     double scale_m, double beta, int64_t order, int64_t k0, int64_t window) {
   const int64_t B = grid.dimensions()[0], nk = grid.dimensions()[1], nm = grid.dimensions()[2];
   if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
   const int64_t npts = x.dimensions()[0];
@@ -575,6 +734,7 @@ ffi::Error ReadImpl(cudaStream_t stream, ffi::Buffer<T, 3> grid, ffi::Buffer<ffi
     return ffi::Error::InvalidArgument("inconsistent point counts");
   Call a{};
   if (auto e = scratch_of(npts, nk, nm, scratch, &a.s); e.failure()) return e;
+  if (auto e = take_order(given, npts, nk, nm, &a); e.failure()) return e;
   if (npts == 0 || B == 0) return ffi::Error::Success();
   a.stream = stream;
   a.data = reinterpret_cast<const double*>(grid.typed_data());
@@ -591,17 +751,35 @@ ffi::Error ReadImpl(cudaStream_t stream, ffi::Buffer<T, 3> grid, ffi::Buffer<ffi
 }
 
 template <ffi::DataType T>
-auto read_binding() {
-  return ffi::Ffi::Bind()
-      .Ctx<ffi::PlatformStream<cudaStream_t>>()
-      .template Arg<ffi::Buffer<T, 3>>()           // grids (B, nk, nm)
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()    // x
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()    // y
-      .template Arg<ffi::Buffer<ffi::F64, 2>>()    // interior taps' coefficients
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()    // edge taps' coefficients
-      .template Arg<ffi::Buffer<ffi::F64, 2>>()    // interior taps' derivative coefficients
-      .template Ret<ffi::Buffer<T, 2>>()           // (B, N)
-      .template Ret<ffi::Buffer<ffi::U8, 1>>()     // scratch
+ffi::Error ReadImpl(cudaStream_t stream, ffi::Buffer<T, 3> grid, ffi::Buffer<ffi::F64, 1> x,
+                    ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
+                    ffi::Buffer<ffi::F64, 1> edge, ffi::Buffer<ffi::F64, 2> dcoef,
+                    ffi::ResultBuffer<T, 2> out, ffi::ResultBuffer<ffi::U8, 1> scratch, int64_t W,
+                    double scale_k, double scale_m, double beta, int64_t order, int64_t k0,
+                    int64_t window) {
+  return read_call<T>(stream, grid, x, y, coef, edge, dcoef, GivenOrder{}, out, scratch, W,
+                      scale_k, scale_m, beta, order, k0, window);
+}
+
+template <ffi::DataType T>
+ffi::Error ReadSortedImpl(cudaStream_t stream, ffi::Buffer<T, 3> grid,
+                          ffi::Buffer<ffi::F64, 1> x, ffi::Buffer<ffi::F64, 1> y,
+                          ffi::Buffer<ffi::F64, 2> coef, ffi::Buffer<ffi::F64, 1> edge,
+                          ffi::Buffer<ffi::F64, 2> dcoef, ffi::Buffer<ffi::S32, 1> perm,
+                          ffi::Buffer<ffi::S32, 1> start, ffi::ResultBuffer<T, 2> out,
+                          ffi::ResultBuffer<ffi::U8, 1> scratch, int64_t W, double scale_k,
+                          double scale_m, double beta, int64_t order, int64_t k0,
+                          int64_t window) {
+  const GivenOrder given{perm.typed_data(), start.typed_data(), perm.dimensions()[0],
+                         start.dimensions()[0]};
+  return read_call<T>(stream, grid, x, y, coef, edge, dcoef, given, out, scratch, W, scale_k,
+                      scale_m, beta, order, k0, window);
+}
+
+// The attributes of every stencil handler.
+template <typename Binding>
+auto stencil_attrs(Binding b) {
+  return std::move(b)
       .template Attr<int64_t>("W")
       .template Attr<double>("scale_k")
       .template Attr<double>("scale_m")
@@ -611,13 +789,35 @@ auto read_binding() {
       .template Attr<int64_t>("window");
 }
 
+template <ffi::DataType T, bool SORTED>
+auto read_binding() {
+  auto b = ffi::Ffi::Bind()
+               .Ctx<ffi::PlatformStream<cudaStream_t>>()
+               .template Arg<ffi::Buffer<T, 3>>()         // grids (B, nk, nm)
+               .template Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+               .template Arg<ffi::Buffer<ffi::F64, 1>>()  // y
+               .template Arg<ffi::Buffer<ffi::F64, 2>>()  // interior taps' coefficients
+               .template Arg<ffi::Buffer<ffi::F64, 1>>()  // edge taps' coefficients
+               .template Arg<ffi::Buffer<ffi::F64, 2>>();  // interior taps' derivative coefficients
+  if constexpr (SORTED)
+    return stencil_attrs(std::move(b)
+                             .template Arg<ffi::Buffer<ffi::S32, 1>>()  // perm (N,)
+                             .template Arg<ffi::Buffer<ffi::S32, 1>>()  // tiles' first points
+                             .template Ret<ffi::Buffer<T, 2>>()  // (B, N)
+                             .template Ret<ffi::Buffer<ffi::U8, 1>>());  // scratch
+  else
+    return stencil_attrs(std::move(b)
+                             .template Ret<ffi::Buffer<T, 2>>()  // (B, N)
+                             .template Ret<ffi::Buffer<ffi::U8, 1>>());  // scratch
+}
+
 template <ffi::DataType T>
-ffi::Error SpreadImpl(cudaStream_t stream, ffi::Buffer<T, 2> vals, ffi::Buffer<ffi::F64, 1> x,
-                      ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
-                      ffi::Buffer<ffi::F64, 1> edge, ffi::Buffer<ffi::F64, 2> dcoef,
-                      ffi::ResultBuffer<T, 3> grid, ffi::ResultBuffer<ffi::U8, 1> scratch,
-                      int64_t W, double scale_k, double scale_m, double beta, int64_t order,
-                      int64_t k0, int64_t window) {
+ffi::Error spread_call(cudaStream_t stream, ffi::Buffer<T, 2>& vals, ffi::Buffer<ffi::F64, 1>& x,
+                       ffi::Buffer<ffi::F64, 1>& y, ffi::Buffer<ffi::F64, 2>& coef,
+                       ffi::Buffer<ffi::F64, 1>& edge, ffi::Buffer<ffi::F64, 2>& dcoef,
+                       const GivenOrder& given, ffi::ResultBuffer<T, 3>& grid,
+                       ffi::ResultBuffer<ffi::U8, 1>& scratch, int64_t W, double scale_k,
+                       double scale_m, double beta, int64_t order, int64_t k0, int64_t window) {
   const int64_t B = grid->dimensions()[0], nk = grid->dimensions()[1],
                 nm = grid->dimensions()[2];
   if (auto e = check(W, nk, nm, coef, edge, dcoef); e.failure()) return e;
@@ -626,6 +826,7 @@ ffi::Error SpreadImpl(cudaStream_t stream, ffi::Buffer<T, 2> vals, ffi::Buffer<f
     return ffi::Error::InvalidArgument("inconsistent point counts");
   Call a{};
   if (auto e = scratch_of(npts, nk, nm, scratch, &a.s); e.failure()) return e;
+  if (auto e = take_order(given, npts, nk, nm, &a); e.failure()) return e;
   constexpr int C = T == ffi::C128 ? 2 : 1;
   a.stream = stream;
   a.out = reinterpret_cast<double*>(grid->typed_data());
@@ -646,24 +847,51 @@ ffi::Error SpreadImpl(cudaStream_t stream, ffi::Buffer<T, 2> vals, ffi::Buffer<f
 }
 
 template <ffi::DataType T>
+ffi::Error SpreadImpl(cudaStream_t stream, ffi::Buffer<T, 2> vals, ffi::Buffer<ffi::F64, 1> x,
+                      ffi::Buffer<ffi::F64, 1> y, ffi::Buffer<ffi::F64, 2> coef,
+                      ffi::Buffer<ffi::F64, 1> edge, ffi::Buffer<ffi::F64, 2> dcoef,
+                      ffi::ResultBuffer<T, 3> grid, ffi::ResultBuffer<ffi::U8, 1> scratch,
+                      int64_t W, double scale_k, double scale_m, double beta, int64_t order,
+                      int64_t k0, int64_t window) {
+  return spread_call<T>(stream, vals, x, y, coef, edge, dcoef, GivenOrder{}, grid, scratch, W,
+                        scale_k, scale_m, beta, order, k0, window);
+}
+
+template <ffi::DataType T>
+ffi::Error SpreadSortedImpl(cudaStream_t stream, ffi::Buffer<T, 2> vals,
+                            ffi::Buffer<ffi::F64, 1> x, ffi::Buffer<ffi::F64, 1> y,
+                            ffi::Buffer<ffi::F64, 2> coef, ffi::Buffer<ffi::F64, 1> edge,
+                            ffi::Buffer<ffi::F64, 2> dcoef, ffi::Buffer<ffi::S32, 1> perm,
+                            ffi::Buffer<ffi::S32, 1> start, ffi::ResultBuffer<T, 3> grid,
+                            ffi::ResultBuffer<ffi::U8, 1> scratch, int64_t W, double scale_k,
+                            double scale_m, double beta, int64_t order, int64_t k0,
+                            int64_t window) {
+  const GivenOrder given{perm.typed_data(), start.typed_data(), perm.dimensions()[0],
+                         start.dimensions()[0]};
+  return spread_call<T>(stream, vals, x, y, coef, edge, dcoef, given, grid, scratch, W, scale_k,
+                        scale_m, beta, order, k0, window);
+}
+
+template <ffi::DataType T, bool SORTED>
 auto spread_binding() {
-  return ffi::Ffi::Bind()
-      .Ctx<ffi::PlatformStream<cudaStream_t>>()
-      .template Arg<ffi::Buffer<T, 2>>()           // values (B, N)
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()    // x
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()    // y
-      .template Arg<ffi::Buffer<ffi::F64, 2>>()    // interior taps' coefficients
-      .template Arg<ffi::Buffer<ffi::F64, 1>>()    // edge taps' coefficients
-      .template Arg<ffi::Buffer<ffi::F64, 2>>()    // interior taps' derivative coefficients
-      .template Ret<ffi::Buffer<T, 3>>()           // grids (B, nk, nm)
-      .template Ret<ffi::Buffer<ffi::U8, 1>>()     // scratch
-      .template Attr<int64_t>("W")
-      .template Attr<double>("scale_k")
-      .template Attr<double>("scale_m")
-      .template Attr<double>("beta")
-      .template Attr<int64_t>("order")
-      .template Attr<int64_t>("k0")
-      .template Attr<int64_t>("window");
+  auto b = ffi::Ffi::Bind()
+               .Ctx<ffi::PlatformStream<cudaStream_t>>()
+               .template Arg<ffi::Buffer<T, 2>>()         // values (B, N)
+               .template Arg<ffi::Buffer<ffi::F64, 1>>()  // x
+               .template Arg<ffi::Buffer<ffi::F64, 1>>()  // y
+               .template Arg<ffi::Buffer<ffi::F64, 2>>()  // interior taps' coefficients
+               .template Arg<ffi::Buffer<ffi::F64, 1>>()  // edge taps' coefficients
+               .template Arg<ffi::Buffer<ffi::F64, 2>>();  // interior taps' derivative coefficients
+  if constexpr (SORTED)
+    return stencil_attrs(std::move(b)
+                             .template Arg<ffi::Buffer<ffi::S32, 1>>()  // perm (N,)
+                             .template Arg<ffi::Buffer<ffi::S32, 1>>()  // tiles' first points
+                             .template Ret<ffi::Buffer<T, 3>>()  // grids (B, nk, nm)
+                             .template Ret<ffi::Buffer<ffi::U8, 1>>());  // scratch
+  else
+    return stencil_attrs(std::move(b)
+                             .template Ret<ffi::Buffer<T, 3>>()  // grids (B, nk, nm)
+                             .template Ret<ffi::Buffer<ffi::U8, 1>>());  // scratch
 }
 
 }  // namespace
@@ -687,11 +915,19 @@ extern "C" int64_t jht_cuda_stencil_scratch_bytes(int64_t npts, int64_t nrows, i
   return static_cast<int64_t>(layout(npts, ntiles).total);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_read_f64, ReadImpl<ffi::F64>, read_binding<ffi::F64>(),
-                              {ffi::Traits::kCmdBufferCompatible});
-XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_read_c128, ReadImpl<ffi::C128>, read_binding<ffi::C128>(),
-                              {ffi::Traits::kCmdBufferCompatible});
-XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_spread_f64, SpreadImpl<ffi::F64>, spread_binding<ffi::F64>(),
-                              {ffi::Traits::kCmdBufferCompatible});
-XLA_FFI_DEFINE_HANDLER_SYMBOL(jht_cuda_spread_c128, SpreadImpl<ffi::C128>,
-                              spread_binding<ffi::C128>(), {ffi::Traits::kCmdBufferCompatible});
+#define JHT_STENCIL_HANDLER(name, impl, binding)                                  \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(name, impl, binding, {ffi::Traits::kCmdBufferCompatible});
+JHT_STENCIL_HANDLER(jht_cuda_read_f64, ReadImpl<ffi::F64>, (read_binding<ffi::F64, false>()))
+JHT_STENCIL_HANDLER(jht_cuda_read_c128, ReadImpl<ffi::C128>, (read_binding<ffi::C128, false>()))
+JHT_STENCIL_HANDLER(jht_cuda_spread_f64, SpreadImpl<ffi::F64>, (spread_binding<ffi::F64, false>()))
+JHT_STENCIL_HANDLER(jht_cuda_spread_c128, SpreadImpl<ffi::C128>,
+                    (spread_binding<ffi::C128, false>()))
+JHT_STENCIL_HANDLER(jht_cuda_read_sorted_f64, ReadSortedImpl<ffi::F64>,
+                    (read_binding<ffi::F64, true>()))
+JHT_STENCIL_HANDLER(jht_cuda_read_sorted_c128, ReadSortedImpl<ffi::C128>,
+                    (read_binding<ffi::C128, true>()))
+JHT_STENCIL_HANDLER(jht_cuda_spread_sorted_f64, SpreadSortedImpl<ffi::F64>,
+                    (spread_binding<ffi::F64, true>()))
+JHT_STENCIL_HANDLER(jht_cuda_spread_sorted_c128, SpreadSortedImpl<ffi::C128>,
+                    (spread_binding<ffi::C128, true>()))
+#undef JHT_STENCIL_HANDLER

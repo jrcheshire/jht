@@ -34,13 +34,17 @@ _TARGETS = (("jht_cuda_legendre_lambda", "jht_legendre_lambda"),
             ("jht_cuda_read_f64", "jht_cuda_read_f64"),
             ("jht_cuda_read_c128", "jht_cuda_read_c128"),
             ("jht_cuda_spread_f64", "jht_cuda_spread_f64"),
-            ("jht_cuda_spread_c128", "jht_cuda_spread_c128"))
+            ("jht_cuda_spread_c128", "jht_cuda_spread_c128"),
+            ("jht_cuda_read_sorted_f64", "jht_cuda_read_sorted_f64"),
+            ("jht_cuda_read_sorted_c128", "jht_cuda_read_sorted_c128"),
+            ("jht_cuda_spread_sorted_f64", "jht_cuda_spread_sorted_f64"),
+            ("jht_cuda_spread_sorted_c128", "jht_cuda_spread_sorted_c128"))
 # (primitive kind, spin) pairs the kernels implement
 _COVERED = frozenset({(k, s) for k in ("legendre_synth", "legendre_adjoint") for s in range(4)}
                      | {(k, s) for k in ("ring_synth", "ring_adjoint") for s in range(4)}
                      | {(k, s) for k in ("stencil_read", "stencil_spread") for s in range(4)})
 
-_ABI = 4  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
+_ABI = 5  # the kernels' interface version: jht_cuda_abi() of native/cuda/legendre.cu
 _state: dict[str, bool] = {}
 _lib: ctypes.CDLL | None = None
 why_unavailable = "not loaded yet"  # the reason available() is False, for messages

@@ -12,6 +12,10 @@ Kinds (spin 0 unless ``--spins``):
 * ``offgrid`` / ``offgrid_adj``: ``jht.synthesis_general`` / ``adjoint_synthesis_general`` at
   ``--npts`` uniform random points (an argument of the compiled call, as a caller's pointing
   would be), both backends;
+* ``offgrid_prepared`` / ``offgrid_prepared_adj``: the same through the two-stage interface on
+  points prepared once (``prepare_points``, outside the timed call): ``grid_to_points
+  (sky_to_grid(alm), points, loc)`` / ``grid_to_sky(points_to_grid(field, points, loc))``,
+  both backends (on a CUDA device the stencil then takes the prepared tile order);
 * ``read`` / ``spread``: the off-grid stencil alone on a grid of the transforms' shape (real for
   spin 0, complex otherwise): the primitive (``jht._native.read`` / ``spread``: native kernels)
   against the JAX stencil the transforms use there (``_nufft._interp_points_jax`` /
@@ -72,7 +76,8 @@ def _rand(rng, shape):
     return jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
 
 
-OFFGRID_KINDS = ("offgrid", "offgrid_adj", "read", "spread")
+OFFGRID_KINDS = ("offgrid", "offgrid_adj", "offgrid_prepared", "offgrid_prepared_adj", "read",
+                 "spread")
 
 
 def _loc(rng, npts):
@@ -139,6 +144,26 @@ def cases(kind, nside, spin, batch, fft_mode, rng, npts=10**6, lmax=None):
         for path, backend in (("native", "auto"), ("jax", "jax")):
             jht.set_backend(backend)
             yield path, jax.jit(jax.vmap(op, (0, None))), (x, loc)
+        jht.set_backend("auto")
+    elif kind in ("offgrid_prepared", "offgrid_prepared_adj"):
+        loc = _loc(rng, npts)
+        points = jht.prepare_points(np.asarray(loc), lmax=lmax)
+        if kind == "offgrid_prepared":
+            shape = (batch, alm_size(lmax)) if spin == 0 else (batch, 2, alm_size(lmax))
+            x = _rand(rng, shape)
+
+            def op(a, points, loc):
+                return jht.grid_to_points(jht.sky_to_grid(a, spin=spin, lmax=lmax), points, loc,
+                                          spin=spin)
+        else:
+            x = jnp.asarray(rng.standard_normal((batch, npts) if spin == 0 else (batch, 2, npts)))
+
+            def op(f, points, loc):
+                return jht.grid_to_sky(jht.points_to_grid(f, points, loc, spin=spin), spin=spin,
+                                       lmax=lmax)
+        for path, backend in (("native", "auto"), ("jax", "jax")):
+            jht.set_backend(backend)
+            yield path, jax.jit(jax.vmap(op, (0, None, None))), (x, points, loc)
         jht.set_backend("auto")
     elif kind in ("read", "spread"):
         loc = _loc(rng, npts)

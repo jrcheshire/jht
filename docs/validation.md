@@ -214,10 +214,12 @@ fast subset also run on both backends (`pixi run test-fast` with the kernels bui
 | CUDA recursion toward the poles | as the CPU row | 2× | within |
 | CUDA ring stage, nside 1–256, lmax up to 3·nside (`tests/test_cuda_ring.py`) | JAX ring stage; CPU kernels | 1e-12 | ≤ 8.5e-15; ≤ 7.7e-16 |
 | CUDA ring-stage transposes | transpose identities | 1e-14 | ≤ 1.1e-16 |
-| CUDA stencil read and spread, ε 1e-4–1e-12, real and complex, periodic and windowed grids (`tests/test_cuda_offgrid.py`) | JAX stencil on the same GPU; CPU kernels (`scripts/cuda_gate_errors.py`) | 1e-13 | read ≤ 4.3e-15, spread ≤ 3.4e-15; ≤ 6.1e-16, ≤ 1.6e-15 |
+| CUDA stencil read and spread, ε 1e-4–1e-12, real and complex, periodic and windowed grids, shared-memory and direct paths (`tests/test_cuda_offgrid.py`, also with each path forced) | JAX stencil on the same GPU; CPU kernels (`scripts/cuda_gate_errors.py`) | 1e-13 | read ≤ 4.3e-15, spread ≤ 3.6e-15; ≤ 4.0e-16, ≤ 1.6e-15 |
 | CUDA stencil derivative weights (orders 1, 2); pointing gradients; near the support edge | JAX stencil; exact derivative | 1e-12 | ≤ 4.6e-15 |
-| CUDA stencil transpose | `⟨v, R g⟩ = ⟨S v, g⟩` | 1e-14 | ≤ 1.6e-17 |
+| CUDA stencil transpose | `⟨v, R g⟩ = ⟨S v, g⟩` | 1e-14 | ≤ 2.2e-17 |
 | CUDA read: repeat, eager vs compiled, `vmap` vs loop; spread: the same, dense clumps | each other | bitwise; spread 1e-13 | |
+| CUDA stencil with a prepared tile order, and with a wrong one (every point under one tile) | the call that sorts its points | read bitwise; spread 1e-13 | |
+| Prepared tile order (`tests/test_offgrid_prepared.py`) | a stable sort of the points by tile, on the host | exact | |
 | CUDA transforms | the on-grid and off-grid healpy / ducc0 gates on a GPU, against `set_backend("jax")` | as above | as above |
 
 The CUDA gates run on a GPU host (RTX 3050 with CUDA 12 and 13, GH200); no CI runner has a

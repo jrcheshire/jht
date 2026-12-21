@@ -6,8 +6,9 @@ kernels in place of the CPU ones:
 
 * ``VALUE_TOL`` for values (read and spread) against the JAX stencil and the CPU kernels, every
   stencil width, real and complex, periodic and windowed grids, grid nodes, points beyond the
-  period, dense clumps (many points per sort tile: several spread blocks per tile), a grid
-  narrower than the spread's shared patch; ``ADJ_TOL`` for the transpose identity;
+  period, dense clumps (many points per sort tile: several spread blocks per tile), sparse and
+  dense tiles in one call (the direct and shared-memory paths of the read and the spread), a
+  grid narrower than the shared patch; ``ADJ_TOL`` for the transpose identity;
 * ``POINT_DERIV_TOL`` for derivative weights (orders 1, 2), gradients in the points through
   the read and the spread, and, near the support edge, against the exact derivative;
 * unusable points: NaN from the read and nothing from the spread, the other points as without
@@ -15,6 +16,8 @@ kernels in place of the CPU ones:
 * each read output is one thread's sum in a fixed order, so repeated calls, eager against
   compiled calls and a ``vmap`` batch against its members agree bitwise; the spread adds with
   atomics in a varying order, so those agree to ``VALUE_TOL``;
+* a prepared tile order (``prepare_points``): the read bitwise equal to the sorting call's, the
+  spread to ``VALUE_TOL``, also for a wrong order; the two-stage transforms use it;
 * the public transforms (spin 0 .. 3) under ``"native"`` against ``set_backend("jax")``.
 
 Skipped unless JAX has a CUDA device and the library is built (``pixi run -e gpu
@@ -385,6 +388,74 @@ def test_spread_many_tiles():
     v = _gpu(_data(np.random.default_rng(57), x.shape, True))
     x, y = _gpu(x), _gpu(y)
     assert _rel(_native.spread(plan, v, x, y), _nufft._spread_points_jax(plan, v, x, y)) <= VALUE_TOL
+
+
+@pytest.mark.parametrize("window", [False, True])
+@pytest.mark.parametrize("complex_", [False, True])
+def test_sparse_and_dense_tiles(window, complex_):
+    """One call with tiles of a few points (read from and added onto the grid directly) and
+    tiles of thousands (read and added through the shared-memory patch), on a grid of many
+    tiles: the read and the spread."""
+    plan = offgrid._prepare(300, 0, 1e-10).nplan if window else TN._plan(1e-10, lmax=300)
+    n = 2000
+    ntiles = -(-plan.nr // 32) * -(-plan.nm // 32)
+    assert n / ntiles < 4
+    x, y = TN._clumped_points(plan, n, 62, window)
+    v = _gpu(_data(np.random.default_rng(63), x.shape, complex_))
+    g = _gpu(_data(np.random.default_rng(64), (plan.nr, plan.nm), complex_))
+    x, y = _gpu(x), _gpu(y)
+    got = _native.spread(plan, v, x, y)
+    assert _rel(got, _nufft._spread_points_jax(plan, v, x, y)) <= VALUE_TOL
+    f = _native.read(plan, g, x, y)
+    assert _rel(f, _nufft._interp_points_jax(plan, g, x, y)) <= VALUE_TOL
+    assert _adjoint_gap(v, f, got, g) <= ADJ_TOL
+
+
+@pytest.mark.parametrize("window", [False, True])
+@pytest.mark.parametrize("complex_", [False, True])
+def test_prepared_tile_order(window, complex_):
+    """A prepared tile order (the kernels skip their sort): the read bitwise equal to the
+    sorting call's, the spread to rounding; a wrong order (every point listed under tile 0)
+    gives the same values; a tile table of the wrong length is refused."""
+    lmax = 300
+    plan = offgrid._prepare(lmax, 0, 1e-10).nplan if window else TN._plan(1e-10, lmax=lmax)
+    x, y = TN._clumped_points(plan, 2000, 65, window)
+    sk = (np.ceil(np.asarray(x) * (plan.nk / TWO_PI)).astype(np.int64) - plan.W // 2)
+    sk = sk - plan.k0 if plan.window else sk % plan.nk
+    sm = (np.ceil(np.asarray(y) * (plan.nm / TWO_PI)).astype(np.int64) - plan.W // 2) % plan.nm
+    order, start = _nufft._tile_order(sk, sm, plan.nr, plan.nm)
+    n = x.shape[0]
+    wrong = (np.arange(n, dtype=np.int32), np.r_[0, np.full(start.size - 1, n)].astype(np.int32))
+    rng = np.random.default_rng(66)
+    g = _gpu(_data(rng, (plan.nr, plan.nm), complex_))
+    v = _gpu(_data(rng, (n,), complex_))
+    x, y = _gpu(x), _gpu(y)
+    f0 = np.asarray(_native.read(plan, g, x, y))
+    s0 = _native.spread(plan, v, x, y)
+    for tiles in ((order, start), wrong):
+        tiles = tuple(_gpu(jnp.asarray(t)) for t in tiles)
+        read = jax.jit(lambda g, x, y, t: _native.read(plan, g, x, y, tiles=t))
+        assert "jht_cuda_read_sorted" in read.lower(g, x, y, tiles).as_text()
+        np.testing.assert_array_equal(np.asarray(read(g, x, y, tiles)), f0)
+        assert _rel(_native.spread(plan, v, x, y, tiles=tiles), s0) <= VALUE_TOL
+    with pytest.raises(Exception, match="tile order does not match"):
+        jax.block_until_ready(_native.read(plan, g, x, y, tiles=(_gpu(jnp.asarray(order)),
+                                                                 _gpu(jnp.asarray(start[:-1])))))
+
+
+def test_two_stage_uses_the_prepared_order():
+    """grid_to_points / points_to_grid on prepared points lower to the sorted kernels."""
+    lmax = 24
+    rng = np.random.default_rng(67)
+    loc = np.stack([rng.uniform(0, np.pi, 500), rng.uniform(0, TWO_PI, 500)], 1)
+    pts = jht.prepare_points(loc, lmax=lmax)
+    grid = _gpu(jnp.asarray(rng.standard_normal(jht.offgrid_grid_shape(lmax))))
+    field = _gpu(jnp.asarray(rng.standard_normal(500)))
+    with backend("native"):
+        read = jax.jit(lambda g, p, xy: jht.grid_to_points(g, p, xy))
+        spread = jax.jit(lambda f, p, xy: jht.points_to_grid(f, p, xy))
+        assert "jht_cuda_read_sorted" in read.lower(grid, pts, _gpu(jnp.asarray(loc))).as_text()
+        assert "jht_cuda_spread_sorted" in spread.lower(field, pts, _gpu(jnp.asarray(loc))).as_text()
 
 
 @pytest.mark.parametrize("complex_", [False, True])
