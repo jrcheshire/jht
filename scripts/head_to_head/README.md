@@ -13,10 +13,10 @@ bash run_vista.sh smoke                # one phase; environments persist in $WOR
 
 | kind | operation | sizes |
 |---|---|---|
-| `synth` | spin-0 synthesis, one map | nside 256–2048 (4096 for jht and ducc0), lmax = 2 nside − 1 |
+| `synth` | spin-0 synthesis, one map | nside 256–4096, lmax = 2 nside − 1 |
 | `grad` | gradient of `<S a, v>` in the a_lm (autodiff, or the library's adjoint) | nside 256–2048 |
 | `analysis` | map → a_lm of a map band-limited at lmax = nside, each library at its own settings | nside 256–2048 |
-| `offgrid` | spin-0 synthesis at uniform random points, ε = 1e-10 | lmax 1000–4000, 10⁶ and 10⁷ points |
+| `offgrid` | spin-0 synthesis at uniform random points, ε = 1e-10; point setup per call or reused (below) | lmax 1000–4000, 10⁶ and 10⁷ points |
 | `gauss` | synthesis on a Gauss–Legendre grid (SHTns and ducc0: codes without HEALPix) | lmax as `synth` |
 
 lmax = 2 nside − 1 is s2fft's smallest HEALPix band limit (`L >= 2 nside`), used for every
@@ -35,19 +35,26 @@ and the error against the ground truth made by `hth.py inputs` (ducc0):
 - `offgrid`: max and rms relative error against ducc0 at ε = 1e-13.
 
 One JSON line per case (`results.jsonl`); a case that fails is recorded with its `status`
-(`oom`, `timeout`, `error`, `n/a`), and a library's ladder stops at its first failure.
+(`oom`, `timeout` after an hour, `error`, `n/a`), and a library's ladder stops at its first
+failure.
+
+Off-grid, the point setup (sorting the points by grid cell) is measured both ways for the
+codes that can reuse it: every call with new points (`jht`: `synthesis_general`;
+`cunusht:setpts`: `set_pts` then `nusht2d2`), and reused for a fixed point set (`jht:prepared`:
+`prepare_points` once, then `sky_to_grid` + `grid_to_points`; `cunusht`: `nusht2d2` with the
+same `loc` every call, which skips its `setpts`). ducc0 sets the points up in every call.
 
 ## Libraries
 
 | id | code | notes |
 |---|---|---|
-| `jht`, `jht-jax` | jaxht 0.8.0 on the GPU: CUDA kernels / JAX implementation | `jht:vjp` = `synthesis_vjp` |
+| `jht`, `jht-jax` | jaxht (`JHT_VERSION` in `run_vista.sh`) on the GPU: CUDA kernels / JAX implementation | `jht:vjp` = `synthesis_vjp`; `jht:prepared` = off-grid on prepared points |
 | `jht-cpu`, `jht-jax-cpu` | jaxht on the Grace CPU: native kernels / JAX | |
 | `ducc0`, `healpy` | CPU references | `grad` for ducc0 is its adjoint synthesis |
 | `s2fft`, `s2fft-cuda`, `s2fft-precompute` | s2fft methods `jax`, `jax_cuda`, precompute | `:k` = `iter=k` in analysis |
 | `torch-harmonics` | HEALPix `RealSHT` / `InverseRealSHT` (commit `4a1c016`) | `:k` = `iter=k` |
 | `cuhpx` | `SHTCUDA` / `iSHTCUDA` (commit `d354672`), float64 inputs | |
-| `cunusht` | off-grid `nusht2d2` (commit `7079a5e`) | |
+| `cunusht` | off-grid `nusht2d2` (commit `7079a5e`) | `cunusht:setpts` = point setup in every call |
 | `shtns`, `shtns-cpu` | Gauss-grid synthesis | |
 
 Coefficient conventions are converted in each adapter outside the timed call (healpy

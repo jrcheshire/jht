@@ -230,8 +230,18 @@ def make_jht(kind, size, inp, variant, backend):
     if kind == "offgrid":
         alm, loc = (jnp.asarray(a) for a in load(inp, "alm", "loc"))
         lmax = size
+        if variant == "prepared":  # two-stage on points prepared once, outside the timed call
+            t0 = time.perf_counter()
+            pts = jht.prepare_points(np.asarray(loc), lmax=lmax, epsilon=1e-10)
+            prep_s = time.perf_counter() - t0
+            f = jax.jit(lambda a, p, x: jht.grid_to_points(
+                jht.sky_to_grid(a, spin=0, lmax=lmax, epsilon=1e-10), p, x))
+            return Case(lambda: f(alm, pts, loc), _jax_sync, np.asarray,
+                        dict(params, epsilon=1e-10, setup="prepared once (prepare_points)",
+                             prepare_s=round(prep_s, 3)))
         f = jax.jit(lambda a, x: jht.synthesis_general(a, x, spin=0, lmax=lmax, epsilon=1e-10))
-        return Case(lambda: f(alm, loc), _jax_sync, np.asarray, dict(params, epsilon=1e-10))
+        return Case(lambda: f(alm, loc), _jax_sync, np.asarray,
+                    dict(params, epsilon=1e-10, setup="per call"))
     nside = size
     lmax = 2 * nside - 1
     if kind == "synth":
@@ -504,8 +514,21 @@ def make_cunusht(kind, size, inp, variant):
                                                nuFFTtype=2, epsilon=eps)
     a, x = cp.asarray(alm), cp.asarray(loc)
     out = cp.empty(loc.shape[0], dtype=cp.float64)
-    return Case(lambda: t.nusht2d2(lmax=lmax, mmax=lmax, alm=a, loc=x, pointmap=out, epsilon=eps),
-                lambda r: (cp.cuda.Device().synchronize(), r)[1], cp.asnumpy, dict(epsilon=eps, cunusht=_ver("cunusht"), cufinufft=_ver("cufinufft")))
+    params = dict(epsilon=eps, cunusht=_ver("cunusht"), cufinufft=_ver("cufinufft"))
+
+    def synth():
+        return t.nusht2d2(lmax=lmax, mmax=lmax, alm=a, loc=x, pointmap=out, epsilon=eps)
+
+    if variant == "setpts":  # cuFINUFFT's point setup (setpts: the sort) inside every call
+        def call():
+            t.set_pts(x.T)  # nusht2d2 then finds its points current and does not redo it
+            return synth()
+
+        params["setup"] = "per call (set_pts)"
+    else:  # nusht2d2 redoes setpts only when loc changes: the same loc every call reuses it
+        call = synth
+        params["setup"] = "cached (same loc every call)"
+    return Case(call, lambda r: (cp.cuda.Device().synchronize(), r)[1], cp.asnumpy, params)
 
 
 # lib id -> (environment flavor, platform, factory(kind, size, inputs, variant))
@@ -658,21 +681,21 @@ def matrix(name):
     out = []
     if name in ("gpu", "all"):
         for lib in GPU_SYNTH:
-            out += [(lib, "synth", n, None) for n in LADDER + ([4096] if lib in ("jht", "jht-jax") else [])]
+            out += [(lib, "synth", n, None) for n in LADDER + [4096]]
         for lib in ["jht", "jht:vjp", "jht-jax", "jht-jax:vjp", "s2fft", "s2fft-cuda", "s2fft-precompute", "cuhpx",
                     "torch-harmonics"]:
             out += [(lib, "grad", n, None) for n in LADDER]
         for lib in ["jht", "s2fft", "s2fft:3", "s2fft-precompute", "s2fft-precompute:3", "cuhpx",
                     "torch-harmonics", "torch-harmonics:3"]:
             out += [(lib, "analysis", n, None) for n in LADDER]
-        for lib in ["jht", "jht-jax", "cunusht"]:
+        for lib in ["jht", "jht:prepared", "jht-jax", "cunusht", "cunusht:setpts"]:
             out += [(lib, "offgrid", lm, p) for lm, p in OFFGRID]
         out += [("shtns", "gauss", n, None) for n in LADDER]
     if name == "redo":  # after job 1225168: the CPU matrix again, and the JAX path's synthesis_vjp gradient
         out += [("jht-jax:vjp", "grad", n, None) for n in LADDER]
     if name in ("cpu", "all", "redo"):
         for lib in CPU_SYNTH:
-            out += [(lib, "synth", n, None) for n in LADDER + ([4096] if lib in ("jht-cpu", "ducc0") else [])]
+            out += [(lib, "synth", n, None) for n in LADDER + [4096]]
         for lib in ["jht-cpu", "ducc0"]:
             out += [(lib, "grad", n, None) for n in LADDER]
         for lib in ["jht-cpu", "ducc0", "healpy"]:
@@ -687,6 +710,7 @@ def matrix(name):
         for lib, kind in [("jht:vjp", "grad"), ("s2fft:3", "analysis"), ("s2fft-precompute:3", "analysis"),
                           ("torch-harmonics:3", "analysis")]:
             out += [(lib, kind, n, None) for n in small]
+        out += [(lib, "offgrid", 128, 20000) for lib in ("jht:prepared", "cunusht:setpts")]
     return out
 
 
@@ -802,7 +826,7 @@ def main():
     r.add_argument("--py", action="append", default=[], help="flavor=python (jax, torch, cuhpx, cunusht)")
     r.add_argument("--libs", nargs="*", help="restrict to these libraries")
     r.add_argument("--skip", nargs="*", default=[], help="lib@kind pairs not to run")
-    r.add_argument("--timeout", type=float, default=1800.0)
+    r.add_argument("--timeout", type=float, default=3600.0)
     r.add_argument("--budget", type=float, default=3.0)
     r.set_defaults(fn=cmd_run)
     g = sub.add_parser("gate")

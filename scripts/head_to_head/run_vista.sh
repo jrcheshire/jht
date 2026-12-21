@@ -39,7 +39,7 @@ PIXI=${PIXI:-$HOME/.pixi/bin/pixi}
 PHASES=${*:-envs inputs smoke gate gpu cpu}
 
 TORCH_INDEX=https://download.pytorch.org/whl/cu128
-JHT_VERSION=0.8.2        # the jaxht release benchmarked (PyPI)
+JHT_VERSION=0.8.3        # the jaxht release benchmarked (PyPI)
 S2FFT_VERSION=1.5.0
 TH_COMMIT=4a1c0165b      # torch-harmonics main, 2026-12-14 (HEALPix grids, unreleased v1.0.0)
 CUHPX_COMMIT=d354672     # cuHPX main, 2026-11-16
