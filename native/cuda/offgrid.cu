@@ -20,10 +20,11 @@
 // repeatable. In the spread a tile of enough points is added into such a patch in shared memory,
 // then the patch onto the grid; a sparser tile's points are added onto the grid directly (the
 // patch would cost more than they do). Both paths add with atomics, so the spread's sums are
-// repeatable to rounding only. The scratch memory (sort buffers, scan storage,
-// the slice table) is an extra output of the call, sized by
-// jht_cuda_stencil_scratch_bytes, so the handlers allocate nothing and can be captured in
-// command buffers.
+// repeatable to rounding only. The tile-sorted, shared-memory spread and read follow the
+// subproblem method of cuFINUFFT (Shih et al. 2021, arXiv:2102.08463).
+// The scratch memory (sort buffers, scan storage, the slice table) is an extra output of the
+// call, sized by jht_cuda_stencil_scratch_bytes, so the handlers allocate nothing and can be
+// captured in command buffers.
 //
 // Rounding: the stencil base and the edge taps' distances come from single correctly rounded
 // operations (__dmul_rn etc., never contracted into multiply-adds), as in jht, so a point on a

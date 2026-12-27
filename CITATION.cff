@@ -2,11 +2,11 @@ cff-version: 1.2.0
 message: "If you use jht in your research, please cite it."
 title: "jht: JAX-native spherical harmonic transforms"
 abstract: >-
-  A clean-room, pure-JAX implementation of the forward and inverse spherical
-  harmonic transform (map <-> a_lm) for fields of spin 0-3 on the HEALPix
-  ring pixelization, plus an off-grid (NUFFT) path for arbitrary pointings.
-  GPU-capable, fully differentiable under JAX autodiff, and dependency-controlled
-  (JAX + numpy at runtime).
+  Spherical harmonic transforms in JAX, with optional native CPU and CUDA
+  kernels, for fields of spin 0-3 on the HEALPix ring grid and at arbitrary
+  points: synthesis, its exact transpose and analysis. GPU-capable and
+  differentiable under JAX autodiff; JAX and NumPy are the only required
+  runtime dependencies.
 type: software
 authors:
   - given-names: James

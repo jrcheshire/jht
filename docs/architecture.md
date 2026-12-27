@@ -50,7 +50,7 @@ computed from the ring index: `i²/(3·nside²)` in the polar caps. The recursio
 `_recursion.py` generates normalized associated Legendre functions (spin 0) and the
 spin-weighted `sλ_ℓm = (−1)^m √((2ℓ+1)/4π) d^ℓ_{−m,s}` (spin ≠ 0) by the three-term
 recursion in ℓ at fixed (m, s), in the increasing-ℓ direction (Kostelec & Rockmore 2008;
-libsharp, Reinecke 2011):
+libpsht, Reinecke 2011):
 
 ```
 λ_ℓ = α_ℓ x λ_{ℓ−1} − γ_ℓ λ_{ℓ−2}                  (spin 0)
@@ -133,6 +133,8 @@ not HEALPix's `weight_ring` files, which come from a different solver.
 ## Off-grid transforms
 
 `offgrid.py` follows ducc0's `sphere_interpol` method (Reinecke, Belkner & Carron 2023).
+The grid layout (rows over `[0, π]` plus margins, built by separate θ and φ passes) was
+informed by ducc0's implementation as well as the paper; the code is jht's own.
 Synthesis:
 
 1. **Legendre step.** The on-grid contraction evaluates the per-m coefficients on a
@@ -262,7 +264,8 @@ inside it.
   Both kernels give a point a group of 8 or 16 lanes of a warp, one per stencil column, so a
   group's load or add covers a contiguous stretch of a grid row; each lane evaluates its own
   column's weights and takes the row weights from the others by shuffles. Both give a block
-  to each tile, or to each slice of up to 1024 of a dense tile's points.
+  to each tile, or to each slice of up to 1024 of a dense tile's points. The tile-sorted,
+  shared-memory spread and read follow the subproblem method of cuFINUFFT (Shih et al. 2021).
   - Read: a tile of at least `JHT_CUDA_READ_PATCH_MIN` points (default 64) first copies the
     tile and its halo of the grid into shared memory and reads from there; a sparser tile
     reads the grid directly. Each lane sums its column over the stencil rows; the group adds
@@ -280,7 +283,9 @@ inside it.
 ## References
 
 - P. J. Kostelec, D. N. Rockmore 2008, J. Fourier Anal. Appl. 14, 145 (Wigner-d recursion).
-- M. Reinecke 2011, A&A 526, A108 (libsharp).
+- M. Reinecke 2011, A&A 526, A108 (libpsht).
 - M. Reinecke, S. Belkner, J. Carron 2023, arXiv:2304.10431 (off-grid synthesis).
 - A. Barnett, J. Magland, L. af Klinteberg 2019, arXiv:1808.06736 (the ES kernel).
+- Y.-h. Shih, G. Wright, J. Andén, J. Blaschke, A. Barnett 2021, arXiv:2102.08463
+  (cuFINUFFT: the CUDA stencil's subproblem method).
 - A. Townsend, H. Wilber, G. Wright 2016, SIAM J. Sci. Comput. 38(4) (double Fourier sphere).
